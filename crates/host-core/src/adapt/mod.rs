@@ -1,6 +1,7 @@
 //! Stream adaptation, written once for every host: every 500 ms the session hands in what the
 //! platform measured (capture, encode, send) and the viewer's reports; once a second this decides
 //! the UDP pacing rate, the frame rate and bitrate, and the resolution step on a congested link.
+//! Only a link that is clearly full is acted on at once (AdaptiveController::on_report).
 
 pub mod controller;
 pub mod pace;
@@ -151,9 +152,16 @@ impl Adaptation {
             a.pkts_missing_big = a.pkts_missing_big.wrapping_add(d.pkts_missing_big);
             a.decode_queue_max = a.decode_queue_max.max(r.decode_queue_max);
         }
+        let mut out = Vec::new();
+        if self.telemetry {
+            for d in deltas {
+                let r = self.ctrl.on_report(d.raw.rtt_min_us as u64, d.pkts_expected, d.pkts_missing_orig, now_us);
+                out.extend(r.map(Action::Rate));
+            }
+        }
         self.ticks += 1;
         if self.ticks % 2 != 0 {
-            return Vec::new();
+            return out;
         }
 
         // Once a second.
@@ -164,7 +172,6 @@ impl Adaptation {
         self.enc_sum_us = 0;
         self.client_reports = 0;
 
-        let mut out = Vec::new();
         // Pacing first: loss on large frames usually means a slower hop dropping line-rate
         // bursts, which a gentler send rate fixes without lowering the picture quality.
         let old = self.pace.mbps();
@@ -198,6 +205,18 @@ mod tests {
             pkts_expected: 2_000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_full_link_is_acted_on_between_the_evaluations() {
+        let ctrl = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut a = Adaptation::new(ctrl, PaceController::default(), true);
+        let host = HostInterval { cap_frames: 30, enc_frames: 30, ..Default::default() };
+        let mut tick = |t: u64, rtt| a.tick(&host, &[delta(rtt)], t, false, t);
+        assert!(tick(500_000, 2_000).is_empty());
+        assert!(tick(1_000_000, 2_000).is_empty());
+        let acts = tick(1_500_000, 80_000);
+        assert!(matches!(acts[..], [Action::Rate(RateChange { new_kbps: 70_000, .. })]), "{acts:?}");
     }
 
     #[test]
@@ -304,5 +323,64 @@ mod tests {
         }
         // Where the link carries it, at once.
         assert_eq!(over_link(179_159, 250_000), (0, 0, 0, 179_159));
+    }
+    /// A session asking for `ask` kbit/s through a hop that carries `link(t)` and queues up to
+    /// 250 ms (what a full Wi-Fi link showed), stepped every 50 ms, the viewer reporting every
+    /// 500 ms: per second the bitrate, the resolution step, the smallest queue (ms) and the loss.
+    fn through_queue(w: u32, h: u32, fps: u32, ask: u32, link: impl Fn(u64) -> u32, secs: u64) -> Vec<(u64, u32, usize, f64, f64)> {
+        let mut a = Adaptation::new(AdaptiveController::new(w, h, fps, fps, ask, 0), PaceController::default(), true);
+        let (mut backlog, mut sent, mut lost, mut qmin, mut qmax) = (0f64, 0f64, 0f64, f64::MAX, 0f64);
+        let mut seconds = Vec::new();
+        for step in 1..=secs * 20 {
+            let now = step * 50_000;
+            let l = link(now) as f64;
+            let send = a.ctrl.kbps() as f64 * CONGEST_SCALES[a.congest_level()];
+            backlog = (backlog + (send - l) * 0.05).max(0.0);
+            sent += send * 0.05;
+            if backlog > l * 0.25 {
+                lost += backlog - l * 0.25;
+                backlog = l * 0.25;
+            }
+            qmin = qmin.min(backlog / l * 1000.0);
+            qmax = qmax.max(backlog / l * 1000.0);
+            if step % 10 != 0 {
+                continue;
+            }
+            let d = TelemetryDelta {
+                raw: ClientTelemetry { rtt_min_us: 2_000 + (qmin * 1000.0) as u32, rtt_p95_us: 3_000 + (qmax * 1000.0) as u32, ..Default::default() },
+                pkts_expected: (sent / 9.6) as u32,
+                pkts_missing_orig: (lost / 9.6) as u32,
+                ..Default::default()
+            };
+            let host = HostInterval { cap_frames: a.ctrl.fps() / 2, enc_frames: a.ctrl.fps() / 2, ..Default::default() };
+            a.tick(&host, &[d], now, false, now);
+            if step % 20 == 0 {
+                seconds.push((now / 1_000_000, a.ctrl.kbps(), a.congest_level(), qmin, lost / sent.max(1.0)));
+            }
+            (sent, lost, qmin, qmax) = (0.0, 0.0, f64::MAX, 0.0);
+        }
+        seconds
+    }
+
+    #[test]
+    fn a_link_slower_than_the_stream_is_cut_within_seconds() {
+        let congested = |s: &[(u64, u32, usize, f64, f64)], from: u64, to: u64| {
+            s.iter().filter(|r| r.0 > from && r.0 <= to && (r.3 > 10.0 || r.4 > 0.01)).count()
+        };
+        // 4K at 144 fps, "ultra": 179 Mbit/s. Cut 30 % a report until it drains (one 1 s window
+        // cutting 20 % every other second took 6–14 s here, and the 60 Mbit/s link lowered the
+        // resolution for two minutes); later only the seconds a step back up is tried.
+        for link in [150_000, 100_000, 60_000] {
+            let s = through_queue(3840, 2160, 144, 179_159, |_| link, 180);
+            let kbps = s.last().unwrap().1;
+            assert!(congested(&s, 0, 10) <= 4 && congested(&s, 0, 180) <= 10, "link {link}: {s:?}");
+            assert!(s.iter().all(|r| r.2 == 0), "link {link}: lower resolution");
+            assert!(kbps <= link && kbps >= link * 3 / 4, "link {link}: {kbps} kbit/s");
+        }
+        let s = through_queue(3840, 2160, 144, 179_159, |_| 250_000, 60);
+        assert!(congested(&s, 0, 60) == 0 && s.last().unwrap().1 == 179_159);
+        // 1080p60 at 33 Mbit/s, the link drops to 20 Mbit/s after 20 s: 2 s congested (9 before).
+        let s = through_queue(1920, 1080, 60, 33_000, |t| if t < 20_000_000 { 1_000_000 } else { 20_000 }, 60);
+        assert!(congested(&s, 20, 32) <= 2, "{s:?}");
     }
 }

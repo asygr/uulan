@@ -1,6 +1,7 @@
 //! Non-oscillating 1 Hz adaptive frame-rate and bitrate controller: network-bound cuts the
 //! bitrate, encode- or decode-bound drops a frame-rate rung, and a clean link probes one lever
-//! at a time (3 s, rolled back with exponential backoff if it goes bad).
+//! at a time (3 s, rolled back with exponential backoff if it goes bad). A link that is clearly
+//! full doesn't wait for that: `on_report` cuts the bitrate on the viewer's 500 ms reports.
 
 use uulan_core::proto::{REASON_DECODE, REASON_ENCODE, REASON_NETWORK, REASON_PROBE, REASON_ROLLBACK};
 
@@ -60,6 +61,13 @@ struct Probe {
     remaining: i32,
 }
 
+/// Queueing delay above the base RTT that a link only has when it can't carry the bitrate.
+const LONG_QUEUE_US: u64 = 40_000;
+/// Loss that means a queue of any length is overflowing.
+const OVERFLOW_LOSS: f64 = 0.2;
+/// A cut takes two reports to show up (a little less: they don't come exactly 500 ms apart).
+const FAST_CUT_HOLD_US: u64 = 900_000;
+
 const BASE_LADDER: [u32; 9] = [30, 40, 48, 60, 72, 90, 100, 120, 144];
 
 #[derive(Debug)]
@@ -76,6 +84,9 @@ pub struct AdaptiveController {
     revision: u32,
 
     baseline_rtt_us: u64,
+    /// Queueing delay in the viewer's last report.
+    last_queue_us: u64,
+    fast_hold_until_us: u64,
     bad_net: u32,
     bad_encode: u32,
     bad_decode: u32,
@@ -141,6 +152,8 @@ impl AdaptiveController {
             kbps,
             revision: 1,
             baseline_rtt_us: 0,
+            last_queue_us: 0,
+            fast_hold_until_us: 0,
             bad_net: 0,
             bad_encode: 0,
             bad_decode: 0,
@@ -180,6 +193,43 @@ impl AdaptiveController {
     /// The last evaluated window looked network-congested (loss or queueing delay).
     pub fn last_net_bad(&self) -> bool {
         self.last_net_bad
+    }
+
+    /// One viewer report (every ~500 ms), before the window it belongs to is evaluated. A queue
+    /// that is long or overflowing holds the picture back by its whole length, and loses
+    /// keyframes once it is full: the bitrate is cut at once, also during a settle time, and again
+    /// every second until the queue drains.
+    pub fn on_report(&mut self, rtt_min_us: u64, expected: u32, missing: u32, now_us: u64) -> Option<RateChange> {
+        if rtt_min_us > 0 && (self.baseline_rtt_us == 0 || rtt_min_us < self.baseline_rtt_us) {
+            self.baseline_rtt_us = rtt_min_us;
+        }
+        let base = self.baseline_rtt_us;
+        if base == 0 {
+            return None;
+        }
+        let loss = if expected >= 200 { missing.min(expected) as f64 / expected as f64 } else { 0.0 };
+        // No round trip at all in the report: the pings were lost with the video.
+        let queue = if rtt_min_us > 0 { rtt_min_us.saturating_sub(base) } else { self.last_queue_us };
+        let last = std::mem::replace(&mut self.last_queue_us, queue);
+        let overflowing = loss > OVERFLOW_LOSS && (rtt_min_us == 0 || queue > base.max(10_000));
+        let long = rtt_min_us > 0 && queue > base.max(LONG_QUEUE_US);
+        if !long && !overflowing {
+            return None;
+        }
+        self.net_clean_secs = 0;
+        // Shrinking already: the last cut was enough, the rest only has to drain. A few ms less
+        // is no sign of that in a short queue.
+        let draining = last.saturating_sub(queue) > (last * 15 / 100).max(10_000);
+        if now_us < self.fast_hold_until_us || draining {
+            return None;
+        }
+        self.fast_hold_until_us = now_us + FAST_CUT_HOLD_US;
+        if let Some(p) = self.probe.take() {
+            return self.rollback(p, now_us);
+        }
+        let cap = self.net_cap_kbps.min(self.kbps) * 70 / 100;
+        self.reset_streaks();
+        self.apply(self.rung, cap, REASON_NETWORK, now_us, false)
     }
 
     /// Evaluates one 1-second window. Returns a change if (fps, kbps) changed.
@@ -499,6 +549,42 @@ mod tests {
         let r = c.tick(&q, t).unwrap();
         assert_eq!((r.reason, r.new_kbps), (REASON_NETWORK, 80_000));
         assert!(c.last_net_bad());
+    }
+
+    #[test]
+    fn a_long_queue_is_cut_at_once_until_it_drains() {
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut t = 0;
+        let mut report = |c: &mut AdaptiveController, rtt_us, missing| {
+            t += 500_000;
+            c.on_report(rtt_us, 5_000, missing, t).map(|r| (r.reason, r.new_kbps))
+        };
+        // Within the 4 s the encoder gets to settle.
+        assert_eq!(report(&mut c, 2_000, 0), None);
+        assert_eq!(report(&mut c, 60_000, 0), Some((REASON_NETWORK, 70_000)));
+        // The cut has to show up first.
+        assert_eq!(report(&mut c, 200_000, 2_000), None);
+        assert_eq!(report(&mut c, 200_000, 2_000), Some((REASON_NETWORK, 49_000)));
+        // Draining: enough.
+        assert_eq!(report(&mut c, 160_000, 0), None);
+        assert_eq!(report(&mut c, 110_000, 0), None);
+        assert_eq!(report(&mut c, 60_000, 0), None);
+        assert_eq!(report(&mut c, 2_000, 0), None);
+        assert_eq!(c.kbps(), 49_000);
+    }
+
+    #[test]
+    fn a_short_queue_is_cut_at_once_only_when_it_overflows() {
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        assert_eq!(c.on_report(2_000, 5_000, 0, 500_000), None);
+        // 15 ms of queue: left to the 1 s windows.
+        assert_eq!(c.on_report(17_000, 5_000, 0, 1_000_000), None);
+        // Loss without a queue (Wi-Fi bursts): not the bitrate.
+        assert_eq!(c.on_report(2_000, 5_000, 2_000, 1_500_000), None);
+        assert_eq!(c.on_report(17_000, 5_000, 2_000, 2_000_000).unwrap().new_kbps, 70_000);
+        // Still overflowing: a few ms less are no draining queue.
+        assert_eq!(c.on_report(17_000, 5_000, 2_000, 2_500_000), None);
+        assert_eq!(c.on_report(13_000, 5_000, 2_000, 2_990_000).unwrap().new_kbps, 49_000);
     }
 
     #[test]

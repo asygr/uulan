@@ -70,7 +70,7 @@ pub struct Stats {
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
     pub retransmits: AtomicU64,
-    /// NACKed fragments not resent because they went out less than RTX_DEDUPE_US ago.
+    /// NACKed fragments not resent because they just went out (RTX_DEDUPE_US, RTX_DEDUPE_MAX_US).
     pub retx_deduped: AtomicU64,
     pub send_errors: AtomicU64,
     pub cap_to_tx_sum_us: AtomicU64,
@@ -107,6 +107,8 @@ pub struct Udp {
     cv: Condvar,
     backlog: AtomicI64,
     pace_mbps: AtomicU64,
+    /// The smallest round trip in the viewer's last report (0: none yet).
+    rtt_us: AtomicU64,
     audio_seq: AtomicU64,
     /// The session's viewer asked for small video packets (T_SMALL_PACKETS).
     small: AtomicBool,
@@ -119,6 +121,11 @@ pub struct Udp {
 /// A NACK for a fragment resent less than this long ago is a duplicate (several NACKs queued in
 /// the viewer's Wi-Fi radio during a stall arrive together): don't send it again.
 const RTX_DEDUPE_US: u64 = 5_000;
+/// The same within the round trip the viewer reports, up to this: the resent fragment can't have
+/// arrived yet. On a full link that takes a quarter of a second, and the viewer asks again every
+/// 60 ms meanwhile: answering each time put several times the video's own traffic into the queue,
+/// which then never drained.
+const RTX_DEDUPE_MAX_US: u64 = 300_000;
 
 /// SO_EXCLUSIVEADDRUSE: nobody else gets this port while we have it, not even with SO_REUSEADDR
 /// (which uulan up to 0.5.0 sets). On Windows SO_REUSEADDR lets two sockets hold the same UDP
@@ -159,6 +166,7 @@ impl Udp {
             cv: Condvar::new(),
             backlog: AtomicI64::new(0),
             pace_mbps: AtomicU64::new(DEFAULT_PACE_MBPS),
+            rtt_us: AtomicU64::new(0),
             audio_seq: AtomicU64::new(0),
             small: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -211,6 +219,7 @@ impl Udp {
             };
         }
         self.small.store(false, Relaxed);
+        self.rtt_us.store(0, Relaxed);
         self.reset_queues();
     }
 
@@ -414,6 +423,9 @@ impl Udp {
             }
             U_TELEMETRY if telem => {
                 if let (Some(t), Some(h)) = (ClientTelemetry::parse(&p[8..]), handlers) {
+                    if t.rtt_min_us > 0 {
+                        self.rtt_us.store(t.rtt_min_us as u64, Relaxed);
+                    }
                     (h.telemetry)(t);
                 }
             }
@@ -633,9 +645,10 @@ impl Sender {
         let mut retrans = 0u64;
         let mut deduped = 0u64;
         let now = now_us();
+        let dedupe = self.udp.rtt_us.load(Relaxed).clamp(RTX_DEDUPE_US, RTX_DEDUPE_MAX_US);
         let fresh = |e: &Entry, i: usize, deduped: &mut u64| {
             let t = e.rtx_at[i].get();
-            if t != 0 && now.saturating_sub(t) < RTX_DEDUPE_US {
+            if t != 0 && now.saturating_sub(t) < dedupe {
                 *deduped += 1;
                 return false;
             }
@@ -771,5 +784,71 @@ impl Sender {
         let mut w = Writer::with_capacity(12);
         w.udp_header(U_HEARTBEAT, 0, cur).u32(self.last_frame_id);
         self.udp.send_raw(&w.0, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A viewer on a full link asks for the same fragment again and again before the first copy
+    /// can have arrived: one copy per round trip.
+    #[test]
+    fn a_fragment_is_resent_once_per_round_trip() {
+        const TOKEN: u32 = 7;
+        let udp = Udp::bind(0).unwrap();
+        udp.start();
+        let handlers = Handlers {
+            ready: Box::new(|| {}),
+            mouse_move: Box::new(|_, _| {}),
+            mouse_rel: Box::new(|_, _| {}),
+            telemetry: Box::new(|_| {}),
+        };
+        udp.begin_session(TOKEN, Ipv4Addr::LOCALHOST, true, handlers);
+        let viewer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        viewer.connect(("127.0.0.1", udp.port)).unwrap();
+        let send = |ty: u8, body: &[u8]| {
+            let mut w = Writer::with_capacity(8 + body.len());
+            w.udp_header(ty, 0, TOKEN);
+            viewer.send(&[&w.0[..], body].concat()).unwrap();
+        };
+        // Copies of the video packet that arrive within `ms`.
+        let copies = |ms: u64| {
+            let (end, mut n, mut buf) = (Instant::now() + Duration::from_millis(ms), 0, [0u8; 2048]);
+            while let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+                viewer.set_read_timeout(Some(left)).unwrap();
+                if viewer.recv(&mut buf).is_ok_and(|len| len > 2 && buf[2] == U_VIDEO) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        // Asks for fragment 0 of frame 1 five times, 20 ms apart.
+        let ask = || (0..5).map(|_| { send(U_NACK, &[1, 0, 0, 0, 1, 0, 0, 0]); copies(20) }).sum::<u32>();
+        let report = |rtt_us: u32| {
+            let mut b = vec![0u8; 112];
+            b[0] = 2;
+            b[12..16].copy_from_slice(&rtt_us.to_le_bytes());
+            send(U_TELEMETRY, &b);
+        };
+
+        send(U_HELLO, &[]);
+        let t = Instant::now();
+        while udp.target().0.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "no hello");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        udp.send_frame(vec![1; 500], VIDEO_F_KEY, now_us(), 0, 1, TOKEN);
+        assert_eq!(copies(100), 1);
+
+        report(3_000);
+        assert_eq!(ask(), 5, "a fast link: every request is for a copy that was lost");
+        std::thread::sleep(Duration::from_millis(10));
+        report(250_000);
+        std::thread::sleep(Duration::from_millis(260));
+        assert_eq!(ask(), 1, "a full link: the first copy is still on its way");
+        std::thread::sleep(Duration::from_millis(260));
+        assert_eq!(ask(), 1, "a round trip later it is lost");
+        udp.close();
     }
 }
