@@ -438,12 +438,18 @@ impl MainView {
                         .child(div().text_color(theme.muted_foreground).child(page_name(s.page))),
                 )
                 .child(
-                    Button::new("appearance")
-                        .icon(icon)
-                        .ghost()
-                        .xsmall()
-                        .tooltip(format!("外观：{}（点击换成{}）", a.label(), next.label()))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(next, cx))),
+                    // The title bar's middle is the window's drag area; on Windows GPUI reports it
+                    // as the caption, so a press there enters the system's move loop, which eats
+                    // the release and the button never gets its click. Occluding the drag area
+                    // here makes the button ordinary client area.
+                    div().occlude().child(
+                        Button::new("appearance")
+                            .icon(icon)
+                            .ghost()
+                            .xsmall()
+                            .tooltip(format!("外观：{}（点击换成{}）", a.label(), next.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(next, cx))),
+                    ),
                 ),
         )
     }
