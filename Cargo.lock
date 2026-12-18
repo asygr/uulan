@@ -7655,7 +7655,7 @@ dependencies = [
 
 [[package]]
 name = "uulan"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -7671,7 +7671,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-core"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "image",
@@ -7685,7 +7685,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-host-core"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -7707,7 +7707,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-ui"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
