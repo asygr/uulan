@@ -46,10 +46,10 @@
 ```
 被控端                                                                   控制端
 屏幕采集 ─► GPU 缩放、转 NV12 ─► 硬件编码 ─► UDP 分片、按节奏发送 ─► 重组 + NACK ─► 硬件解码 ─► GPU 缩放、转色 ─► 显示
- Mac  ScreenCaptureKit           VideoToolbox                                         Win  Media Foundation / 自带 D3D11VA，D3D11 视频处理器，flip 交换链
+ Mac  CoreGraphics / SCK         VideoToolbox                                         Win  Media Foundation / 自带 D3D11VA，D3D11 视频处理器，flip 交换链
  Win  DXGI Desktop Duplication   NVENC / AMF / QSV（Media Foundation）                Mac  VideoToolbox，AVSampleBufferDisplayLayer
 
-系统声音（ScreenCaptureKit / WASAPI loopback）──► UDP ──────────────────────────► WASAPI / AVAudioEngine
+系统声音（Core Audio 或 SCK / WASAPI loopback）──► UDP ──────────────────────────► WASAPI / AVAudioEngine
 注入输入（CGEvent / SendInput） ◄── TCP：键盘、按键、滚轮、剪贴板    UDP：鼠标移动、相对位移 ◄── 键盘钩子、Raw Input
 光标形状 ──────────────────────────► TCP ──────────────────────────────────► 本地硬件光标
 ```
@@ -75,9 +75,16 @@
 
 ### 采集
 
-- **Mac**：ScreenCaptureKit 直接要 4:2:0 的 IOSurface，WindowServer 在 GPU 上转好色，缓冲原样交给
-  VideoToolbox，中间不拷贝。流比屏幕小的时候（比如窗口模式），先按全尺寸采集，再用 Metal 做面积平均缩小：
-  ScreenCaptureKit 自带的缩放在 HiDPI 文字上发虚、有锯齿，面积平均的效果接近在控制端缩放，编码器仍然只编小图。
+- **Mac** 在屏幕刷新率和连接初始帧率都超过 60 时，优先用 CGDisplayStream 直接采集 NV12
+  （4:4:4 时是 444v），省去每帧的 GPU 颜色转换和等待。需要改善深色渐变时，可以给被控端设置环境变量
+  `UULAN_CAPTURE=rgb10`，改用 10 位 RGB 采集，再用 Metal 有序抖动转成 8 位 4:2:0。
+  这会增加高刷拖动时的采集开销。打开隐私屏、采集不可用或设置 `UULAN_CAPTURE=sck` 时，
+  使用 ScreenCaptureKit（SCK）。
+  两条路径都能把 IOSurface 直接交给 VideoToolbox。流比屏幕小的时候，先按全尺寸采集，
+  再用 Metal 做面积平均缩小，保留 HiDPI 文字细节。
+  高刷新率下，macOS 14.2 及以上优先用 Core Audio 单独采集系统声音。首次使用时，系统可能会询问
+  是否允许 uulan 录制系统音频，等待授权期间画面仍可用。旧系统或音频设备格式不兼容时，
+  由 SCK 采集声音。设置 `UULAN_AUDIO=sck` 可单独切换声音采集方式。
 - **Windows**：DXGI Desktop Duplication 采集，D3D11 视频处理器一次完成缩放和 BGRA → NV12（BT.709 limited），
   纹理直接喂给硬件编码器。D3D11 设备建在驱动这块屏的显卡上（双显卡笔记本跨卡复制会失败），会话之间复用。
   没装显卡驱动的电脑和虚拟机（Microsoft Basic Render Driver，没有视频处理器）、或硬件编码器都打不开时，
@@ -94,6 +101,11 @@
 - Windows 用异步 MFT：编码器要输入时才交一帧，所以每次拿到的都是最新的画面。
 - GOP 设成 6 万帧，不周期性插关键帧，只在开始和丢帧补不回来时才要关键帧。码率峰值限制在平均值的
   1.35 倍（0.5 s 窗口），压住关键帧造成的突发。
+- **HEVC 局部更新**（Windows 控制 Mac，默认开启）：只发变化的部分，拖动和滚动的内容由控制端在自己的画布上搬动，
+  4K 下帧率不再受整幅编码速度限制。开着它时，连 Mac 的「自动」编码在 2560×1600 以内也用 HEVC；
+  连 Windows 被控端照旧（它不发局部更新）。可以和「4:4:4 清晰文字」同时打开：小范围变化直接带完整色度，
+  大范围变化先用 4:2:0 赶上帧率，停下后补齐色度。两者用的都是普通的 HEVC 4:2:0 编解码器，
+  所以 4:4:4 也能达到同样的帧率。命令行是 `--codec hevc-regions` 和 `--codec hevc-regions-444`。
 
 ### 传输
 
@@ -130,7 +142,7 @@
 
 - 键盘、鼠标按键、滚轮走 TCP，不能丢；鼠标移动走 UDP，丢一个下一个就补上了。
 - 光标在本地画（见上）。游戏模式下发 Raw Input 的相对位移，被控端把光标画进视频。开了「光标画进视频」时，
-  Mac 被控端让 ScreenCaptureKit 带上光标，Windows 被控端把当前光标图叠到采集到的画面上（光标单独移动也出新帧）；
+  Mac 被控端在采集时带上光标，Windows 被控端把当前光标图叠到采集到的画面上（光标单独移动也出新帧）；
   控制端只在被控端确实答应画（granted 里有 bit0）时才隐藏自己的光标，旧版被控端没答应就照常在本地画。
 
 ### 切换显示器

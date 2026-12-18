@@ -708,6 +708,8 @@ impl Ui {
             video: (info.width, info.height),
             hevc: info.hevc,
             regions: info.regions,
+            chroma_444: info.chroma_444,
+            dual_atlas: info.dual_atlas,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),
@@ -726,6 +728,7 @@ impl Ui {
         {
             let mut r = self.req.borrow_mut();
             r.display_id = info.display_id;
+            r.host_os = Some(info.host_os);
             if let Some(d) = info.display() {
                 r.native = Some((d.width as u32, d.height as u32));
             }
@@ -772,7 +775,8 @@ impl Ui {
     fn start_connect(&self, tries: u32) {
         let req = self.req.borrow().clone();
         let mut params = req.params(self.game.get());
-        if params.chroma_444 && (self.no_444.get() || !super::decoder::hevc_444_available()) {
+        // (Region updates need no 4:4:4 decoder.)
+        if params.chroma_444 && (self.no_444.get() || !params.regions && !super::decoder::hevc_444_available()) {
             params.chroma_444 = false;
             super::log_crumb(&format!(
                 "4:4:4 not requested: {} ({})",
@@ -785,7 +789,7 @@ impl Ui {
         }
         if !params.hevc {
             params.chroma_444 = false;
-        params.regions = false;
+            params.regions = false;
         }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
@@ -809,7 +813,7 @@ impl Ui {
                 if shared.quit.load(Relaxed) {
                     break;
                 }
-                match crate::net::connect(&req.addr, req.port, &params) {
+                match super::connect(&req.addr, req.port, &params) {
                     Ok(c) => {
                         result = Ok(c);
                         break;
@@ -886,6 +890,7 @@ impl Ui {
                     s.custom_mbps = g.custom_mbps;
                     s.codec = g.codec;
                     s.chroma_444 = g.chroma_444;
+                    s.hevc_regions = g.hevc_regions;
                     s.audio = g.audio;
                     s.clipboard = g.clipboard;
                     s.cursor_in_video = g.cursor_in_video;
@@ -1666,12 +1671,7 @@ impl Ui {
         let Some(c) = conn.as_ref() else { return };
         let s = c.stats.take();
         let i = &c.info;
-        let codec = match (i.hevc, i.chroma_444) {
-            (true, true) => "HEVC 4:4:4",
-            (true, false) => "HEVC",
-            (false, true) => "H.264 4:4:4",
-            (false, false) => "H.264",
-        };
+        let codec = session_ui::codec_name(i.hevc, i.chroma_444, i.regions);
         let ss = self.shared.stream_size.load(Relaxed);
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
         let mbps = s.bytes as f64 * 8.0 / 1e6;

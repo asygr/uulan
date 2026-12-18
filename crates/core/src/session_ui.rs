@@ -547,9 +547,25 @@ fn file_items(st: &State) -> Vec<Entry> {
     out
 }
 
+/// The stream's codec as menus and the status line show it.
+pub fn codec_name(hevc: bool, chroma_444: bool, regions: bool) -> &'static str {
+    match (hevc, chroma_444) {
+        (_, true) if regions => "HEVC 4:4:4 局部更新",
+        (_, false) if regions => "HEVC 局部更新",
+        (true, true) => "HEVC 4:4:4",
+        (true, false) => "HEVC",
+        (false, true) => "H.264 4:4:4",
+        (false, false) => "H.264",
+    }
+}
+
 fn chroma_444_entry(st: &State) -> Entry {
-    if !st.hevc_444_available {
-        Entry::cmd("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）", Cmd::Chroma444, false).disabled()
+    // Region updates come as 4:2:0 video whatever the canvas' chroma: any HEVC decoder will do.
+    let regions = st.viewer == Viewer::Windows && st.can(proto::CAP_HEVC_REGIONS);
+    if !st.hevc_444_available && !(regions && st.settings.hevc_regions) {
+        let hint = if regions { "，开启 HEVC 局部更新后可用" } else { "" };
+        let label = format!("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码{hint}）");
+        Entry::cmd(&label, Cmd::Chroma444, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
         Entry::cmd("4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）", Cmd::Chroma444, false).disabled()
     } else {
@@ -558,7 +574,7 @@ fn chroma_444_entry(st: &State) -> Entry {
 }
 
 fn regions_entry(st: &State) -> Entry {
-    const NAME: &str = "HEVC 局部更新（实验性，4K 高帧率）";
+    const NAME: &str = "HEVC 局部更新（4K 高帧率）";
     if !st.can(proto::CAP_HEVC_REGIONS) {
         Entry::cmd(&format!("{NAME}（需要新版 Mac 被控端）"), Cmd::Regions, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
@@ -598,6 +614,13 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             // Short names, hotkey text only for 全屏 (the rest are in 更多 or in the spec), so the
             // menu stays narrow; the connection details are in 更多.
             stream_items(st, &mut out);
+            // In fullscreen this is the only menu: the switch is under 画质, where the toolbar's
+            // menu of that name has it.
+            if v == Viewer::Windows {
+                if let Some(Entry::Sub { items, .. }) = out.iter_mut().find(|e| matches!(e, Entry::Sub { icon: Some(Icon::Quality), .. })) {
+                    items.extend([Entry::Separator, regions_entry(st)]);
+                }
+            }
             out.push(Entry::Separator);
             out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
             out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
@@ -642,13 +665,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::sub("组合键", Icon::Keys, combos));
             let mut more = Vec::new();
             if let Some(i) = st.stream {
-                let codec = match (i.hevc, i.chroma_444) {
-                    _ if i.regions => "HEVC 局部更新",
-                    (true, true) => "HEVC 4:4:4",
-                    (true, false) => "HEVC",
-                    (false, true) => "H.264 4:4:4",
-                    (false, false) => "H.264",
-                };
+                let codec = codec_name(i.hevc, i.chroma_444, i.regions);
                 more.push(Entry::info(format!(
                     "{}  {}×{} @{}  {}  {:.0} Mbit/s",
                     i.host_name,
@@ -839,16 +856,10 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
         }
         Cmd::Chroma444 => {
             s.chroma_444 = !s.chroma_444;
-            if s.chroma_444 {
-                s.hevc_regions = false;
-            }
             true
         }
         Cmd::Regions => {
             s.hevc_regions = !s.hevc_regions;
-            if s.hevc_regions {
-                s.chroma_444 = false;
-            }
             true
         }
         Cmd::SwapCtrlCmd => {
@@ -1046,6 +1057,37 @@ mod tests {
         assert!(!has(&bare, Cmd::PullFiles) && !has(&bare, Cmd::PickPrivacyImage));
     }
 
+    /// In fullscreen there's only the full menu: what changes the picture is in there, too.
+    #[test]
+    fn full_menu_has_all_of_the_quality_menu() {
+        let s = Settings::default();
+        for host in [OS_MAC, OS_WINDOWS] {
+            let st = stream(host, 2);
+            for v in [Viewer::Mac, Viewer::Windows] {
+                let (mut quality, mut full) = (Vec::new(), Vec::new());
+                ids(&menu(MenuKind::Quality, &state(v, &s, Some(&st))), &mut quality);
+                ids(&menu(MenuKind::Full, &state(v, &s, Some(&st))), &mut full);
+                let missing: Vec<_> = quality.iter().filter(|id| !full.contains(id)).map(|&id| Cmd::from_id(id)).collect();
+                assert!(missing.is_empty(), "{v:?}: {missing:?}");
+            }
+        }
+        // 局部更新 is once in the full menu, under 画质 (where one looks for it).
+        let st = stream(OS_MAC, 1);
+        for (v, n) in [(Viewer::Mac, 0), (Viewer::Windows, 1)] {
+            let full = menu(MenuKind::Full, &state(v, &s, Some(&st)));
+            let count = |m: &[Entry]| {
+                let mut all = Vec::new();
+                ids(m, &mut all);
+                all.iter().filter(|&&id| id == Cmd::Regions.id()).count()
+            };
+            let quality = full.iter().find_map(|e| match e {
+                Entry::Sub { label, items, .. } if label == "画质" => Some(items),
+                _ => None,
+            });
+            assert_eq!((count(&full), count(quality.unwrap())), (n, n), "{v:?}");
+        }
+    }
+
     #[test]
     fn combos_follow_the_host() {
         let s = Settings::default();
@@ -1157,7 +1199,7 @@ mod tests {
 
     #[test]
     fn apply_says_when_to_reconnect() {
-        let mut s = Settings::default();
+        let mut s = Settings { hevc_regions: false, ..Settings::default() };
         assert_eq!(apply(Cmd::Fps(60), &mut s, false), Some(true));
         assert_eq!(s.fps, 60);
         assert_eq!(apply(Cmd::Stats, &mut s, false), Some(false));
@@ -1165,8 +1207,14 @@ mod tests {
         assert_eq!(apply(Cmd::CursorInVideo, &mut s, false), Some(true));
         assert_eq!(apply(Cmd::Chroma444, &mut s, false), Some(true));
         assert!(s.chroma_444);
+        assert_eq!(apply(Cmd::Regions, &mut s, false), Some(true));
+        assert!(s.chroma_444 && s.hevc_regions);
         assert_eq!(apply(Cmd::Chroma444, &mut s, true), Some(true));
-        assert!(!s.chroma_444);
+        assert!(!s.chroma_444 && s.hevc_regions);
+        assert_eq!(apply(Cmd::Chroma444, &mut s, false), Some(true));
+        assert!(s.chroma_444 && s.hevc_regions);
+        assert_eq!(apply(Cmd::Regions, &mut s, false), Some(true));
+        assert!(s.chroma_444 && !s.hevc_regions);
         assert_eq!(apply(Cmd::Fullscreen, &mut s, false), None);
         assert_eq!(hotkey('o'), Some(Action::OpenMenu));
         assert_eq!(Cmd::Game.hotkey(), Some('G'));
@@ -1236,6 +1284,10 @@ mod tests {
             _ => None,
         }).unwrap();
         assert!(matches!(&more[0], Entry::Item { cmd: None, label, .. } if label.contains("HEVC 4:4:4")));
+        st_hevc.regions = true;
+        let full_regions = menu(MenuKind::Full, &state(Viewer::Windows, &s, Some(&st_hevc)));
+        assert!(full_regions.iter().any(|item| matches!(item, Entry::Sub { label, items, .. }
+            if label == "更多" && matches!(&items[0], Entry::Item { label, .. } if label.contains("HEVC 4:4:4 局部更新")))));
         let full_h264 = menu(MenuKind::Full, &state(Viewer::Mac, &s, Some(&st_h264)));
         let more_h264 = full_h264.iter().find_map(|e| match e {
             Entry::Sub { label, items, .. } if label == "更多" => Some(items),
@@ -1264,6 +1316,23 @@ mod tests {
             Entry::Item { label, checked: false, enabled: false, .. }
                 if label == "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）"
         ));
+        // Such a GPU can show it with region updates.
+        let mut mac = stream(OS_MAC, 1);
+        for (caps, regions, label) in [
+            (proto::CAP_HEVC_REGIONS, true, "4:4:4 清晰文字（办公/代码）"),
+            (proto::CAP_HEVC_REGIONS, false, "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码，开启 HEVC 局部更新后可用）"),
+            (0, true, "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）"),
+        ] {
+            mac.caps = caps;
+            let s = Settings { hevc_regions: regions, ..s.clone() };
+            let mut st = state(Viewer::Windows, &s, Some(&mac));
+            st.hevc_444_available = false;
+            let q = menu(MenuKind::Quality, &st);
+            let item = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
+            let usable = caps != 0 && regions;
+            assert!(matches!(item, Entry::Item { label: l, checked, enabled, .. }
+                if l == label && *enabled == usable && *checked == usable), "{item:?}");
+        }
         assert_eq!(Cmd::from_id(1515), Some(Cmd::Chroma444));
         assert_eq!(Cmd::Chroma444.id(), 1515);
     }

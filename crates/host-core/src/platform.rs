@@ -131,7 +131,7 @@ pub trait HostSession: Send + Sync {
 /// How to open the video pipeline.
 pub struct VideoSpec {
     pub req: (u32, u32),
-    /// HEVC region updates granted (`regions::CAP_REGIONS`, `CAP_TIERS`; 0: plain video). A
+    /// HEVC region updates granted (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`, `CAP_444`; 0: plain video). A
     /// platform that sends them sets `VideoInfo::regions` and sends with `FrameOut::send_region`.
     pub regions: u32,
     /// The viewer's window: start at its size.
@@ -146,6 +146,9 @@ pub struct VideoSpec {
     /// picks `base` with `stream::base_size` (it knows whether its encoder runs on the CPU) and
     /// the stream size with `stream::window_size`, then asks here.
     pub rates: Box<dyn Fn((u32, u32), (u32, u32)) -> (u32, u32) + Send + Sync>,
+    /// Whether the viewer is dragging or scrolling (the session's input goes through it), for
+    /// region updates' refinement.
+    pub motion: Arc<crate::regions::pace::Motion>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -176,8 +179,11 @@ pub struct VideoStats {
     pub superseded: u32,
     pub dropped: u32,
     pub keyframes: u32,
-    /// Times the screen changed, where the platform can tell (Windows): with `captured` it tells
-    /// a still screen from a pipeline that can't keep up.
+    /// Whole pictures among `encoded`, where region updates can take their place (None: they
+    /// can't, every picture is a whole one).
+    pub whole: Option<u32>,
+    /// Times the screen changed, where the platform can tell (Windows; a Mac capturing with
+    /// CGDisplayStream): with `captured` it tells a still screen from a pipeline that can't keep up.
     pub desktop: Option<u32>,
     /// Waiting for the encoder.
     pub enc_queue: StageSummary,

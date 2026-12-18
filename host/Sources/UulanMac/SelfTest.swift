@@ -147,6 +147,53 @@ private final class SelfTest {
         return v
     }
 
+    /// A one-code dark ramp should keep its intermediate shades. Check both
+    /// channel order and the phase of the pattern across repeated captures.
+    private func checkDisplayConversion() {
+        guard let converter = DisplayConverter(width: 64, height: 8) else {
+            note("RGB10 转换不可用，将由 ScreenCaptureKit 采集")
+            return
+        }
+        let title = "RGB10 转换保留深灰层次、色度和静止像素"
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, 64, 8, kCVPixelFormatType_ARGB2101010LEPacked, attrs, &buffer) == kCVReturnSuccess,
+              let buffer, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else {
+            check(false, title)
+            return
+        }
+        defer { withExtendedLifetime(buffer) {} }
+        let gray = (126...131).map { UInt32($0) * 0x100401 }
+        let bars = gray + [0x3ff00000, 0x000003ff] // red, blue
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt32.self)
+        let stride = CVPixelBufferGetBytesPerRow(buffer) / 4
+        for y in 0..<8 {
+            for x in 0..<64 { base[y * stride + x] = 0xc0000000 | bars[x / 8] }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        func samples() -> [UInt8]? {
+            guard let pb = converter.convert(surface) else { return nil }
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            var bytes = [UInt8]()
+            for plane in 0...1 {
+                let addr = CVPixelBufferGetBaseAddressOfPlane(pb, plane)!
+                let pitch = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                for y in 0..<(8 >> plane) { bytes += UnsafeRawBufferPointer(start: addr + y * pitch, count: 64) }
+            }
+            return bytes
+        }
+        guard let data = samples(), data == samples() else { check(false, title); return }
+        let shades = gray.indices.allSatisfy { i in
+            var sum = 0
+            for y in 0..<8 { for x in 0..<8 { sum += Int(data[y * 64 + i * 8 + x]) } }
+            return abs(Double(sum) / 64 - (16 + 219 * Double(i + 126) / 1023)) < 0.05
+        }
+        let uv = data.dropFirst(512)
+        check(shades && uv.prefix(48).allSatisfy { $0 == 128 } && data[512 + 49] == 240 && data[512 + 56] == 240, title)
+    }
+
     // MARK: the test
 
     private func run() -> Int32 {
@@ -156,6 +203,7 @@ private final class SelfTest {
             check(false, "屏幕录制权限", "uulan.app 没有（系统设置 › 隐私与安全性 › 屏幕录制）")
             return finish()
         }
+        checkDisplayConversion()
         let telemetryLog = logDir + "/selftest-telemetry.jsonl"
         unlink(telemetryLog)
         if let err = TestHost.start(port: port, password: password, telemetryLog: telemetryLog) {
@@ -178,11 +226,16 @@ private final class SelfTest {
             check("\(error)".contains("拒绝了连接"), "端口没人监听时报错", "「\(error)」")
         }
 
+        // A high-refresh display exercises the whole-display path, including IDR, resize,
+        // minimizing and audio. Session B still exercises ScreenCaptureKit at 60 fps.
+        var displayParams = params(hevc: hevc)
+        displayParams.fps = min(144, displayRefreshRate(CGMainDisplayID()))
+
         // Session A: the stream.
         var t0 = Clock.nowUs()
         var a: ViewerSession?
         do {
-            a = try ViewerSession.connect(params(hevc: hevc))
+            a = try ViewerSession.connect(displayParams)
         } catch {
             check(false, "连接", "\(error)")
             return finish()
@@ -297,7 +350,10 @@ private final class SelfTest {
         // Session C: the viewer hangs up.
         var c: ViewerSession?
         do {
-            c = try ViewerSession.connect(params(hevc: hevc))
+            // No auxiliary SCStream to keep the video alive or handle idle IDRs.
+            displayParams.audio = false
+            displayParams.cursorInVideo = true
+            c = try ViewerSession.connect(displayParams)
         } catch {
             check(false, "第三个控制端连接", "\(error)")
         }
@@ -305,7 +361,12 @@ private final class SelfTest {
             let pc = Probe(hevc: hevc)
             pc.attach(sc)
             sc.start()
-            wait(5) { pc.read { $0.firstFrameUs != 0 } && self.hostHasSession == true }
+            let first = wait(5) { pc.read { $0.firstFrameUs != 0 } && self.hostHasSession == true }
+            check(first && !sc.info.audio, "关闭声音后收到画面")
+            Thread.sleep(forTimeInterval: 0.5)
+            let keys = pc.read { $0.keyframes }
+            sc.requestKeyframe()
+            check(wait(2) { pc.read { $0.keyframes } > keys }, "关闭声音后请求关键帧")
             t0 = Clock.nowUs()
             sc.close()
             let hostEnded = wait(3) { self.hostHasSession == false }
