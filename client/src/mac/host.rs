@@ -61,6 +61,8 @@ extern "C" {
     fn ls_hs_privacy_uncover(id: u64);
     fn ls_hs_privacy_image(id: u64, img: *const u8, len: usize);
     fn ls_hs_privacy_dark(id: u64, on: bool) -> bool;
+    fn ls_hs_super_screen(id: u64, w: u16, h: u16, scale: u16) -> *mut c_char;
+    fn ls_hs_super_screen_off(id: u64, stream: bool);
 }
 
 // ---- the session registry: what Swift's callbacks reach by id ----
@@ -69,6 +71,8 @@ extern "C" {
 struct Ctx {
     link: Arc<SessionLink>,
     video: Mutex<Option<FrameOut>>,
+    /// What the stream is now (MacVideo's).
+    info: Arc<Mutex<VideoInfo>>,
     audio: Mutex<Option<FrameOut>>,
     /// The request, for `uulan_hs_plan` (sizes and rates once the display's size is known).
     plan: Mutex<Option<Plan>>,
@@ -187,7 +191,7 @@ impl Host for MacPlatform {
     }
 
     fn caps(&self) -> u32 {
-        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS
+        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS | proto::CAP_SUPER_SCREEN
     }
 
     fn name(&self) -> String {
@@ -211,6 +215,7 @@ impl Host for MacPlatform {
         let ctx = Arc::new(Ctx {
             link: link.clone(),
             video: Mutex::new(None),
+            info: Default::default(),
             audio: Mutex::new(None),
             plan: Mutex::new(None),
             announce: Mutex::new(None),
@@ -281,7 +286,8 @@ impl HostSession for MacSession {
             encoder: v["encoder"].as_str().unwrap_or("VideoToolbox").to_string(),
             adapter: v["adapter"].as_str().unwrap_or("").to_string(),
         };
-        Ok(Arc::new(MacVideo { id: self.id, info: Mutex::new(info) }))
+        *c.info.lock().unwrap() = info;
+        Ok(Arc::new(MacVideo { id: self.id, info: c.info.clone() }))
     }
 
     fn input(&self) -> Option<Arc<dyn Input>> {
@@ -336,7 +342,7 @@ impl HostSession for MacSession {
 
 struct MacVideo {
     id: u64,
-    info: Mutex<VideoInfo>,
+    info: Arc<Mutex<VideoInfo>>,
 }
 
 impl Video for MacVideo {
@@ -529,7 +535,12 @@ impl Privacy for MacPrivacy {
         unsafe { ls_hs_privacy_image(self.0, img.as_ptr(), img.len()) };
     }
 
-    fn displays_off(&mut self, _screen: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
+    /// 熄屏 only blacks the displays out, the windows stay where they are; 超级屏 (a `screen`)
+    /// gathers them on a virtual display.
+    fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
+        if let Some((w, h, scale)) = screen {
+            return swift_error(&json_of(unsafe { ls_hs_super_screen(self.0, w, h, scale) })).map_or(Ok(()), Err);
+        }
         if unsafe { ls_hs_privacy_dark(self.0, true) } {
             Ok(())
         } else {
@@ -538,7 +549,11 @@ impl Privacy for MacPrivacy {
     }
 
     fn displays_on(&mut self) {
-        unsafe { ls_hs_privacy_dark(self.0, false) };
+        let goes_on = ctx(self.0).is_some_and(|c| !c.link.stopped());
+        unsafe {
+            ls_hs_super_screen_off(self.0, goes_on);
+            ls_hs_privacy_dark(self.0, false);
+        }
     }
 }
 
@@ -1082,6 +1097,19 @@ pub extern "C" fn uulan_hs_announce(id: u64, first_id: u32, chroma_444: bool) {
     if let Some(f) = f {
         f(first_id, chroma_444);
     }
+}
+
+/// The stream goes on from another display (超级屏, or back) with frame `first_id`.
+#[no_mangle]
+pub extern "C" fn uulan_hs_switched(id: u64, first_id: u32, native_w: u32, native_h: u32, w: u32, h: u32, chroma_444: bool) {
+    let Some(c) = ctx(id) else { return };
+    let (info, chroma_changed) = {
+        let mut i = c.info.lock().unwrap();
+        let changed = i.chroma_444 != chroma_444;
+        (i.native, i.base, i.size, i.chroma_444) = ((native_w, native_h), (w, h), (w, h), chroma_444);
+        (i.clone(), changed)
+    };
+    c.link.video_switched(info, first_id, chroma_changed);
 }
 
 /// A message to the viewer (pointer shapes).

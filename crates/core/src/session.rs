@@ -121,8 +121,8 @@ pub struct Privacy {
     /// Falling back from 熄屏 to 隐私屏 for an older host (so the note lands on PRIVACY_ON and
     /// isn't overwritten 2 ms later).
     fallback: bool,
-    /// 超级屏: the size (width, height, scale %) asked for the virtual monitor a Windows host shows
-    /// while its displays are dark. None (plain 熄屏): this viewer's screen.
+    /// 超级屏: the size (width, height, scale %) asked for the virtual monitor the host's windows
+    /// gather on while its displays are dark (OWN_SCREEN: this viewer's). None: plain 熄屏.
     pub screen: Option<Screen>,
 }
 
@@ -131,12 +131,12 @@ pub type Screen = (u16, u16, u16);
 
 /// The sizes 超级屏 offers. None: this viewer's screen, its pixels and its scale (a Retina Mac
 /// gets a Windows desktop as sharp as its own).
-pub const SUPER_SCREENS: [(&str, Option<Screen>); 5] = [
-    ("和本机屏幕一样（分辨率、缩放都一致，最清晰）", None),
-    ("2560 × 1440", Some((2560, 1440, 100))),
-    ("3440 × 1440（21:9 超宽）", Some((3440, 1440, 100))),
-    ("3840 × 2160（4K）", Some((3840, 2160, 100))),
-    ("5120 × 1440（32:9 超宽）", Some((5120, 1440, 100))),
+pub const SUPER_SCREENS: [(&str, Screen); 5] = [
+    ("和本机屏幕一样（分辨率、缩放都一致，最清晰）", crate::proto::OWN_SCREEN),
+    ("2560 × 1440", (2560, 1440, 100)),
+    ("3440 × 1440（21:9 超宽）", (3440, 1440, 100)),
+    ("3840 × 2160（4K）", (3840, 2160, 100)),
+    ("5120 × 1440（32:9 超宽）", (5120, 1440, 100)),
 ];
 
 impl Privacy {
@@ -177,14 +177,14 @@ impl Privacy {
     /// 超级屏 at `screen` was picked: the host's windows gather on one virtual monitor of that size
     /// (熄屏 with a size), also when its displays are dark already. Picking the one that is on
     /// ends it. The mode to send (with `self.screen`), and what to show until the host answers.
-    pub fn super_screen(&mut self, screen: Option<Screen>) -> (u8, &'static str) {
+    pub fn super_screen(&mut self, screen: Screen) -> (u8, &'static str) {
         use crate::proto::*;
-        if self.dark() && self.screen == screen {
+        if self.dark() && self.screen == Some(screen) {
             return self.toggle(PRIVACY_MODE_DISPLAYS_OFF);
         }
         self.asked = PRIVACY_MODE_DISPLAYS_OFF;
         self.fallback = false;
-        self.screen = screen;
+        self.screen = Some(screen);
         (self.asked, "正在切换到超级屏（要几秒）…")
     }
 
@@ -216,7 +216,7 @@ impl Privacy {
                 "对方的 uulan 版本较旧，不支持熄屏，已改用隐私屏：对方的显示器盖住了"
             }
             PRIVACY_ON if asked == PRIVACY_MODE_DISPLAYS_OFF && self.screen.take().is_some() => {
-                "对方电脑开不了超级屏（要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
+                "对方电脑开不了超级屏（Windows 要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
             }
             PRIVACY_ON if asked == PRIVACY_MODE_DISPLAYS_OFF => {
                 "对方电脑没法熄屏（Windows 要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
@@ -368,15 +368,20 @@ mod tests {
         let mut p = Privacy::default();
         assert_eq!(p.super_screen(wide).0, PRIVACY_MODE_DISPLAYS_OFF);
         assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
-        assert_eq!((p.reapply(), p.screen), (Some(PRIVACY_MODE_DISPLAYS_OFF), wide));
+        assert_eq!((p.reapply(), p.screen), (Some(PRIVACY_MODE_DISPLAYS_OFF), Some(wide)));
         // Another size while it is on; the same one again turns it off.
         assert_eq!(p.super_screen(own).0, PRIVACY_MODE_DISPLAYS_OFF);
-        p.on_state(PRIVACY_DISPLAYS_OFF);
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
         assert_eq!(p.super_screen(uhd).0, PRIVACY_MODE_DISPLAYS_OFF);
         assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
         assert_eq!(p.super_screen(uhd).0, PRIVACY_MODE_OFF);
         assert!(p.on_state(PRIVACY_OFF).0.unwrap().contains("已恢复"));
         assert_eq!(p.screen, None);
+        // From 熄屏 to 超级屏 this viewer's size: not the same (a Mac's 熄屏 leaves the windows).
+        p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF);
+        assert_eq!(p.super_screen(own).0, PRIVACY_MODE_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF);
         // 熄屏 picked while it is on ends it too; 熄屏 itself has no size.
         p.super_screen(wide);
         p.on_state(PRIVACY_DISPLAYS_OFF);

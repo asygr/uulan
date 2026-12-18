@@ -40,6 +40,9 @@ final class VirtualScreen {
     private static var users = 0
     private static var removal: DispatchWorkItem?
     private static let queue = DispatchQueue(label: "uulan.virtual-screen")
+    /// The displays this process made, by id (a lock of its own: `lock` may be held then).
+    private static let specsLock = NSLock()
+    private static var specs: [CGDirectDisplayID: Spec] = [:]
 
     private let handle: UnsafeMutableRawPointer
     let id: CGDirectDisplayID
@@ -58,11 +61,23 @@ final class VirtualScreen {
         return activeDisplays().filter { $0 != ours && !isPlaceholder($0) && CGDisplayVendorNumber($0) != vendor }
     }
 
+    /// Those and the ones mirroring another display (超级屏 mirrors them all: not active then).
+    static func realOnlineDisplays() -> [CGDirectDisplayID] {
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &n)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
+        CGGetOnlineDisplayList(n, &ids, &n)
+        lock.lock()
+        let ours = current?.id
+        lock.unlock()
+        return ids.prefix(Int(n)).filter { $0 != ours && !isPlaceholder($0) && CGDisplayVendorNumber($0) != vendor }
+    }
+
     static func isPlaceholder(_ id: CGDirectDisplayID) -> Bool {
         CGDisplayVendorNumber(id) == placeholderVendor && CGDisplayModelNumber(id) == placeholderModel
     }
 
-    private static func activeDisplays() -> [CGDirectDisplayID] {
+    static func activeDisplays() -> [CGDirectDisplayID] {
         var n: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &n)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
@@ -135,6 +150,9 @@ final class VirtualScreen {
         queue.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
+    /// A display of its own (超级屏: SuperScreen), not the one sessions share; gone with the object.
+    static func make(_ spec: Spec) -> VirtualScreen? { VirtualScreen(spec) }
+
     private init?(_ spec: Spec) {
         var displayId: CGDirectDisplayID = 0
         var actualHz: UInt32 = 0
@@ -154,6 +172,7 @@ final class VirtualScreen {
         self.id = displayId
         self.requestedSpec = spec
         self.spec = effectiveSpec
+        Self.specsLock.lock(); Self.specs[displayId] = effectiveSpec; Self.specsLock.unlock()
         // It comes online asynchronously.
         let deadline = Date().addingTimeInterval(3)
         while !Self.activeDisplays().contains(id) && Date() < deadline {
@@ -168,6 +187,7 @@ final class VirtualScreen {
     }
 
     deinit {
+        Self.specsLock.lock(); Self.specs[id] = nil; Self.specsLock.unlock()
         uulan_vd_destroy(handle)
     }
 
@@ -192,11 +212,11 @@ final class VirtualScreen {
         return "\(now.pixelWidth)x\(now.pixelHeight) as \(now.width)x\(now.height) \(Int(now.refreshRate))Hz\(main)"
     }
 
-    /// The spec of the display this process made, if `id` is it (for when CoreGraphics doesn't
+    /// The spec of a display this process made, if `id` is one (for when CoreGraphics doesn't
     /// list its mode here).
     static func spec(of id: CGDirectDisplayID) -> Spec? {
-        lock.lock()
-        defer { lock.unlock() }
-        return current.flatMap { $0.id == id ? $0.spec : nil }
+        specsLock.lock()
+        defer { specsLock.unlock() }
+        return specs[id]
     }
 }

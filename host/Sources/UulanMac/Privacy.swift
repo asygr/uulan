@@ -112,11 +112,12 @@ final class PrivacyScreen {
         return true
     }
 
-    /// Zero gamma tables on the real displays (not the virtual one the session may stream).
+    /// Zero gamma tables on the real displays (not the virtual one the session may stream),
+    /// those mirroring it for 超级屏 too.
     private func darken() -> Int {
         let zero: [CGGammaValue] = [0, 0]
         var n = 0
-        for id in VirtualScreen.realDisplays() where CGSetDisplayTransferByTable(id, 2, zero, zero, zero) == .success {
+        for id in VirtualScreen.realOnlineDisplays() where CGSetDisplayTransferByTable(id, 2, zero, zero, zero) == .success {
             n += 1
         }
         return n

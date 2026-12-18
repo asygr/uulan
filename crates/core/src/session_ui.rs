@@ -626,13 +626,12 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             if st.can(proto::CAP_PRIVACY_DISPLAYS_OFF) {
                 out.push(Entry::cmd("熄屏", Cmd::DisplayOff, st.privacy.dark()).with_icon(Icon::DisplayOff));
             }
-            // A host that can make a virtual monitor the viewer's size (a Mac's 熄屏 only blacks
-            // out the displays it has). Unknown before the stream: not offered.
+            // A host that can make a virtual monitor. Unknown before the stream: not offered.
             if st.stream.is_some_and(|i| i.caps & proto::CAP_SUPER_SCREEN != 0) {
                 let items = SUPER_SCREENS
                     .iter()
                     .enumerate()
-                    .map(|(k, (name, size))| Entry::cmd(*name, Cmd::SuperScreen(k), st.privacy.dark() && st.privacy.screen == *size))
+                    .map(|(k, (name, size))| Entry::cmd(*name, Cmd::SuperScreen(k), st.privacy.dark() && st.privacy.screen == Some(*size)))
                     .collect();
                 out.push(Entry::sub("超级屏", Icon::Resolution, items));
             }

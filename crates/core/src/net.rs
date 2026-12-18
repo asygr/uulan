@@ -810,7 +810,8 @@ impl InputSender {
 
     /// Privacy screen on the host (PRIVACY_MODE_*): its own displays go black (or show the
     /// viewer's picture) or go dark; the stream doesn't. `screen`: for PRIVACY_MODE_DISPLAYS_OFF,
-    /// the virtual monitor a Windows host shows meanwhile (超级屏); None: this viewer's screen.
+    /// the virtual monitor the host's windows gather on meanwhile (超级屏; OWN_SCREEN: the size of
+    /// this viewer's); None: just dark (a Windows host takes that as OWN_SCREEN).
     pub fn privacy(&self, mode: u8, screen: Option<crate::session::Screen>) {
         if mode != PRIVACY_MODE_OFF {
             self.sync_privacy_image();

@@ -363,6 +363,10 @@ impl Privacy for WinPrivacy {
         }
     }
 
+    fn dark_gathers_windows(&self) -> bool {
+        true
+    }
+
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> Result<()> {
         let spec = match screen {
             Some(s) => super::vdisplay::Spec::new(Some(s), (0, 0), self.want.hz),

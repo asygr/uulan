@@ -118,6 +118,7 @@ impl PrivacyCtl {
         let Some(p) = st.adapter.as_mut() else {
             return Some(if req == PRIVACY_MODE_OFF || req == OFF_AT_HOST { PRIVACY_OFF } else { PRIVACY_UNSUPPORTED });
         };
+        let screen = screen.filter(|&s| s != OWN_SCREEN || !p.dark_gathers_windows());
         // Another size: the real displays come back in between (there must always be one).
         let mut was_dark = false;
         if req != PRIVACY_MODE_DISPLAYS_OFF || st.dark.is_some_and(|d| d != screen) {
@@ -345,6 +346,40 @@ mod tests {
         let s = seen.clone();
         p.end(true, Box::new(move || s.lock().unwrap().push("let go")));
         assert_eq!(*seen.lock().unwrap(), ["cover going up", "cover", "uncover", "let go"]);
+    }
+
+    /// Where 熄屏 gathers the windows on a virtual display itself (Windows), 超级屏 of the viewer's
+    /// own size is the same thing and changes nothing; elsewhere (Mac) it is another.
+    #[test]
+    fn super_screen_of_the_viewers_size_after_dark() {
+        struct Dark {
+            gathers: bool,
+            seen: Arc<Mutex<Vec<Option<(u16, u16, u16)>>>>,
+        }
+        impl Privacy for Dark {
+            fn cover(&mut self, _: Option<Vec<u8>>, _: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
+                Ok("test".into())
+            }
+            fn uncover(&mut self) {}
+            fn set_image(&mut self, _: Option<Vec<u8>>) {}
+            fn dark_gathers_windows(&self) -> bool {
+                self.gathers
+            }
+            fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
+                self.seen.lock().unwrap().push(screen);
+                Ok(())
+            }
+            fn displays_on(&mut self) {}
+        }
+        let wide = (3440, 1440, 100);
+        for (gathers, want) in [(true, vec![None, Some(wide)]), (false, vec![None, Some(OWN_SCREEN), Some(wide)])] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let p = PrivacyCtl::new(Some(Box::new(Dark { gathers, seen: seen.clone() })), &link());
+            for screen in [None, Some(OWN_SCREEN), Some(wide)] {
+                assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, screen)), Some(PRIVACY_DISPLAYS_OFF));
+            }
+            assert_eq!(*seen.lock().unwrap(), want);
+        }
     }
 
     #[test]

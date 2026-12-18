@@ -52,6 +52,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayID: CGDirectDisplayID = 0
     /// Windows left out of the picture (the privacy screen). On configQueue.
     private var excludedIDs: [CGWindowID] = []
+    /// Between `pause` and `resume`: nothing is captured, and the display may be gone. On configQueue.
+    private var paused = false
     /// Active pixel format of the stream (420v, 444v, or 32BGRA fallback).
     private(set) var pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
@@ -116,6 +118,11 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func setFilter(_ ids: [CGWindowID], revision: UInt64, attempt: Int, done: @escaping (Bool) -> Void) {
         guard revision == filterRevision, let cfg = streamConfig else { done(false); return }
         if ids == excludedIDs { done(true); return }
+        if paused {
+            excludedIDs = ids   // `resume` leaves them out
+            done(true)
+            return
+        }
         guard let content = try? Self.shareableContent(),
               let display = content.displays.first(where: { $0.displayID == displayID }) else {
             if ids.isEmpty { excludedIDs = [] }
@@ -182,6 +189,48 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             pixelFormat = cfg.pixelFormat
             streamConfig = cfg
+        }
+    }
+
+    /// Stops capturing until `resume`: the display is about to go (one that vanishes under the
+    /// capture looks like the user ending the sharing).
+    func pause() {
+        configQueue.sync {
+            paused = true
+            stopSources()
+        }
+    }
+
+    var isPaused: Bool { configQueue.sync { paused } }
+
+    /// Captures `display` from now on, at a new size. Waits for it and for the windows left out to
+    /// be listed, up to 5 s. Still paused when it throws.
+    func resume(on display: CGDirectDisplayID, width: Int, height: Int, fps: Int) throws {
+        let deadline = Date().addingTimeInterval(5)
+        var failure: Error = HostError.capture("display \(display) (or the privacy windows on it) not listed")
+        while true {
+            // (In between, new privacy windows for the new display can be announced.)
+            let started = try configQueue.sync { () -> Bool in
+                guard let cfg = streamConfig else { throw HostError.capture("stopped meanwhile") }
+                guard let content = try? Self.shareableContent(),
+                      let found = content.displays.first(where: { $0.displayID == display }) else { return false }
+                let windows = content.windows.filter { excludedIDs.contains($0.windowID) }
+                guard windows.count == excludedIDs.count else { return false }
+                displayID = display
+                activeFps = max(10, fps)
+                preferDisplayStream = displayRefreshRate(display) > 60 && activeFps > 60 &&
+                    ProcessInfo.processInfo.environment["UULAN_CAPTURE"] != "sck"
+                cfg.width = width
+                cfg.height = height
+                // Right after a change of the arrangement this can fail for a moment.
+                do { try startSources(display: found, windows: windows, cfg: cfg) }
+                catch { failure = error; return false }
+                paused = false
+                return true
+            }
+            if started { return }
+            guard Date() < deadline else { throw failure }
+            Thread.sleep(forTimeInterval: 0.1)
         }
     }
 
@@ -719,7 +768,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Wait for the same display and all required exclusions. Size and rate may have
     /// changed in the meantime. A stopped session cancels pending retries.
     private func restart(attempt: Int) {
-        guard let cfg = streamConfig, stream == nil, displayStream == nil else { return }
+        guard let cfg = streamConfig, !paused, stream == nil, displayStream == nil else { return }
         do {
             let content = try Self.shareableContent()
             let windows = content.windows.filter { excludedIDs.contains($0.windowID) }

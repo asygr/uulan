@@ -69,8 +69,8 @@ void uulan_net_privacy(const UulanNet *h, bool on);
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY
 /// (a = state, data = what to tell the user).
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
-/// 超级屏: mode 2 with the size of the virtual monitor a Windows host shows meanwhile (pixels,
-/// scale in percent) instead of this viewer's screen.
+/// 超级屏: mode 2 with the size of the virtual monitor the host's windows gather on (pixels,
+/// scale in percent; 0 x 0: this viewer's screen).
 void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
 /// Picks 超级屏 size `index` of the shared list (again: off); the note to show (free with
 /// uulan_free_string).
@@ -267,6 +267,10 @@ bool uulan_hs_region_finish(uint64_t id, const uint8_t *au, size_t len, bool key
 /// In ls_hs_video_resize, before the new encoder takes a frame: its first frame id and whether it
 /// is 4:4:4 (the viewer hears the new size first).
 void uulan_hs_announce(uint64_t id, uint32_t first_id, bool chroma_444);
+/// The stream moves to another display (超级屏, or back), before the new encoder takes a frame:
+/// its first frame id, the display's pixels, the stream's size and whether it is 4:4:4.
+void uulan_hs_switched(uint64_t id, uint32_t first_id, uint32_t native_w, uint32_t native_h, uint32_t w, uint32_t h,
+                       bool chroma_444);
 /// A message to the viewer on the control connection (pointer shapes).
 void uulan_hs_send(uint64_t id, uint8_t type, const uint8_t *data, size_t len);
 /// A keyframe for the viewer (throttled).

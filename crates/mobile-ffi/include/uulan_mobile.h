@@ -129,8 +129,8 @@ void uulan_net_visible(const UulanNet *h, bool visible);
 void uulan_net_privacy(const UulanNet *h, bool on); // older apps: the black cover or off
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY.
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
-/// 超级屏: mode 2 with the size of the virtual monitor a Windows host shows meanwhile (pixels,
-/// scale in percent) instead of this viewer's screen.
+/// 超级屏: mode 2 with the size of the virtual monitor the host's windows gather on (pixels,
+/// scale in percent; 0 x 0: this viewer's screen).
 void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
 /// Picks 超级屏 size `index` of uulan_mobile_super_screens (picked again: off). Returns the note to
 /// show (free with uulan_free_string).

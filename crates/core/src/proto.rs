@@ -230,6 +230,9 @@ pub const CAP_PRIVACY_COVER: u32 = 1 << 0;
 pub const CAP_PRIVACY_DISPLAYS_OFF: u32 = 1 << 1;
 /// DISPLAYS_OFF with the viewer's screen trailer: a virtual display the viewer's size (超级屏).
 pub const CAP_SUPER_SCREEN: u32 = 1 << 2;
+/// T_PRIVACY's screen for 超级屏 the size of the viewer's own (hosts before 2026-12-19 take it as
+/// none given, which is the same on Windows).
+pub const OWN_SCREEN: (u16, u16, u16) = (0, 0, 0);
 /// T_PRIVACY_IMAGE: a picture on the cover.
 pub const CAP_PRIVACY_IMAGE: u32 = 1 << 3;
 /// T_SECURE_DESKTOP: the host says when the lock screen / an elevation prompt is up.

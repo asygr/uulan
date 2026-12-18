@@ -266,8 +266,13 @@ pub trait Privacy: Send {
     fn cover(&mut self, image: Option<Vec<u8>>, on_hotkey: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String>;
     fn uncover(&mut self);
     fn set_image(&mut self, image: Option<Vec<u8>>);
-    /// Displays dark. `screen`: the viewer's screen, for a virtual display that size (超级屏);
-    /// the platform moves the stream to it (`SessionLink::video_switched`).
+    /// 熄屏 itself gathers the windows on a virtual display the size of the viewer's screen
+    /// (Windows), so 超级屏 of that size is the same: `displays_off(None)`.
+    fn dark_gathers_windows(&self) -> bool {
+        false
+    }
+    /// Displays dark. `screen`: 超级屏, the windows on a virtual display that size (OWN_SCREEN: the
+    /// viewer's); the platform moves the stream to it (`SessionLink::video_switched`).
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()>;
     /// Displays back (and the stream on the display it started on).
     fn displays_on(&mut self);

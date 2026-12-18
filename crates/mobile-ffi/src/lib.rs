@@ -779,8 +779,8 @@ pub(crate) fn privacy_ask(s: &NetSession, mode: u8) {
     s.input.privacy(mode, None);
 }
 
-/// 超级屏: mode 2 of uulan_net_privacy_mode with the size of the virtual monitor a Windows host
-/// shows meanwhile (pixels, scale in percent) instead of this viewer's screen.
+/// 超级屏: mode 2 of uulan_net_privacy_mode with the size of the virtual monitor the host's windows
+/// gather on (pixels, scale in percent; 0 × 0: this viewer's screen).
 #[no_mangle]
 pub unsafe extern "C" fn uulan_net_super_screen(h: *const NetSession, w: u16, hgt: u16, scale: u16) {
     if !h.is_null() {
@@ -799,7 +799,7 @@ pub(crate) fn super_screens_json() -> String {
         .iter()
         .enumerate()
         .map(|(k, (label, size))| {
-            let (w, h, scale) = size.unwrap_or((0, 0, 0));
+            let (w, h, scale) = *size;
             serde_json::json!({"index": k, "label": label, "width": w, "height": h, "scale": scale})
         })
         .collect();
@@ -824,7 +824,7 @@ pub(crate) fn super_screen_current(s: &NetSession) -> i32 {
     if !p.dark() {
         return -1;
     }
-    uulan_core::session::SUPER_SCREENS.iter().position(|(_, size)| *size == p.screen).map_or(-1, |k| k as i32)
+    uulan_core::session::SUPER_SCREENS.iter().position(|(_, size)| Some(*size) == p.screen).map_or(-1, |k| k as i32)
 }
 
 #[no_mangle]

@@ -507,6 +507,8 @@ impl Session {
                 let mode = r.u8().unwrap_or(PRIVACY_MODE_OFF);
                 let screen = match (r.u16(), r.u16(), r.u16()) {
                     (Some(w), Some(h), Some(s)) if w > 0 && h > 0 => Some((w, h, s)),
+                    // 超级屏 the size of the viewer's own screen.
+                    (Some(_), Some(_), Some(_)) => Some(OWN_SCREEN),
                     _ => None,
                 };
                 if let Some(p) = self.privacy.get() {

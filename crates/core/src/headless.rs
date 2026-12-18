@@ -28,8 +28,8 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut viewport_sent = false;
     let mut privacy_sent = (false, false);
     let mut privacy_swapped = false;
-    // Test hook: UULAN_TEST_SUPER_SCREEN=WxH[;WxH…]: 超级屏 at that size 2 s in, the next one every
-    // 10 s, then off.
+    // Test hook: UULAN_TEST_SUPER_SCREEN=WxH[;WxH…]: 超级屏 at that size (0x0: --screen's) 2 s in,
+    // the next one every 10 s, then off.
     let mut super_screens: Vec<Option<crate::session::Screen>> = std::env::var("UULAN_TEST_SUPER_SCREEN")
         .map(|v| {
             let size = |t: &str| t.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?, 100)));
