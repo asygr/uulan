@@ -39,7 +39,7 @@ extern "C" {
     /// `keycode`: the macOS virtual key code (uulan_core::keymap::to_mac).
     fn ls_hs_key(id: u64, keycode: u16, down: bool, repeat: bool);
     fn ls_hs_button(id: u64, button: u8, down: bool, x: u16, y: u16, at_current: bool);
-    fn ls_hs_scroll(id: u64, dx: i16, dy: i16);
+    fn ls_hs_scroll(id: u64, dx: i16, dy: i16, precise: bool);
     fn ls_hs_move(id: u64, x: u16, y: u16);
     fn ls_hs_rel(id: u64, dx: i16, dy: i16);
     fn ls_hs_release_all(id: u64);
@@ -417,8 +417,8 @@ impl Input for MacInput {
     fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool) {
         unsafe { ls_hs_button(self.0, button, down, x, y, at_current) };
     }
-    fn scroll(&self, dx: i16, dy: i16) {
-        unsafe { ls_hs_scroll(self.0, dx, dy) };
+    fn scroll(&self, dx: i16, dy: i16, precise: bool) {
+        unsafe { ls_hs_scroll(self.0, dx, dy, precise) };
     }
     fn mouse_move(&self, x: u16, y: u16) {
         unsafe { ls_hs_move(self.0, x, y) };

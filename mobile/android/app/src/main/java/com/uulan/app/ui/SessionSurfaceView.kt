@@ -100,7 +100,7 @@ class SessionSurfaceView(
         }
 
         override fun scroll(dx: Int, dy: Int) {
-            engine.sendScroll(dx, dy)
+            engine.sendScroll(dx, dy, precise = true)
         }
 
         override fun onLayoutChanged() {
@@ -439,7 +439,7 @@ class SessionSurfaceView(
                 if (v != 0 || h != 0) {
                     scrollRestV -= v
                     scrollRestH -= h
-                    engine.sendScroll(h, v)
+                    engine.sendScroll(h, v, preciseScroll(event))
                 }
             }
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
@@ -477,12 +477,16 @@ class SessionSurfaceView(
             MotionEvent.ACTION_SCROLL -> {
                 val v = (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).roundToInt()
                 val h = (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).roundToInt()
-                if (v != 0 || h != 0) engine.sendScroll(h, v)
+                if (v != 0 || h != 0) engine.sendScroll(h, v, preciseScroll(event))
             }
         }
         updateMouseButtons(event.buttonState)
         return true
     }
+
+    /** A mouse wheel moves whole notches; a touchpad scrolls in fractions of one. */
+    private fun preciseScroll(event: MotionEvent): Boolean =
+        event.getAxisValue(MotionEvent.AXIS_VSCROLL) % 1f != 0f || event.getAxisValue(MotionEvent.AXIS_HSCROLL) % 1f != 0f
 
     private fun mouseAt(x: Float, y: Float) {
         if (!mouseInUse) {

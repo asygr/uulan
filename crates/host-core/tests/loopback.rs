@@ -15,6 +15,7 @@ const NATIVE: (u32, u32) = (2560, 1440);
 struct Seen {
     keys: Vec<(u16, bool)>,
     moves: Vec<(u16, u16)>,
+    scrolls: Vec<(i16, i16, bool)>,
     rates: Vec<(u32, u32)>,
     resizes: Vec<(u32, u32)>,
     privacy: Vec<&'static str>,
@@ -156,7 +157,9 @@ impl Input for FakeInput {
         self.0.lock().unwrap().keys.push((sc, down));
     }
     fn button(&self, _: u8, _: bool, _: u16, _: u16, _: bool) {}
-    fn scroll(&self, _: i16, _: i16) {}
+    fn scroll(&self, dx: i16, dy: i16, precise: bool) {
+        self.0.lock().unwrap().scrolls.push((dx, dy, precise));
+    }
     fn mouse_move(&self, x: u16, y: u16) {
         self.0.lock().unwrap().moves.push((x, y));
     }
@@ -268,11 +271,15 @@ fn viewer_and_engine_over_loopback() {
     client.input.key(0x1E, false);
     client.input.mouse_move(100, 200);
     client.input.clipboard("hello from the viewer");
+    // A wheel notch, then trackpad pixels: the host is told which is which.
+    client.input.scroll(0, 120, false);
+    client.input.scroll(-3, 7, true);
     wait_for("input", || {
         let s = seen.lock().unwrap();
-        s.keys.len() >= 2 && !s.moves.is_empty() && !s.texts.is_empty()
+        s.keys.len() >= 2 && !s.moves.is_empty() && !s.texts.is_empty() && s.scrolls.len() >= 2
     });
     assert_eq!(seen.lock().unwrap().keys[..2], [(0x1E, true), (0x1E, false)]);
+    assert_eq!(seen.lock().unwrap().scrolls[..2], [(0, 120, false), (-3, 7, true)]);
     assert_eq!(seen.lock().unwrap().texts[0], "hello from the viewer");
 
     // The window shrinks: the stream follows, announced before its first frame.

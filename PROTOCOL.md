@@ -21,7 +21,7 @@ u8  type
 | 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 局部更新），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。只在 HEVC、被控端有 `CAP_HEVC_REGIONS` 时同意区域更新；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
-| 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上） |
+| 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上）, u8 flags（bit0=连续滚动：触控板、触摸屏手指拖动、控制端已经平滑过的滚轮，不是一格一格的鼠标滚轮。Mac 被控端给这种滚动打上 Mos 自己的"已平滑"标记，Mos 不再二次平滑放大；滚轮格照常交给 Mos。旧控制端不带这个字节，按滚轮处理；旧被控端忽略它） |
 | 0x06 RequestKeyframe | C→H | 空 |
 | 0x07 CursorShape | H→C | u32 id, u16 hot_x, u16 hot_y, u16 w, u16 h, w*h*4 字节 BGRA（非预乘） |
 | 0x08 CursorSet | H→C | u32 id（之前发过的形状） |

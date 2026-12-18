@@ -1222,9 +1222,11 @@ class SessionEngine private constructor(context: Context) {
         }
     }
 
-    fun sendScroll(dx: Int, dy: Int) {
+    /** 1/120 notch units. [precise]: continuous scrolling (a finger drag, a touchpad), which the
+     *  host passes on without smoothing it again; false for whole mouse-wheel notches. */
+    fun sendScroll(dx: Int, dy: Int, precise: Boolean) {
         val h = handleRef.get()
-        if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netScroll(h, dx, dy)
+        if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netScroll(h, dx, dy, precise)
     }
 
     fun releaseAllInput() {

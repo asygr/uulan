@@ -127,7 +127,7 @@ object UulanNative {
         here: Boolean,
     )
 
-    @JvmStatic external fun netScroll(handle: Long, dx: Int, dy: Int)
+    @JvmStatic external fun netScroll(handle: Long, dx: Int, dy: Int, precise: Boolean)
 
     @JvmStatic external fun netReleaseAll(handle: Long)
 

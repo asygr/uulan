@@ -2362,7 +2362,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEWHEEL => {
             if ui.cursor_inside() {
                 if let Some(i) = ui.input() {
-                    i.scroll(0, ((wparam.0 >> 16) & 0xFFFF) as u16 as i16);
+                    let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                    i.scroll(0, d, d % 120 != 0);
                 }
             }
             LRESULT(0)
@@ -2370,7 +2371,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEHWHEEL => {
             if ui.cursor_inside() {
                 if let Some(i) = ui.input() {
-                    i.scroll(((wparam.0 >> 16) & 0xFFFF) as u16 as i16, 0);
+                    let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                    i.scroll(d, 0, d % 120 != 0);
                 }
             }
             LRESULT(0)

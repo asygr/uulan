@@ -18,6 +18,10 @@ pub const T_HELLO_ACK: u8 = 0x02;
 pub const T_KEY: u8 = 0x03;
 pub const T_MOUSE_BUTTON: u8 = 0x04;
 pub const T_SCROLL: u8 = 0x05;
+/// Scroll flags (trailing u8; older viewers leave it out, older hosts ignore it).
+/// Continuous scrolling (trackpad, touch, a wheel already smoothed on the viewer): the host
+/// passes it on as it is instead of letting a smoothing tool there (Mos) smooth it again.
+pub const SCROLL_F_PRECISE: u8 = 1 << 0;
 pub const T_REQUEST_KEYFRAME: u8 = 0x06;
 pub const T_CURSOR_SHAPE: u8 = 0x07;
 pub const T_CURSOR_SET: u8 = 0x08;

@@ -54,7 +54,7 @@ bool uulan_net_is_paste(const UulanNet *h, uint16_t scancode);
 void uulan_net_mouse_move(const UulanNet *h, uint16_t x, uint16_t y);
 void uulan_net_mouse_relative(const UulanNet *h, int32_t dx, int32_t dy);
 void uulan_net_mouse_button(const UulanNet *h, uint8_t button, bool down, uint16_t x, uint16_t y, bool here);
-void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy);
+void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy, bool precise);
 void uulan_net_release_all(const UulanNet *h);
 void uulan_net_clipboard(const UulanNet *h, const char *text);
 /// Announces copied files on the viewer's clipboard to the host (JSON {id, label, files, total,

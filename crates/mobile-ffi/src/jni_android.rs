@@ -454,11 +454,12 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netScroll(
     handle: jlong,
     dx: jint,
     dy: jint,
+    precise: jboolean,
 ) {
     let keep = session(handle);
     let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
     if !ptr.is_null() {
-        (*ptr).input.scroll(dx as i16, dy as i16);
+        (*ptr).input.scroll(dx as i16, dy as i16, precise != 0);
     }
 }
 

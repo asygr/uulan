@@ -1221,7 +1221,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         let iy = Int16(clamping: Int(scrollAcc.y.rounded(.towardZero)))
         scrollAcc.x -= Double(ix)
         scrollAcc.y -= Double(iy)
-        if ix != 0 || iy != 0 { session.scroll(dx: ix, dy: iy) }
+        if ix != 0 || iy != 0 { session.scroll(dx: ix, dy: iy, precise: e.hasPreciseScrollingDeltas) }
     }
 
     // MARK: window & chrome

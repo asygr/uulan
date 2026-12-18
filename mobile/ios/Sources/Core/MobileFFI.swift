@@ -273,7 +273,7 @@ enum MobileBridge {
             mouseMove: { h, x, y in uulan_net_mouse_move(h, x, y) },
             mouseRelative: { h, dx, dy in uulan_net_mouse_relative(h, dx, dy) },
             mouseButton: { h, b, down, x, y, atCurrent in uulan_net_mouse_button(h, b, down, x, y, atCurrent) },
-            scroll: { h, dx, dy in uulan_net_scroll(h, dx, dy) },
+            scroll: { h, dx, dy, precise in uulan_net_scroll(h, dx, dy, precise) },
             releaseAll: { h in uulan_net_release_all(h) },
             clipboard: { h, text in uulan_net_clipboard(h, text) },
             clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },

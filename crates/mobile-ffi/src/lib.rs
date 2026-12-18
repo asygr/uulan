@@ -659,9 +659,9 @@ pub unsafe extern "C" fn uulan_net_mouse_button(h: *const NetSession, button: u8
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn uulan_net_scroll(h: *const NetSession, dx: i16, dy: i16) {
+pub unsafe extern "C" fn uulan_net_scroll(h: *const NetSession, dx: i16, dy: i16, precise: bool) {
     if !h.is_null() {
-        (*h).input.scroll(dx, dy);
+        (*h).input.scroll(dx, dy, precise);
     }
 }
 

@@ -851,7 +851,9 @@ public func ls_hs_button(_ id: UInt64, _ button: UInt8, _ down: Bool, _ x: UInt1
 }
 
 @_cdecl("ls_hs_scroll")
-public func ls_hs_scroll(_ id: UInt64, _ dx: Int16, _ dy: Int16) { session(id)?.injector?.scroll(dx: dx, dy: dy) }
+public func ls_hs_scroll(_ id: UInt64, _ dx: Int16, _ dy: Int16, _ precise: Bool) {
+    session(id)?.injector?.scroll(dx: dx, dy: dy, precise: precise)
+}
 
 @_cdecl("ls_hs_move")
 public func ls_hs_move(_ id: UInt64, _ x: UInt16, _ y: UInt16) { session(id)?.injector?.mouseMove(x: x, y: y) }

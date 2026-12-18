@@ -680,10 +680,11 @@ impl InputSender {
         }
     }
 
-    /// Units of 1/120 wheel notch; dy > 0 scrolls up.
-    pub fn scroll(&self, dx: i16, dy: i16) {
-        let mut w = Writer::with_capacity(4);
-        w.i16(dx).i16(dy);
+    /// Units of 1/120 wheel notch; dy > 0 scrolls up. `precise`: continuous scrolling (trackpad,
+    /// touch), not wheel notches.
+    pub fn scroll(&self, dx: i16, dy: i16, precise: bool) {
+        let mut w = Writer::with_capacity(5);
+        w.i16(dx).i16(dy).u8(if precise { SCROLL_F_PRECISE } else { 0 });
         self.tcp_send(T_SCROLL, &w.0);
     }
 

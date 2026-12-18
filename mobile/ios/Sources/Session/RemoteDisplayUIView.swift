@@ -204,7 +204,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         viewModel.onVirtualMouseWheel = { [weak self] dy in
             guard let self else { return }
             let sign: Int16 = self.viewModel.mobilePrefs.naturalScroll ? 1 : -1
-            self.viewModel.session.scroll(dx: 0, dy: dy * sign)
+            self.viewModel.session.scroll(dx: 0, dy: dy * sign, precise: true)
         }
     }
 
@@ -806,7 +806,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         scrollAccumulator.x -= CGFloat(ix)
         scrollAccumulator.y -= CGFloat(iy)
         if ix != 0 || iy != 0 {
-            viewModel.session.scroll(dx: ix, dy: iy)
+            viewModel.session.scroll(dx: ix, dy: iy, precise: true)
         }
     }
 
