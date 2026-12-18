@@ -135,7 +135,7 @@ private final class SelfTest {
     private var hostHasSession: Bool? { TestHost.hasSession }
 
     private func params(password pw: String? = nil, port p: UInt16? = nil, hevc: Bool,
-                        clipboard: Bool = false, chroma444: Bool = false) -> ViewerParams {
+                        clipboard: Bool = false, chroma444: Bool = false, regions: Bool = false) -> ViewerParams {
         var v = ViewerParams(host: "127.0.0.1", password: pw ?? password)
         v.port = p ?? port
         v.fps = 60
@@ -144,6 +144,7 @@ private final class SelfTest {
         v.audio = true
         v.clipboard = clipboard
         v.chroma444 = chroma444
+        v.regions = regions
         return v
     }
 
@@ -389,6 +390,9 @@ private final class SelfTest {
         // Session E: HEVC 4:4:4 end-to-end hardware encode & decode loopback.
         runHevc444Test(hevc: hevc)
 
+        // Sessions F: HEVC region updates composed as the viewer window does, 4:2:0 and 4:4:4.
+        for c444 in [false, true] { runRegionsTest(hevc: hevc, chroma444: c444) }
+
         TestHost.stop()   // writes out the telemetry log
         latency(telemetryLog)
         return finish()
@@ -424,6 +428,90 @@ private final class SelfTest {
         check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && fmt444,
               "HEVC 4:4:4 硬编硬解出帧",
               "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，4:4:4=\(fmt444)")
+    }
+
+    /// A window of moving stripes and a block changing shade makes the host send region updates
+    /// (moves and atlases); the composed picture of the still window has to match the keyframe
+    /// asked for afterwards.
+    private func runRegionsTest(hevc: Bool, chroma444: Bool) {
+        let name = chroma444 ? "HEVC 4:4:4 局部更新" : "HEVC 局部更新"
+        guard hevc && regionUpdatesSupported() else {
+            note("\(name)：本机不支持（要 HEVC 硬解和 Metal），跳过")
+            return
+        }
+        let scene = DispatchQueue.main.sync { RegionScene() }
+        defer { DispatchQueue.main.sync { scene.close() } }
+        var f: ViewerSession?
+        do {
+            // At a rate whole pictures can't keep up with: otherwise the host may send only those.
+            var v = params(hevc: true, chroma444: chroma444, regions: true)
+            v.fps = min(144, displayRefreshRate(CGMainDisplayID()))
+            f = try ViewerSession.connect(v)
+        } catch {
+            check(false, "\(name)会话连接", "\(error)")
+            return
+        }
+        guard let sf = f else { return }
+        let i = sf.info
+        check(i.hevc && i.regions && i.chroma444 == chroma444, "\(name)协商",
+              "hevc=\(i.hevc) regions=\(i.regions) chroma444=\(i.chroma444)")
+        guard i.regions, let probe = try? RegionProbe(chroma444: i.chroma444) else { sf.close(); return }
+        // What the viewer's window has, too, on screen in a small one.
+        let renderer = VideoRenderer(hevc: true, chroma444: i.chroma444, regions: RegionParser.rust()) { [weak sf] in
+            sf?.requestKeyframeThrottled()
+        }
+        DispatchQueue.main.sync { scene.show(renderer.layer) }
+        sf.onFrame = { probe.push($0); renderer.push($0) }
+        sf.start()
+        defer {
+            sf.close()
+            _ = wait(3) { self.hostHasSession == false }
+        }
+        guard wait(5, { probe.snapshot().composed > 0 }) else {
+            check(false, "\(name)出画面", "5 s 内没拼出画面")
+            return
+        }
+        DispatchQueue.main.sync { scene.animate(true) }
+        // (The host may never choose moves for a 4:2:0 stream here: RegionComposeTests has those.)
+        wait(8) { let s = probe.snapshot(); return s.regions >= 60 && s.patches > 0 && (s.moves > 0 || !chroma444) }
+        DispatchQueue.main.sync { scene.animate(false) }
+        // Still: the host sharpens what it sent blurred, then sends nothing.
+        var (seen, since) = (-1, Clock.nowUs())
+        wait(4) {
+            let n = probe.snapshot().composed
+            if n != seen { (seen, since) = (n, Clock.nowUs()) }
+            return Clock.nowUs() &- since > 700_000
+        }
+        let st = probe.snapshot()
+        check(st.regions > 0 && st.patches > 0 && (st.moves > 0 || !chroma444) && st.errors == 0, "\(name)拼合",
+              "局部更新 \(st.regions) 帧（移动块 \(st.moves) 个，补丁 \(st.patches) 个，4:4:4 打包 \(st.packed) 帧），" +
+              "整帧 \(st.plain) 帧，出错 \(st.errors) 次")
+        guard let (composed, id) = probe.last() else { return }
+        sf.requestKeyframe()
+        guard wait(3, { probe.key(after: id) != nil }), let key = probe.key(after: id) else {
+            check(false, "\(name)与关键帧一致", "3 s 内没收到关键帧")
+            return
+        }
+        let rect = scene.rect(inStream: (i.width, i.height))
+        let (mean, worst, at) = RegionProbe.compare(composed, key, rect)
+        check(mean < 3 && worst < 16, "\(name)与关键帧一致",
+              String(format: "测试窗口 %d×%d 内亮度平均差 %.2f，最差 32×32 块 %.1f（在 %d,%d）",
+                     rect.width, rect.height, mean, worst, at.0, at.1))
+        guard #available(macOS 14.4, *) else { return }
+        // The layer shows it at the display's next refresh.
+        var shown: CVPixelBuffer?
+        var off = (255.0, 255.0)
+        let same = wait(2) {
+            shown = renderer.layer.sampleBufferRenderer.displayedPixelBuffer()
+            guard let shown, CVPixelBufferGetWidth(shown) == i.width, CVPixelBufferGetHeight(shown) == i.height else { return false }
+            let (m, w, _) = RegionProbe.compare(shown, key, rect)
+            off = (m, w)
+            return m < 3 && w < 16
+        }
+        let (count, failures) = renderer.takeShown()
+        check(same && count > 0 && failures == 0, "\(name)上屏",
+              shown == nil ? "读不到窗口里显示的画面（送显 \(count) 帧，失败 \(failures) 次）"
+                  : String(format: "送显 %d 帧，失败 %d 次；窗口里的画面和关键帧平均差 %.2f，最差块 %.1f", count, failures, off.0, off.1))
     }
 
     private func runBidirFileClipTest(hevc: Bool) {
@@ -844,5 +932,209 @@ private final class SelfTestDecoder {
 
     deinit {
         if let s = session { VTDecompressionSessionInvalidate(s) }
+    }
+}
+
+/// The region-update session's frames composed by the viewer's own compositor.
+private final class RegionProbe {
+    private let queue = DispatchQueue(label: "uulan.selftest.regions", qos: .userInteractive)
+    private let compositor: RegionCompositor
+    private let parser = RegionParser.rust()
+    private let lock = NSLock()
+    private var stats = (composed: 0, plain: 0, regions: 0, moves: 0, patches: 0, packed: 0, errors: 0)
+    private var latest: (CVPixelBuffer, UInt32)?
+    private var latestKey: (CVPixelBuffer, UInt32)?
+
+    init(chroma444: Bool) throws {
+        compositor = try RegionCompositor(chroma444: chroma444, parser: parser)
+    }
+
+    func push(_ f: VideoFrame) {
+        queue.async { [self] in apply(f) }
+    }
+
+    private func apply(_ f: VideoFrame) {
+        let size = latest.map { (CVPixelBufferGetWidth($0.0), CVPixelBufferGetHeight($0.0)) }
+        let u = f.isRegion ? size.flatMap { parser.decode(f.data, $0.0, $0.1, f.id) } : nil
+        do {
+            let picture = try compositor.apply(f)
+            lock.lock()
+            latest = (picture, f.id)
+            if f.key { latestKey = (picture, f.id) }
+            stats.composed += 1
+            if let u {
+                stats.regions += 1
+                stats.moves += u.moves.count
+                stats.patches += u.copies.count
+                if u.packed444 { stats.packed += 1 }
+            } else if !f.isRegion {
+                stats.plain += 1
+            }
+            lock.unlock()
+        } catch {
+            log("selftest: region frame \(f.id) rejected: \(error)")
+            compositor.invalidate()
+            lock.lock(); stats.errors += 1; lock.unlock()
+        }
+    }
+
+    func snapshot() -> (composed: Int, plain: Int, regions: Int, moves: Int, patches: Int, packed: Int, errors: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return stats
+    }
+
+    /// The last picture and its frame id.
+    func last() -> (CVPixelBuffer, UInt32)? {
+        queue.sync {}
+        lock.lock(); defer { lock.unlock() }
+        return latest
+    }
+
+    /// The last keyframe's picture, if it came after frame `id` (others may have followed it).
+    func key(after id: UInt32) -> CVPixelBuffer? {
+        lock.lock(); defer { lock.unlock() }
+        return latestKey.flatMap { $0.1 > id ? $0.0 : nil }
+    }
+
+    /// Luma differences inside `r`: the mean, and the worst 32×32 block's mean and where it is.
+    static func compare(_ a: CVPixelBuffer, _ b: CVPixelBuffer, _ r: (x: Int, y: Int, width: Int, height: Int))
+        -> (Double, Double, (Int, Int)) {
+        func luma(_ pb: CVPixelBuffer) -> (Int, Int) -> Int {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            if CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA {
+                let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+                let stride = CVPixelBufferGetBytesPerRow(pb)
+                return { x, y in
+                    let p = base + y * stride + 4 * x
+                    return (19 * Int(p[0]) + 183 * Int(p[1]) + 54 * Int(p[2])) >> 8
+                }
+            }
+            let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            return { x, y in Int(base[y * stride + x]) }
+        }
+        defer {
+            CVPixelBufferUnlockBaseAddress(a, .readOnly)
+            CVPixelBufferUnlockBaseAddress(b, .readOnly)
+        }
+        let (la, lb) = (luma(a), luma(b))
+        var total = 0, worst = 0.0, at = (0, 0)
+        for by in stride(from: r.y, to: r.y + r.height - 31, by: 32) {
+            for bx in stride(from: r.x, to: r.x + r.width - 31, by: 32) {
+                var sum = 0
+                for y in by..<by + 32 { for x in bx..<bx + 32 { sum += abs(la(x, y) - lb(x, y)) } }
+                total += sum
+                if Double(sum) / 1024 > worst { worst = Double(sum) / 1024; at = (bx, by) }
+            }
+        }
+        let n = (r.width / 32) * (r.height / 32) * 1024
+        return (n > 0 ? Double(total) / Double(n) : 0, worst, at)
+    }
+}
+
+/// A gray window on the main display: stripes scrolling up and a block changing shade.
+private final class RegionScene {
+    private let window: NSWindow
+    private let stripes = CALayer()
+    private let block = CALayer()
+    private var timer: Timer?
+    private var tick = 0
+    private static let size = CGSize(width: 480, height: 320)
+
+    init() {
+        let screen = NSScreen.screens[0].frame
+        let frame = NSRect(x: screen.minX + 160, y: screen.minY + 160, width: Self.size.width, height: Self.size.height)
+        window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.ignoresMouseEvents = true
+        window.backgroundColor = NSColor(white: 0.5, alpha: 1)
+        let view = NSView(frame: NSRect(origin: .zero, size: Self.size))
+        view.wantsLayer = true
+        view.layer!.masksToBounds = true
+        stripes.contents = Self.stripesImage()
+        stripes.frame = CGRect(x: 0, y: 0, width: Self.size.width, height: 2400)
+        stripes.contentsGravity = .resize
+        view.layer!.addSublayer(stripes)
+        block.frame = CGRect(x: 320, y: 96, width: 128, height: 128)
+        block.backgroundColor = CGColor(gray: 0.2, alpha: 1)
+        view.layer!.addSublayer(block)
+        window.contentView = view
+        window.orderFrontRegardless()
+    }
+
+    /// Lines of text-like dashes in shades of gray.
+    private static func stripesImage() -> CGImage? {
+        let (w, h) = (Int(size.width), 2400)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        ctx.setFillColor(gray: 0.92, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        var seed: UInt32 = 12345
+        func next(_ n: Int) -> Int { seed = seed &* 1_103_515_245 &+ 12345; return Int(seed >> 16) % n }
+        for line in stride(from: 8, to: h - 16, by: 20) {
+            var x = 12
+            while x < w - 40 {
+                let len = 8 + next(48)
+                ctx.setFillColor(gray: CGFloat(next(5)) * 0.12, alpha: 1)
+                ctx.fill(CGRect(x: x, y: line, width: min(len, w - 12 - x), height: 10))
+                x += len + 6 + next(10)
+            }
+        }
+        return ctx.makeImage()
+    }
+
+    func animate(_ on: Bool) {
+        timer?.invalidate()
+        timer = nil
+        guard on else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / Double(displayRefreshRate(CGMainDisplayID())), repeats: true) { [weak self] _ in self?.step() }
+    }
+
+    private func step() {
+        tick += 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        stripes.frame.origin.y = -CGFloat((tick * 6) % 2000)
+        block.backgroundColor = CGColor(gray: CGFloat(tick % 40) / 40, alpha: 1)
+        CATransaction.commit()
+    }
+
+    /// The window in stream pixels (the main display streamed at `size`), a margin left out.
+    func rect(inStream size: (Int, Int)) -> (x: Int, y: Int, width: Int, height: Int) {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let primary = NSScreen.screens[0].frame.height
+        let f = window.frame
+        let (sx, sy) = (Double(size.0) / bounds.width, Double(size.1) / bounds.height)
+        let top = primary - f.maxY - bounds.minY
+        let margin = 8.0
+        return (Int(((f.minX - bounds.minX) * sx + margin).rounded()), Int((top * sy + margin).rounded()),
+                Int((f.width * sx - 2 * margin).rounded()), Int((f.height * sy - 2 * margin).rounded()))
+    }
+
+    private var viewer: NSWindow?
+
+    /// `layer` in a small window of its own, next to the scene.
+    func show(_ layer: CALayer) {
+        let w = NSWindow(contentRect: NSRect(x: window.frame.maxX + 16, y: window.frame.minY, width: 96, height: 54),
+                         styleMask: .borderless, backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.level = .floating
+        w.ignoresMouseEvents = true
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 96, height: 54))
+        view.wantsLayer = true
+        layer.frame = view.bounds
+        view.layer!.addSublayer(layer)
+        w.contentView = view
+        w.orderFrontRegardless()
+        viewer = w
+    }
+
+    func close() {
+        animate(false)
+        viewer?.close()
+        viewer = nil
+        window.orderOut(nil)
+        window.close()
     }
 }

@@ -388,9 +388,17 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
-        regions: false,
+        // HEVC region updates: a viewer that composes them (the Mac one; they need no 4:4:4 decoder).
+        regions: hevc && flag("regions"),
     };
-    let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
+    let mut c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
+    // 4:4:4 granted without region updates (a Windows host, or one that couldn't make them) on a
+    // viewer that can't decode it: once more in 4:2:0, as the Windows viewer does.
+    if c.info.chroma_444 && !c.info.regions && p.regions && !flag("decodes_444") {
+        log("viewer: 4:4:4 granted without region updates, can't decode it here: again in 4:2:0");
+        drop(c);
+        c = net::connect(&host, port, &Params { chroma_444: false, ..p }).map_err(|e| format!("{e:#}"))?;
+    }
     #[cfg(unix)]
     let tcp_fd = c.tcp_fd();
     #[cfg(not(unix))]
@@ -438,6 +446,8 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "kbps": i.bitrate_kbps,
         "hevc": i.hevc,
         "chroma_444": i.chroma_444,
+        "regions": i.regions,
+        "dual_atlas": i.dual_atlas,
         "audio": i.audio,
         "clipboard": i.clipboard,
         "file_clip": i.file_clip,
@@ -906,6 +916,152 @@ pub(crate) fn net_stats_impl(s: &NetSession) -> (u64, u64, u64) {
         *w = Window { since_us: now, ..Window::default() };
     }
     (frames, bytes, rtt_us)
+}
+
+// ---- HEVC region updates (a viewer that composes them: the Mac one) ----
+
+/// A block of a region update: from (`src_x`, `src_y`) of its picture (an atlas, the canvas
+/// before the update for moves) to `x`, `y`, `w`, `h` of the canvas.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UulanRegionMove {
+    pub src_x: u16,
+    pub src_y: u16,
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// A region packet as `uulan_core::regions::Update::decode` reads it. The pictures are byte
+/// ranges of the packet: one Annex B access unit each (Route::Inline: the LZ4 row).
+#[repr(C)]
+#[derive(Default)]
+pub struct UulanRegionUpdate {
+    pub base: u32,
+    /// uulan_core::regions::Route: 2 moves only, 3 atlas, 4 masked (a whole-size picture of
+    /// which only the copies count), 5 inline.
+    pub route: u8,
+    /// The pictures have full chroma (Plan::packed_444).
+    pub packed_444: bool,
+    pub intra: bool,
+    pub second_intra: bool,
+    /// The first picture's size (route 3; 0 otherwise) and the second atlas' (0: none).
+    pub atlas_w: u16,
+    pub atlas_h: u16,
+    pub second_w: u16,
+    pub second_h: u16,
+    pub data_off: u32,
+    pub data_len: u32,
+    pub second_off: u32,
+    pub second_len: u32,
+    pub n_moves: u32,
+    pub n_copies: u32,
+    /// Copies taken from the first picture; the rest come from the second.
+    pub first_copies: u32,
+}
+
+/// The most blocks of one packet, moves or copies (uulan_core::regions' limit).
+pub const REGION_MAX_RUNS: usize = 8192;
+
+/// Reads region packet `bytes` for frame `id` of a `w`×`h` canvas into `out`, its moves and copies
+/// into `moves` and `copies` (room for `cap` each). False if it isn't a valid one.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_region_decode(
+    bytes: *const u8,
+    len: usize,
+    w: u32,
+    h: u32,
+    id: u32,
+    out: *mut UulanRegionUpdate,
+    moves: *mut UulanRegionMove,
+    copies: *mut UulanRegionMove,
+    cap: usize,
+) -> bool {
+    use uulan_core::regions::{Route, Update};
+    if bytes.is_null() || out.is_null() || moves.is_null() || copies.is_null() {
+        return false;
+    }
+    let packet = std::slice::from_raw_parts(bytes, len);
+    let Some(u) = Update::decode(packet, (w, h), id) else { return false };
+    let plan = &u.plan;
+    if plan.moves.len() > cap || plan.copies.len() > cap {
+        return false;
+    }
+    let block = |m: &uulan_core::regions::Move| UulanRegionMove {
+        src_x: m.src_x,
+        src_y: m.src_y,
+        x: m.dst.x,
+        y: m.dst.y,
+        w: m.dst.w,
+        h: m.dst.h,
+    };
+    for (i, m) in plan.moves.iter().enumerate() {
+        *moves.add(i) = block(m);
+    }
+    for (i, m) in plan.copies.iter().enumerate() {
+        *copies.add(i) = block(m);
+    }
+    let offset = |d: &[u8]| (d.as_ptr() as usize).saturating_sub(bytes as usize) as u32;
+    let (atlas_w, atlas_h) = match plan.route {
+        Route::Atlas => match plan.dimensions(w as u16, h as u16) {
+            Some(d) => d,
+            None => return false,
+        },
+        _ => (0, 0),
+    };
+    let mut r = UulanRegionUpdate {
+        base: u.base,
+        route: plan.route as u8,
+        packed_444: plan.packed_444,
+        intra: u.intra,
+        atlas_w,
+        atlas_h,
+        data_off: offset(u.data),
+        data_len: u.data.len() as u32,
+        n_moves: plan.moves.len() as u32,
+        n_copies: plan.copies.len() as u32,
+        first_copies: plan.copies.len() as u32,
+        ..Default::default()
+    };
+    if let Some(e) = &u.second {
+        r.second_intra = e.intra;
+        (r.second_w, r.second_h) = e.size;
+        r.second_off = offset(e.data);
+        r.second_len = e.data.len() as u32;
+        r.first_copies = e.first_copies as u32;
+    }
+    *out = r;
+    true
+}
+
+/// The NV12 picture of an inline packet's data (Route::Inline) for a `w`×`h` canvas: luma rows,
+/// then chroma rows, `*out_w` bytes each, into `out` (room for `cap` bytes). False if invalid.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_region_inline(
+    data: *const u8,
+    len: usize,
+    w: u16,
+    h: u16,
+    packed_444: bool,
+    out: *mut u8,
+    cap: usize,
+    out_w: *mut u16,
+    out_h: *mut u16,
+) -> bool {
+    if data.is_null() || out.is_null() || out_w.is_null() || out_h.is_null() {
+        return false;
+    }
+    let bytes = std::slice::from_raw_parts(data, len);
+    let Some((pixels, (pw, ph))) = uulan_core::regions::unpack_inline(bytes, w, h, packed_444) else {
+        return false;
+    };
+    if pixels.len() > cap {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), out, pixels.len());
+    (*out_w, *out_h) = (pw, ph);
+    true
 }
 
 #[no_mangle]

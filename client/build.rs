@@ -55,6 +55,7 @@ fn main() {
         "CoreVideo",
         "IOKit",
         "IOSurface",
+        "Metal",
         "ScreenCaptureKit",
         "ServiceManagement",
         "SystemConfiguration",

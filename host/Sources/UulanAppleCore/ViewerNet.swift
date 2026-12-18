@@ -71,6 +71,9 @@ public struct ViewerParams: Equatable, Sendable {
     /// The monitor the session window is shown on (physical pixels and scale in percent). Nil
     /// falls back to `ViewerSession.localScreen` / the main display.
     public var screen: (width: Int, height: Int, scale: Int)?
+    /// Ask for HEVC region updates (composed here: ViewerRegions.swift; they bring 4:4:4 without a
+    /// 4:4:4 decoder).
+    public var regions: Bool
 
     public init(
         host: String,
@@ -87,7 +90,8 @@ public struct ViewerParams: Equatable, Sendable {
         displayId: UInt32 = 0,
         cursorInVideo: Bool = false,
         viewport: (width: Int, height: Int)? = nil,
-        screen: (width: Int, height: Int, scale: Int)? = nil
+        screen: (width: Int, height: Int, scale: Int)? = nil,
+        regions: Bool = false
     ) {
         self.host = host
         self.port = port
@@ -104,6 +108,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.cursorInVideo = cursorInVideo
         self.viewport = viewport
         self.screen = screen
+        self.regions = regions
     }
 
     public static func == (lhs: ViewerParams, rhs: ViewerParams) -> Bool {
@@ -124,7 +129,8 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.viewport?.height == rhs.viewport?.height &&
             lhs.screen?.width == rhs.screen?.width &&
             lhs.screen?.height == rhs.screen?.height &&
-            lhs.screen?.scale == rhs.screen?.scale
+            lhs.screen?.scale == rhs.screen?.scale &&
+            lhs.regions == rhs.regions
     }
 }
 
@@ -137,6 +143,8 @@ public struct ViewerInfo: Equatable, Sendable {
     public var kbps = 0
     public var hevc = false
     public var chroma444 = false
+    /// The host sends HEVC region updates (composed by VideoRenderer).
+    public var regions = false
     public var audio = false
     public var clipboard = false
     /// Files copied on either side paste on the other (P.flagFileClip).
@@ -562,10 +570,15 @@ public final class ViewerSession {
 
     /// Blocking: TCP connect + Hello/HelloAck + UDP socket. Call `start()` after setting the callbacks.
     public static func connect(_ p: ViewerParams, ffi: UulanViewerFFI = UulanViewerFFI.shared) throws -> ViewerSession {
+        // Region updates bring 4:4:4 without a 4:4:4 decoder (Rust asks again in 4:2:0 if the host
+        // grants 4:4:4 without them).
+        let regions = p.hevc && p.regions && regionUpdatesSupported()
         var req: [String: Any] = [
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
-            "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
+            "audio": p.audio, "clipboard": p.clipboard,
+            "chroma_444": p.hevc && p.chroma444 && (hevc444Supported() || regions),
+            "regions": regions, "decodes_444": hevc444Supported(),
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]
         if let v = p.viewport, v.width > 0, v.height > 0 {
@@ -603,6 +616,7 @@ public final class ViewerSession {
         info.kbps = int("kbps")
         info.hevc = bool("hevc")
         info.chroma444 = bool("chroma_444")
+        info.regions = bool("regions")
         info.audio = bool("audio")
         info.clipboard = bool("clipboard")
         info.fileClip = bool("file_clip")

@@ -150,6 +150,9 @@ impl CodecPref {
 
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
+/// This viewer composes HEVC region updates (client/src/win/regions.rs, ViewerRegions.swift).
+pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos"));
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -159,7 +162,7 @@ pub struct Settings {
     pub custom_mbps: u32,
     pub codec: CodecPref,
     pub chroma_444: bool,
-    /// HEVC region updates (HEVC 局部更新): a Windows viewer of a Mac host gets only the changed
+    /// HEVC region updates (HEVC 局部更新): a desktop viewer of a Mac host gets only the changed
     /// parts of the screen. HEVC, also with 4:4:4. Saved under a new name since it is on by
     /// default: every config saved before has `hevc_regions` off.
     #[serde(rename = "regions")]
@@ -225,9 +228,9 @@ impl Settings {
         }
     }
 
-    /// Region updates asked for: only the Windows viewer composes them.
+    /// Region updates asked for: the desktop viewers compose them (Windows, Mac; not the phones).
     pub fn regions(&self) -> bool {
-        self.hevc_regions && cfg!(windows) && self.codec != CodecPref::H264
+        self.hevc_regions && COMPOSES_REGIONS && self.codec != CodecPref::H264
     }
 
     /// These settings as a host running `os` takes them (None: not known): only a Mac sends region
@@ -591,7 +594,7 @@ mod tests {
         s.hevc_regions = true;
         let p = s.to_params("", 0, Some((1920, 1080)), true);
         assert!(p.chroma_444 && p.hevc);
-        assert_eq!(p.regions, cfg!(windows));
+        assert_eq!(p.regions, COMPOSES_REGIONS);
     }
 
     #[test]
@@ -603,8 +606,8 @@ mod tests {
         assert!(!cfg.settings.hevc_regions);
         let s = Settings::default();
         for os in [None, Some(crate::proto::OS_MAC)] {
-            assert_eq!(s.for_host(os).regions(), cfg!(windows));
-            assert_eq!(s.for_host(os).use_hevc((1920, 1080), true), cfg!(windows));
+            assert_eq!(s.for_host(os).regions(), COMPOSES_REGIONS);
+            assert_eq!(s.for_host(os).use_hevc((1920, 1080), true), COMPOSES_REGIONS);
         }
         // A Windows host sends none: a small screen stays H.264.
         let windows = s.for_host(Some(crate::proto::OS_WINDOWS));

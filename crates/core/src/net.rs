@@ -42,7 +42,7 @@ pub struct Params {
     /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A host
     /// with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
     pub screen: Option<(u16, u16, u16)>,
-    /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows).
+    /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows, Mac).
     pub regions: bool,
 }
 

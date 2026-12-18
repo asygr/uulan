@@ -81,12 +81,15 @@ public func hevcDecodeSupported() -> Bool { VTIsHardwareDecodeSupported(kCMVideo
 public final class SampleBuilder {
     public let hevc: Bool
     public let chroma444: Bool
+    private let logChanges: Bool
     private var paramSets: [[UInt8]] = []
     public private(set) var format: CMVideoFormatDescription?
 
-    public init(hevc: Bool, chroma444: Bool = false) {
+    /// `logChanges`: log each new stream size (not for the atlases of region updates).
+    public init(hevc: Bool, chroma444: Bool = false, logChanges: Bool = true) {
         self.hevc = hevc
         self.chroma444 = chroma444
+        self.logChanges = logChanges
     }
 
     /// NAL unit ranges (without start codes).
@@ -137,9 +140,11 @@ public final class SampleBuilder {
                 if let fmt = makeFormat(sets) {
                     format = fmt
                     paramSets = sets
-                    let dim = CMVideoFormatDescriptionGetDimensions(fmt)
-                    let codec = hevc ? (chroma444 ? "HEVC 4:4:4" : "HEVC") : (chroma444 ? "H.264 4:4:4" : "H.264")
-                    log("viewer: \(codec) stream \(dim.width)x\(dim.height)")
+                    if logChanges {
+                        let dim = CMVideoFormatDescriptionGetDimensions(fmt)
+                        let codec = hevc ? (chroma444 ? "HEVC 4:4:4" : "HEVC") : (chroma444 ? "H.264 4:4:4" : "H.264")
+                        log("viewer: \(codec) stream \(dim.width)x\(dim.height)")
+                    }
                 } else {
                     log("viewer: bad parameter sets in frame \(f.id)")
                 }
@@ -219,27 +224,48 @@ private extension Array where Element == Data {
 }
 
 /// Hardware decode + display through AVSampleBufferDisplayLayer, each frame shown as soon as it
-/// is decoded (no timebase).
+/// is decoded (no timebase). With region updates (`regions`) the frames are decoded and composed
+/// here (ViewerRegions.swift) and the layer shows the composed pictures.
 public final class VideoRenderer {
     public let layer = AVSampleBufferDisplayLayer()
     private let queue = DispatchQueue(label: "uulan.viewer.video", qos: .userInteractive)
     private var builder: SampleBuilder
+    private var compositor: RegionCompositor?
+    private var composedFormat: CMVideoFormatDescription?
     private var needKey = false
     private var requestKeyframe: () -> Void
     private let lock = NSLock()
     private var shown = 0
     private var failures = 0
+    /// Frames pushed and not yet taken by the queue.
+    private var waiting = 0
 
-    public init(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    /// `regions`: the stream carries region updates (ViewerInfo.regions), read with this parser.
+    public init(hevc: Bool, chroma444: Bool = false, regions: RegionParser? = nil, requestKeyframe: @escaping () -> Void) {
         builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
         self.requestKeyframe = requestKeyframe
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
+        compositor = Self.makeCompositor(chroma444: chroma444, regions: regions)
+    }
+
+    private static func makeCompositor(chroma444: Bool, regions: RegionParser?) -> RegionCompositor? {
+        guard let regions else { return nil }
+        do {
+            return try RegionCompositor(chroma444: chroma444, parser: regions)
+        } catch {
+            log("viewer: can't compose region updates: \(error)")
+            return nil
+        }
     }
 
     /// Any thread.
     public func push(_ f: VideoFrame) {
-        queue.async { [self] in enqueue(f) }
+        lock.lock(); waiting += 1; lock.unlock()
+        queue.async { [self] in
+            lock.lock(); waiting -= 1; lock.unlock()
+            enqueue(f)
+        }
     }
 
     /// Frames handed to the layer since the last call.
@@ -249,9 +275,9 @@ public final class VideoRenderer {
     }
 
     /// Resets decoder state and keyframe callback for an in-place reconnect (codec/resolution change).
-    public func reset(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    public func reset(hevc: Bool, chroma444: Bool = false, regions: RegionParser? = nil, requestKeyframe: @escaping () -> Void) {
         queue.sync {
-            let removeImage = builder.hevc != hevc || builder.chroma444 != chroma444
+            let removeImage = builder.hevc != hevc || builder.chroma444 != chroma444 || (compositor != nil) != (regions != nil)
             if #available(macOS 14.0, iOS 17.0, *) {
                 layer.sampleBufferRenderer.flush(
                     removingDisplayedImage: removeImage,
@@ -264,6 +290,8 @@ public final class VideoRenderer {
                 }
             }
             builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
+            compositor = Self.makeCompositor(chroma444: chroma444, regions: regions)
+            composedFormat = nil
             self.requestKeyframe = requestKeyframe
             needKey = false
             lock.lock()
@@ -274,6 +302,10 @@ public final class VideoRenderer {
     }
 
     private func enqueue(_ f: VideoFrame) {
+        if let compositor {
+            compose(f, compositor)
+            return
+        }
         if #available(macOS 14.0, iOS 17.0, *) {
             let r = layer.sampleBufferRenderer
             if r.status == .failed {
@@ -308,5 +340,56 @@ public final class VideoRenderer {
             layer.enqueue(sb)
             lock.lock(); shown += 1; lock.unlock()
         }
+    }
+
+    /// A frame of a region-update stream: composed, and shown unless a newer one is waiting
+    /// (each still has to be composed: the next builds on it).
+    private func compose(_ f: VideoFrame, _ c: RegionCompositor) {
+        if needKey && !f.key { return }
+        let picture: CVPixelBuffer
+        do {
+            picture = try c.apply(f)
+        } catch {
+            log("viewer: region frame \(f.id) (region=\(f.isRegion) key=\(f.key)) rejected: \(error)")
+            c.invalidate()
+            needKey = true
+            lock.lock(); failures += 1; lock.unlock()
+            requestKeyframe()
+            return
+        }
+        needKey = false
+        lock.lock(); let newer = waiting > 0; lock.unlock()
+        if newer { return }
+        if composedFormat.map({ !CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: picture) }) ?? true {
+            var fmt: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: picture, formatDescriptionOut: &fmt) == noErr,
+                  let fmt else { return }
+            composedFormat = fmt
+        }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: picture, formatDescription: composedFormat!,
+                                                       sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+              let sample else { return }
+        if let atts = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true), CFArrayGetCount(atts) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(atts, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        if #available(macOS 14.0, iOS 17.0, *) {
+            let r = layer.sampleBufferRenderer
+            if r.status == .failed {
+                log("viewer: display layer failed (\(r.error.map { "\($0)" } ?? "?")), flushing")
+                r.flush()
+            }
+            r.enqueue(sample)
+        } else {
+            if layer.status == .failed {
+                log("viewer: display layer failed (\(layer.error.map { "\($0)" } ?? "?")), flushing")
+                layer.flush()
+            }
+            layer.enqueue(sample)
+        }
+        lock.lock(); shown += 1; lock.unlock()
     }
 }

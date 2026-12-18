@@ -327,7 +327,10 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "fps": p.fps,
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
-        "chroma_444": p.hevc && p.chroma_444 && hevc_444_available(),
+        // Region updates bring 4:4:4 without a 4:4:4 decoder (Swift asks for them only where it
+        // can compose them, Rust again in 4:2:0 if the host grants 4:4:4 without them).
+        "chroma_444": p.hevc && p.chroma_444 && (hevc_444_available() || p.regions),
+        "regions": p.regions,
         "audio": p.audio,
         "clipboard": p.clipboard,
         "display_id": p.display_id,
@@ -415,7 +418,7 @@ struct MacSession {
     game_reconnect: bool,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool) {
+fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool, bool) {
     (
         p.width,
         p.height,
@@ -427,6 +430,7 @@ fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, b
         p.clipboard,
         p.display_id,
         p.cursor_in_video,
+        p.regions,
     )
 }
 
@@ -523,6 +527,7 @@ impl MacSession {
         let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
         let hevc = v["hevc"].as_bool().unwrap_or(false);
         let chroma_444 = v["chroma_444"].as_bool().unwrap_or(false);
+        let regions = v["regions"].as_bool().unwrap_or(false);
         let displays: Vec<proto::DisplayInfo> = v["displays"]
             .as_array()
             .map(|a| {
@@ -573,13 +578,7 @@ impl MacSession {
         end.display_id = display_id;
         end.displays = displays.clone();
 
-        let codec_name = if hevc {
-            if chroma_444 { "HEVC 4:4:4" } else { "HEVC" }
-        } else if chroma_444 {
-            "H.264 4:4:4"
-        } else {
-            "H.264"
-        };
+        let codec_name = session_ui::codec_name(hevc, chroma_444, regions);
         *ctl.status.lock().unwrap() = format!(
             "{} {}×{} @ {} fps · {} Mbit/s · {}",
             host_name,
@@ -600,7 +599,7 @@ impl MacSession {
             kbps,
             hevc,
             chroma_444,
-            regions: false,
+            regions,
             display_id,
             displays,
             decoder: None,

@@ -561,7 +561,7 @@ pub fn codec_name(hevc: bool, chroma_444: bool, regions: bool) -> &'static str {
 
 fn chroma_444_entry(st: &State) -> Entry {
     // Region updates come as 4:2:0 video whatever the canvas' chroma: any HEVC decoder will do.
-    let regions = st.viewer == Viewer::Windows && st.can(proto::CAP_HEVC_REGIONS);
+    let regions = st.can(proto::CAP_HEVC_REGIONS);
     if !st.hevc_444_available && !(regions && st.settings.hevc_regions) {
         let hint = if regions { "，开启 HEVC 局部更新后可用" } else { "" };
         let label = format!("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码{hint}）");
@@ -593,9 +593,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             stream_items(st, &mut out);
             out.push(Entry::Separator);
             out.push(chroma_444_entry(st));
-            if v == Viewer::Windows {
-                out.push(regions_entry(st));
-            }
+            out.push(regions_entry(st));
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if v == Viewer::Windows {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
@@ -616,10 +614,8 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             stream_items(st, &mut out);
             // In fullscreen this is the only menu: the switch is under 画质, where the toolbar's
             // menu of that name has it.
-            if v == Viewer::Windows {
-                if let Some(Entry::Sub { items, .. }) = out.iter_mut().find(|e| matches!(e, Entry::Sub { icon: Some(Icon::Quality), .. })) {
-                    items.extend([Entry::Separator, regions_entry(st)]);
-                }
+            if let Some(Entry::Sub { items, .. }) = out.iter_mut().find(|e| matches!(e, Entry::Sub { icon: Some(Icon::Quality), .. })) {
+                items.extend([Entry::Separator, regions_entry(st)]);
             }
             out.push(Entry::Separator);
             out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
@@ -1073,7 +1069,7 @@ mod tests {
         }
         // 局部更新 is once in the full menu, under 画质 (where one looks for it).
         let st = stream(OS_MAC, 1);
-        for (v, n) in [(Viewer::Mac, 0), (Viewer::Windows, 1)] {
+        for (v, n) in [(Viewer::Mac, 1), (Viewer::Windows, 1)] {
             let full = menu(MenuKind::Full, &state(v, &s, Some(&st)));
             let count = |m: &[Entry]| {
                 let mut all = Vec::new();
@@ -1325,13 +1321,18 @@ mod tests {
         ] {
             mac.caps = caps;
             let s = Settings { hevc_regions: regions, ..s.clone() };
-            let mut st = state(Viewer::Windows, &s, Some(&mac));
-            st.hevc_444_available = false;
-            let q = menu(MenuKind::Quality, &st);
-            let item = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
-            let usable = caps != 0 && regions;
-            assert!(matches!(item, Entry::Item { label: l, checked, enabled, .. }
-                if l == label && *enabled == usable && *checked == usable), "{item:?}");
+            // Both viewers compose region updates (the Mac one since 2026-12-19).
+            for v in [Viewer::Windows, Viewer::Mac] {
+                let mut st = state(v, &s, Some(&mac));
+                st.hevc_444_available = false;
+                let q = menu(MenuKind::Quality, &st);
+                let item = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
+                let usable = caps != 0 && regions;
+                assert!(matches!(item, Entry::Item { label: l, checked, enabled, .. }
+                    if l == label && *enabled == usable && *checked == usable), "{item:?}");
+                let q = menu(MenuKind::Quality, &st);
+                assert!(q.iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Regions), enabled, .. } if *enabled == (caps != 0))));
+            }
         }
         assert_eq!(Cmd::from_id(1515), Some(Cmd::Chroma444));
         assert_eq!(Cmd::Chroma444.id(), 1515);

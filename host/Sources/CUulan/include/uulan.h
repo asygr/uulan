@@ -35,7 +35,8 @@ void uulan_free_string(char *s);
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
-/// screen_scale}. NULL on failure, reason in *err.
+/// screen_scale, regions (ask for HEVC region updates), decodes_444 (this viewer decodes HEVC
+/// 4:4:4)}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
 char *uulan_net_info(const UulanNet *h);
@@ -84,6 +85,35 @@ char *uulan_set_privacy_image(const uint8_t *data, size_t len);
 bool uulan_has_privacy_image(void);
 void uulan_net_file_pull(const UulanNet *h);
 void uulan_net_request_keyframe(const UulanNet *h, bool throttled);
+
+/// HEVC region updates (crates/core/src/regions.rs; composed by the Mac viewer, ViewerRegions.swift).
+/// A block: from (src_x, src_y) of its picture to x, y, w, h of the canvas.
+typedef struct {
+    uint16_t src_x, src_y, x, y, w, h;
+} UulanRegionMove;
+
+/// A region packet as read by uulan_region_decode. The pictures are byte ranges of the packet.
+typedef struct {
+    uint32_t base;
+    uint8_t route;          // 2 moves only, 3 atlas, 4 masked (whole-size picture), 5 inline
+    bool packed_444;        // the pictures have full chroma
+    bool intra;
+    bool second_intra;
+    uint16_t atlas_w, atlas_h;    // route 3: the first picture's size
+    uint16_t second_w, second_h;  // 0: no second atlas
+    uint32_t data_off, data_len, second_off, second_len;
+    uint32_t n_moves, n_copies;
+    uint32_t first_copies;  // copies from the first picture; the rest from the second
+} UulanRegionUpdate;
+
+/// Reads region packet `bytes` (frame `id`, canvas w x h) into *out, its moves and copies into the
+/// arrays (room for `cap` each; 8192 is the most). False if it isn't a valid one.
+bool uulan_region_decode(const uint8_t *bytes, size_t len, uint32_t w, uint32_t h, uint32_t id,
+                         UulanRegionUpdate *out, UulanRegionMove *moves, UulanRegionMove *copies, size_t cap);
+/// The NV12 picture of an inline packet's data for a w x h canvas: *out_w x *out_h luma bytes,
+/// then the chroma rows, into `out` (room for `cap` bytes). False if invalid.
+bool uulan_region_inline(const uint8_t *data, size_t len, uint16_t w, uint16_t h, bool packed_444,
+                         uint8_t *out, size_t cap, uint16_t *out_w, uint16_t *out_h);
 
 /// Decodes a T_CLIPBOARD format-1 payload (bytes after format byte 1) into clip JSON
 /// {id, label, files, total, tops: [[name, is_dir]]}, or NULL if invalid. Free with uulan_free_string.
