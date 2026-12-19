@@ -79,7 +79,7 @@ struct Ctx {
     /// Waiting for the first frame of a resize.
     announce: Mutex<Option<Box<dyn FnOnce(u32, bool) + Send>>>,
     hotkey: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// HEVC region updates (uulan_hs_region_*), once granted.
+    /// Region updates (uulan_hs_region_*), once granted.
     regions: Mutex<Option<Regions>>,
     /// When the region encoder thread does what. Locked after `regions` if both are.
     pace: Mutex<Pace>,
@@ -191,7 +191,7 @@ impl Host for MacPlatform {
     }
 
     fn caps(&self) -> u32 {
-        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS | proto::CAP_SUPER_SCREEN
+        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS | proto::CAP_REGIONS_ANY_CODEC | proto::CAP_SUPER_SCREEN
     }
 
     fn name(&self) -> String {
@@ -649,7 +649,7 @@ pub unsafe extern "C" fn uulan_hs_frame(id: u64, data: *const u8, len: usize, ke
     }
 }
 
-// ---- HEVC region updates (RegionEncoder.swift) ----
+// ---- region updates (RegionEncoder.swift) ----
 
 /// An NV12 or 444v picture's planes (a locked CVPixelBuffer).
 #[repr(C)]

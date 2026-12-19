@@ -1,4 +1,4 @@
-//! The host half of HEVC region updates (`uulan_core::regions`): for each capture, which route it
+//! The host half of region updates (`uulan_core::regions`): for each capture, which route it
 //! takes, which encoder gets it, when an encoder must start with an IDR, and the bit rate of an
 //! atlas encoder. The platform keeps the captures and the hardware encoders and does as told:
 //!
@@ -25,7 +25,7 @@
 //!
 //! Region updates should cost about what plain video would, or less. Some content defeats them
 //! (scrolling text the block search can't follow, video, gradients: every changed block is sent as
-//! new, where plain HEVC predicts it from the previous picture), so the coder measures what it
+//! new, where plain video predicts it from the previous picture), so the coder measures what it
 //! sends and switches to plain pictures ([`Mode::Plain`]) where they cost more; see [`Chooser`].
 //! What they send is never made blurrier to cost less ([`ATLAS_QP`]).
 //!
@@ -59,6 +59,9 @@ const ATLAS_MIN_KBPS: u32 = 4_000;
 /// by a higher QP. Raised to 30–40 to cost less, each piece of an atlas came out a level or more
 /// off on its own wherever the screen is dark and smooth, and what keeps changing (a translucent
 /// window over a video) is never sent again sharper: a mosaic of squares (2026-12-18).
+///
+/// QPs here are on HEVC's scale. An encoder of another codec takes the one that looks the same
+/// (VTSession.encode for H.264), so nothing else here has to know the codec.
 pub const ATLAS_QP: u8 = 24;
 /// What region updates may cost against plain pictures (‰): they bring every picture several ms
 /// sooner and keep up with the frame rate.

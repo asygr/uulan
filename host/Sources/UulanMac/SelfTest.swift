@@ -390,8 +390,10 @@ private final class SelfTest {
         // Session E: HEVC 4:4:4 end-to-end hardware encode & decode loopback.
         runHevc444Test(hevc: hevc)
 
-        // Sessions F: HEVC region updates composed as the viewer window does, 4:2:0 and 4:4:4.
-        for c444 in [false, true] { runRegionsTest(hevc: hevc, chroma444: c444) }
+        // Sessions F: region updates composed as the viewer window does, of each codec, 4:2:0 and 4:4:4.
+        for codec in hevc ? [true, false] : [false] {
+            for c444 in [false, true] { runRegionsTest(hevc: codec, chroma444: c444) }
+        }
 
         TestHost.stop()   // writes out the telemetry log
         latency(telemetryLog)
@@ -434,9 +436,9 @@ private final class SelfTest {
     /// (moves and atlases); the composed picture of the still window has to match the keyframe
     /// asked for afterwards.
     private func runRegionsTest(hevc: Bool, chroma444: Bool) {
-        let name = chroma444 ? "HEVC 4:4:4 局部更新" : "HEVC 局部更新"
-        guard hevc && regionUpdatesSupported() else {
-            note("\(name)：本机不支持（要 HEVC 硬解和 Metal），跳过")
+        let name = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444, regions: true)
+        guard regionUpdatesSupported() else {
+            note("\(name)：本机不支持（要 Metal），跳过")
             return
         }
         let scene = DispatchQueue.main.sync { RegionScene() }
@@ -444,7 +446,7 @@ private final class SelfTest {
         var f: ViewerSession?
         do {
             // At a rate whole pictures can't keep up with: otherwise the host may send only those.
-            var v = params(hevc: true, chroma444: chroma444, regions: true)
+            var v = params(hevc: hevc, chroma444: chroma444, regions: true)
             v.fps = min(144, displayRefreshRate(CGMainDisplayID()))
             f = try ViewerSession.connect(v)
         } catch {
@@ -453,11 +455,11 @@ private final class SelfTest {
         }
         guard let sf = f else { return }
         let i = sf.info
-        check(i.hevc && i.regions && i.chroma444 == chroma444, "\(name)协商",
+        check(i.hevc == hevc && i.regions && i.chroma444 == chroma444, "\(name)协商",
               "hevc=\(i.hevc) regions=\(i.regions) chroma444=\(i.chroma444)")
-        guard i.regions, let probe = try? RegionProbe(chroma444: i.chroma444) else { sf.close(); return }
+        guard i.regions, let probe = try? RegionProbe(hevc: i.hevc, chroma444: i.chroma444) else { sf.close(); return }
         // What the viewer's window has, too, on screen in a small one.
-        let renderer = VideoRenderer(hevc: true, chroma444: i.chroma444, regions: RegionParser.rust()) { [weak sf] in
+        let renderer = VideoRenderer(hevc: i.hevc, chroma444: i.chroma444, regions: RegionParser.rust()) { [weak sf] in
             sf?.requestKeyframeThrottled()
         }
         DispatchQueue.main.sync { scene.show(renderer.layer) }
@@ -945,8 +947,8 @@ private final class RegionProbe {
     private var latest: (CVPixelBuffer, UInt32)?
     private var latestKey: (CVPixelBuffer, UInt32)?
 
-    init(chroma444: Bool) throws {
-        compositor = try RegionCompositor(chroma444: chroma444, parser: parser)
+    init(hevc: Bool, chroma444: Bool) throws {
+        compositor = try RegionCompositor(hevc: hevc, chroma444: chroma444, parser: parser)
     }
 
     func push(_ f: VideoFrame) {

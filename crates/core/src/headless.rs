@@ -45,7 +45,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut total_frames = 0u64;
     let mut keyframes = 0u64;
     let mut audio_last = 0u64;
-    let mut regions = RegionLog::new(client.info.regions, o.dump.as_deref(), (client.info.width, client.info.height))?;
+    let mut regions = RegionLog::new(client.info.regions, client.info.hevc, o.dump.as_deref(), (client.info.width, client.info.height))?;
     // Test hook: UULAN_TEST_KEYFRAME_AT=SECONDS[,SECONDS…] asks for a keyframe then (pictures to
     // check a region stream's canvas against).
     let mut keyframe_at: Vec<u64> = std::env::var("UULAN_TEST_KEYFRAME_AT")
@@ -358,21 +358,22 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     end
 }
 
-/// HEVC region packets received: packets and bytes per route; with --dump, the full-size stream
-/// goes to the dump, each atlas size's to `DUMP.atlas-WxH.hevc`, and `DUMP.idx` lists every frame
+/// Region packets received: packets and bytes per route; with --dump, the full-size stream
+/// goes to the dump, each atlas size's to `DUMP.atlas-WxH.hevc` (or `.h264`), and `DUMP.idx` lists every frame
 /// (`id plain|region route key full# atlas WxH atlas# header-hex`) so the canvas can be rebuilt.
 struct RegionLog {
     on: bool,
     size: (u32, u32),
     packets: [(u64, u64); 6],
     dump: Option<String>,
+    hevc: bool,
     idx: Option<std::io::BufWriter<std::fs::File>>,
     atlases: std::collections::HashMap<(u16, u16), (std::io::BufWriter<std::fs::File>, u64)>,
     full: u64,
 }
 
 impl RegionLog {
-    fn new(on: bool, dump: Option<&str>, size: (u32, u32)) -> Result<Self> {
+    fn new(on: bool, hevc: bool, dump: Option<&str>, size: (u32, u32)) -> Result<Self> {
         let idx = match dump {
             Some(d) if on => Some(std::io::BufWriter::new(std::fs::File::create(format!("{d}.idx"))?)),
             _ => None,
@@ -382,6 +383,7 @@ impl RegionLog {
             size,
             packets: [(0, 0); 6],
             dump: dump.map(str::to_string),
+            hevc,
             idx,
             atlases: Default::default(),
             full: 0,
@@ -393,7 +395,7 @@ impl RegionLog {
         let e = match self.atlases.entry((w, h)) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
-                let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.hevc"))?;
+                let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.{}", if self.hevc { "hevc" } else { "h264" }))?;
                 v.insert((std::io::BufWriter::new(file), 0))
             }
         };

@@ -1,4 +1,4 @@
-//! HEVC region updates on the Windows viewer (crates/core/src/regions.rs): a canvas the pictures are
+//! Region updates on the Windows viewer (crates/core/src/regions.rs): a canvas the pictures are
 //! composed on, kept apart from the decoders' reference pictures. A plain picture replaces the
 //! canvas; a region packet moves blocks within it and pastes changed blocks from an atlas picture
 //! (its own decoder per atlas size, the three most recently used, as the host keeps), a few blocks
@@ -12,7 +12,7 @@
 //!   is pasted is converted on the way ([`Painter`]), each block by itself.
 //! Either way no pasted block's colour is blended with the unrelated block next to it in the atlas:
 //! that would draw coloured lines along the edges.
-use super::decoder::{Backend, Decoded, Decoder, Keep};
+use super::decoder::{Decoded, Decoder, Keep};
 use anyhow::{anyhow, bail, Context, Result};
 use uulan_core::regions::{self, Move, Rect, Route};
 use windows::core::{s, PCSTR};
@@ -212,7 +212,7 @@ fn check(p: &Patch) -> Result<()> {
     let mut td = D3D11_TEXTURE2D_DESC::default();
     unsafe { p.picture.texture.GetDesc(&mut td) };
     if td.Format != DXGI_FORMAT_NV12 || td.MipLevels != 1 {
-        bail!("HEVC region pictures are NV12, this one is {:?}", td.Format);
+        bail!("region pictures are NV12, this one is {:?}", td.Format);
     }
     if td.Width < p.size.0 || td.Height < p.size.1 {
         bail!("decoded surface is too small");
@@ -505,7 +505,7 @@ unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
 }
 
 // Both peers retain reference chains for the three most recently submitted atlas dimensions.
-// Evicted D3D11VA decoder instances stay warm across the seven fixed tiers so returning to an
+// Evicted decoder instances stay warm across the seven fixed tiers so returning to an
 // earlier tier with an IDR avoids tearing down and reallocating driver decoder pools mid-drag.
 const MAX_ACTIVE_ATLAS: usize = 3;
 const MAX_CACHED_ATLAS: usize = 8;
@@ -520,6 +520,7 @@ pub struct Regions {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     tracks: Vec<AtlasTrack>,
+    hevc: bool,
     fps: u32,
     upload: Option<Layer>,
     size: (u32, u32),
@@ -527,12 +528,13 @@ pub struct Regions {
 }
 
 impl Regions {
-    pub fn new(device: &ID3D11Device, size: (u32, u32), fps: u32) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, hevc: bool, size: (u32, u32), fps: u32) -> Result<Self> {
         unsafe {
             Ok(Self {
                 device: device.clone(),
                 ctx: device.GetImmediateContext()?,
                 tracks: Vec::new(),
+                hevc,
                 fps,
                 upload: None,
                 size,
@@ -581,14 +583,7 @@ impl Regions {
             if self.tracks.len() >= MAX_CACHED_ATLAS {
                 self.tracks.remove(0);
             }
-            let decoder = Decoder::open(
-                &self.device,
-                true,
-                size.0,
-                size.1,
-                self.fps,
-                Backend::D3d11va,
-            )?;
+            let decoder = Decoder::prompt(&self.device, self.hevc, size.0, size.1, self.fps)?;
             self.tracks.push(AtlasTrack {
                 size,
                 decoder,
@@ -608,10 +603,7 @@ impl Regions {
         id: u32,
     ) -> Result<Decoded> {
         let track = self.atlas((size.0 as u32, size.1 as u32), intra)?;
-        let picture = track
-            .decoder
-            .decode(data, id)?
-            .context("missing HEVC atlas picture")?;
+        let picture = track.decoder.picture(data, id).context("atlas picture")?;
         let pool_created = std::mem::take(&mut track.decoder.stream_changed);
         track.ready = true;
         self.cold_start |= pool_created;
@@ -639,11 +631,11 @@ impl Regions {
         id: u32,
     ) -> Result<Decoded> {
         let update =
-            regions::Update::decode(bytes, self.size, id).context("invalid HEVC region update")?;
+            regions::Update::decode(bytes, self.size, id).context("invalid region update")?;
         if canvas.id != Some(update.base)
             || canvas.surface.as_ref().map(|s| s.size) != Some(self.size)
         {
-            bail!("HEVC region reference is unavailable");
+            bail!("region reference is unavailable");
         }
         let plan = &update.plan;
         let first = match plan.route {
@@ -657,10 +649,9 @@ impl Regions {
                 Some((picture, (w as u32, h as u32)))
             }
             Route::Masked => {
-                let picture = full.decode(update.data, id)?;
-                Some((picture.context("missing masked HEVC picture")?, self.size))
+                Some((full.picture(update.data, id).context("masked picture")?, self.size))
             }
-            _ => bail!("invalid HEVC region route"),
+            _ => bail!("invalid region route"),
         };
         let second = match &update.second {
             Some(e) => Some((self.decode_atlas(e.size, e.intra, e.data, id)?, (e.size.0 as u32, e.size.1 as u32))),
@@ -682,6 +673,7 @@ impl Regions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::decoder::Backend;
     use uulan_core::regions::Rect;
 
     fn device() -> Result<ID3D11Device> {
@@ -806,7 +798,7 @@ mod tests {
             let mut canvas = Canvas::new(&device, false)?;
             canvas.video(&upload(&device, w, h, &screen)?, size, 1)?;
             assert_eq!(read_pixels(&canvas)?, screen);
-            let mut regions = Regions::new(&device, size, 60)?;
+            let mut regions = Regions::new(&device, true, size, 60)?;
             let mut full = Decoder::open(&device, true, size.0, size.1, 60, Backend::D3d11va)?;
 
             // A flat block next to a red one in the inline row, each pasted far from the other.
@@ -932,7 +924,7 @@ mod tests {
             let device = device()?;
             let size = (w as u32, h as u32);
             let mut canvas = Canvas::new(&device, true)?;
-            let mut regions = Regions::new(&device, size, 60)?;
+            let mut regions = Regions::new(&device, true, size, 60)?;
             let mut full = Decoder::open(&device, true, size.0, size.1, 60, Backend::D3d11va)?;
             let gray = [vec![100u8; w * h], vec![128u8; w * h / 2]].concat();
             canvas.video(&upload(&device, w, h, &gray)?, size, 1)?;
@@ -1004,11 +996,18 @@ mod tests {
         Ok(())
     }
 
-    // Generates two independent HEVC GOPs without a screen capture or a Mac.
+    // Generates independent GOPs of each codec without a screen capture or a Mac.
     #[test]
-    #[ignore = "needs D3D11VA and UULAN_TEST_FFMPEG with libx265"]
-    fn gpu_hevc_regions_preserve_canvas_and_recover() -> Result<()> {
-        use super::super::decode_test::access_units;
+    #[ignore = "needs hardware decoding and UULAN_TEST_FFMPEG with libx264 and libx265"]
+    fn gpu_regions_preserve_canvas_and_recover() -> Result<()> {
+        let _com = super::super::ComGuard::init();
+        let _mf = super::super::MfGuard::startup()?;
+        preserve_canvas_and_recover(true).context("HEVC")?;
+        preserve_canvas_and_recover(false).context("H.264")
+    }
+
+    fn preserve_canvas_and_recover(hevc: bool) -> Result<()> {
+        use super::super::decode_test::{access_units, access_units_h264};
         use std::os::windows::process::CommandExt;
         let generate = |color: &str, size: &str| -> Result<Vec<u8>> {
             let out = std::process::Command::new(
@@ -1026,16 +1025,15 @@ mod tests {
                 "2",
                 "-pix_fmt",
                 "yuv420p",
-                "-c:v",
-                "libx265",
                 "-preset",
                 "ultrafast",
-                "-x265-params",
-                "log-level=error:bframes=0:pools=1:aud=1",
-                "-f",
-                "hevc",
-                "pipe:1",
             ])
+            .args(if hevc {
+                ["-c:v", "libx265", "-x265-params", "log-level=error:bframes=0:pools=1:aud=1", "-f", "hevc"]
+            } else {
+                ["-c:v", "libx264", "-x264-params", "bframes=0:threads=1:aud=1", "-f", "h264"]
+            })
+            .arg("pipe:1")
             .output()?;
             if !out.status.success() {
                 bail!("{}", String::from_utf8_lossy(&out.stderr));
@@ -1045,8 +1043,8 @@ mod tests {
         let main = generate("black", "1280x720")?;
         let small = generate("white", "320x192")?;
         let tiny = generate("red", "256x192")?;
-        let tiny = access_units(&tiny);
-        let (main, small) = (access_units(&main), access_units(&small));
+        let split = if hevc { access_units } else { access_units_h264 };
+        let (main, small, tiny) = (split(&main), split(&small), split(&tiny));
         assert_eq!((main.len(), small.len()), (2, 2));
         // The canvas is NV12: luma at y * 1280 + x, the V of a pixel at 1280 * 720 + y / 2 * 1280
         // + (x & !1) + 1.
@@ -1056,9 +1054,9 @@ mod tests {
             let device = device()?;
             let size = (1280, 720);
             let mut canvas = Canvas::new(&device, false)?;
-            let mut regions = Regions::new(&device, size, 60)?;
-            let mut full = Decoder::open(&device, true, 1280, 720, 60, Backend::D3d11va)?;
-            let first = full.decode(main[0], 1)?.unwrap();
+            let mut regions = Regions::new(&device, hevc, size, 60)?;
+            let mut full = Decoder::prompt(&device, hevc, 1280, 720, 60)?;
+            let first = full.picture(main[0], 1)?;
             canvas.video(&first, size, 1)?;
             let black = read_pixels(&canvas)?;
             let square = |sx: u16, x: u16| Move {
@@ -1196,7 +1194,7 @@ mod tests {
             assert!(luma(&result, 224) > 230 && v(&result, 264) > 200);
             // Both pictures must decode before the canvas changes. Moves read the old canvas.
             let white = generate("white", "512x384")?;
-            let white = access_units(&white);
+            let white = split(&white);
             let primary = regions::Plan {
                 tier: Some(2),
                 moves: vec![square(168, 480)],

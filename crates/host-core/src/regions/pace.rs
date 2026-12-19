@@ -18,7 +18,7 @@ pub enum Admission {
 /// Pictures up to this size tell the fixed cost of one.
 const SMALL_PIXELS: u64 = 512 * 384;
 
-/// The hardware HEVC encoder's sustainable pixel rate across whole, single-atlas and dual-atlas
+/// The hardware encoder's sustainable pixel rate across whole, single-atlas and dual-atlas
 /// pictures, learned from how long they take, and when to start planning the next capture while one
 /// is being encoded: so that it is submitted as the one in flight leaves the hardware, which stays
 /// busy without a queue building inside the encoder. All times on one monotonic clock (µs).

@@ -42,7 +42,7 @@ pub struct Params {
     /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A host
     /// with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
     pub screen: Option<(u16, u16, u16)>,
-    /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows, Mac).
+    /// Ask for region updates (`regions`; a viewer that composes them: Windows, Mac).
     pub regions: bool,
 }
 
@@ -77,7 +77,7 @@ pub struct SessionInfo {
     pub host_os: u8,
     /// CAP_* bits (HelloAck trailer after the OS; `legacy_caps` for older hosts).
     pub caps: u32,
-    /// The host sends HEVC region updates (asked for with `Params::regions`, granted).
+    /// The host sends region updates (asked for with `Params::regions`, granted).
     pub regions: bool,
     pub dual_atlas: bool,
 }
@@ -968,6 +968,12 @@ fn hello(p: &Params) -> Vec<u8> {
     w.0
 }
 
+/// A stream by its parts, in logs and test reports: "HEVC 4:4:4 regions".
+pub fn stream_name(hevc: bool, chroma_444: bool, regions: bool) -> String {
+    let codec = if hevc { "HEVC" } else { "H.264" };
+    format!("{codec}{}{}", if chroma_444 { " 4:4:4" } else { "" }, if regions { " regions" } else { "" })
+}
+
 pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let addr = (host, port)
         .to_socket_addrs()
@@ -1032,7 +1038,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
             use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
             let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
-            info.regions = info.hevc && stream & needed == needed;
+            info.regions = stream & needed == needed;
             info.dual_atlas = info.regions && stream & CAP_DUAL_ATLAS != 0;
             Some(info)
         })

@@ -343,14 +343,18 @@ fn viewer_and_engine_over_loopback() {
 
 #[test]
 fn region_updates_and_full_chroma_are_agreed_on_together() {
-    for caps in [0, CAP_HEVC_REGIONS] {
+    for caps in [0, CAP_HEVC_REGIONS, CAP_HEVC_REGIONS | CAP_REGIONS_ANY_CODEC] {
         let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
         let server = Server::start(Arc::new(FakeHost { caps, ..Default::default() }), opts).unwrap();
-        for (regions, chroma_444) in [(false, true), (true, false), (true, true)] {
-            let client = net::connect("127.0.0.1", server.port(), &Params { regions, chroma_444, ..params("pw") }).unwrap();
-            let granted = regions && caps != 0;
+        for (hevc, regions, chroma_444) in
+            [true, false].into_iter().flat_map(|c| [(c, false, true), (c, true, false), (c, true, true)])
+        {
+            let client = net::connect("127.0.0.1", server.port(), &Params { hevc, regions, chroma_444, ..params("pw") }).unwrap();
+            let granted = regions && sends_regions(caps, hevc);
+            // Full chroma comes with region updates of any codec, else with HEVC only.
+            let full = chroma_444 && (granted || hevc);
             let i = &client.info;
-            assert_eq!((i.hevc, i.regions, i.dual_atlas, i.chroma_444), (true, granted, granted, chroma_444), "{caps} {regions}");
+            assert_eq!((i.hevc, i.regions, i.dual_atlas, i.chroma_444), (hevc, granted, granted, full), "{caps} {regions}");
         }
     }
 }

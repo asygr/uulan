@@ -1,13 +1,16 @@
-//! HEVC region updates (HEVC 局部更新, UHR2): the host sends only the parts of the screen that
+//! Region updates (局部更新, UHR2): the host sends only the parts of the screen that
 //! changed, and the viewer keeps the whole picture (its canvas) and pastes them in.
 //!
-//! The host compares each capture with the one before (the original pixels, never the lossy HEVC
+//! The host compares each capture with the one before (the original pixels, never the encoder's lossy
 //! reference pictures) in 32 px blocks, then refines the changed ones to 8 or 16 px. Blocks that
 //! moved (a scroll, a dragged window) are copied on the viewer's canvas (`moves`), also where the
 //! system's dithering came out another way at the new place ([`analyze_near`]); the rest are
-//! packed into an atlas picture of one of seven sizes, each with its own HEVC stream (`copies`).
+//! packed into an atlas picture of one of seven sizes, each with its own video stream (`copies`).
 //! A caret or a few glyphs go uncompressed in the packet (LZ4, `Inline`); too many changes go as
-//! a full-size HEVC picture of which only the changed blocks are pasted (`Masked`).
+//! a full-size picture of which only the changed blocks are pasted (`Masked`).
+//!
+//! The codec (H.264 or HEVC, the session's) is the encoders' and decoders' business: here a picture is
+//! an Annex B access unit of some stream, one in and one out.
 //!
 //! 4:4:4 (`CAP_444`) is a matter of the two ends only: how the host puts pixels into a picture
 //! ([`put`]), and how the viewer pastes them. Every picture in between is the NV12 one it is in 4:2:0,
@@ -21,7 +24,7 @@
 //! `"UHR2"`, base frame id u32, canvas w u16, h u16, moves u16, copies u16, route u8,
 //! flags u8 (bit 0: the atlas picture is an IDR, bits 1-3: atlas tier 1..=7, bit 4: the atlas or
 //! inline row is packed 4:4:4; the places in it are in its upper half), then
-//! moves + copies × (src x u16, src y u16, dst x, y, w, h u16), then the payload: one HEVC access
+//! moves + copies × (src x u16, src y u16, dst x, y, w, h u16), then the payload: one access
 //! unit (atlas, masked) or the LZ4 block (inline). The frame id is always base + 1.
 //! UHR3 adds a second, smaller atlas to a single atomic update. After the flags: number of
 //! copies from the first atlas (u16), second flags (u8), zero (u8), first AU length (u32).
@@ -36,7 +39,7 @@ use std::sync::Mutex;
 /// Hello stream-capability bits (see `net::hello`): region updates, and in seven atlas sizes.
 pub const CAP_REGIONS: u32 = 8;
 pub const CAP_TIERS: u32 = 16;
-/// Two independent HEVC atlas streams in a single frame. Requires both bits above.
+/// Two independent atlas streams in a single frame. Requires both bits above.
 pub const CAP_DUAL_ATLAS: u32 = 32;
 /// A 4:4:4 canvas, and atlases with full chroma (`Plan::packed_444`). Requires the first two bits.
 /// (Bits 6 to 8 were other layouts, never released.)
@@ -97,7 +100,7 @@ pub fn atlas_sizes(tiered: bool, w: u16, h: u16) -> Vec<(u16, u16)> {
 }
 
 /// Legacy UHR1 atlas and both versions' inline row stride.
-/// No upscaling for tiny streams. Very small canvases just use full HEVC.
+/// No upscaling for tiny streams. Very small canvases just use whole pictures.
 pub fn atlas_size(w: u16, h: u16) -> (u16, u16) {
     let area = w as u32 * h as u32;
     match area {
@@ -122,7 +125,7 @@ pub enum Route {
 
 pub struct Plan {
     pub route: Route,
-    /// None = UHR1. UHR2 uses zero for non-atlas packets, 1..=7 for HEVC.
+    /// None = UHR1. UHR2 uses zero for non-atlas packets, 1..=7 for atlases.
     pub tier: Option<u8>,
     pub moves: Vec<Move>,
     pub copies: Vec<Move>,
@@ -211,7 +214,8 @@ fn room((w, h): (u16, u16), packed_444: bool) -> (u16, u16) {
     (w, if packed_444 { h / 2 } else { h })
 }
 
-/// Each side of a paired update must start with an Annex B NAL and its two-byte HEVC header.
+/// Each side of a paired update must start with an Annex B NAL: its header (two bytes in HEVC, one
+/// in H.264) and something in it.
 pub fn has_nal_header(au: &[u8]) -> bool {
     au.strip_prefix(&[0, 0, 0, 1])
         .or_else(|| au.strip_prefix(&[0, 0, 1]))
@@ -1039,7 +1043,7 @@ fn vertical(list: &mut Vec<Move>) {
     list.truncate(n);
 }
 
-// Keep vertical strips spatially contiguous in the HEVC input. A raster list of
+// Keep vertical strips spatially contiguous in the encoder's input. A raster list of
 // single blocks would interleave unrelated left and right edges on every row.
 fn rectangles(dirty: &[Rect], aw: u16, ah: u16, grid: u16) -> Option<Vec<Move>> {
     let mut runs = Vec::new();
@@ -1675,7 +1679,7 @@ fn scatter(plan: &Plan, image: BiPlanar, (aw, ah): (u16, u16), out: &mut Planes)
     Some(())
 }
 
-/// Scatter the changed input blocks into a single tightly budgeted HEVC picture.
+/// Scatter the changed input blocks into a single tightly budgeted picture.
 pub fn pack(plan: &Plan, image: BiPlanar, mut out: Planes) -> Option<()> {
     let size = plan.dimensions(image.width as u16, image.height as u16)?;
     (plan.route == Route::Atlas).then_some(())?;

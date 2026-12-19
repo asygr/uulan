@@ -329,7 +329,7 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "hevc": p.hevc,
         // Region updates bring 4:4:4 without a 4:4:4 decoder (Swift asks for them only where it
         // can compose them, Rust again in 4:2:0 if the host grants 4:4:4 without them).
-        "chroma_444": p.hevc && p.chroma_444 && (hevc_444_available() || p.regions),
+        "chroma_444": p.chroma_444 && (p.regions || hevc_444_available()),
         "regions": p.regions,
         "audio": p.audio,
         "clipboard": p.clipboard,

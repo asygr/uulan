@@ -617,7 +617,7 @@ pub struct Stream {
     pub frames: Receiver<Frame>,
     pub video: (u32, u32),
     pub hevc: bool,
-    /// HEVC region updates: the pictures are composed on a canvas (regions.rs).
+    /// Region updates: the pictures are composed on a canvas (regions.rs).
     pub regions: bool,
     /// Region updates: the canvas has full chroma.
     pub chroma_444: bool,
@@ -710,7 +710,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     }
     // (Region updates need no 4:4:4 decoder.)
     let can_444 = req.regions() || decoder::hevc_444_available();
-    let mut params = if req.settings.chroma_444 && !can_444 {
+    let params = if req.settings.chroma_444 && !can_444 {
         let mut r = req.clone();
         r.settings.chroma_444 = false;
         log_crumb(&format!("4:4:4 not requested on connect: this GPU can't ({})", d3d11va::describe_444()));
@@ -718,10 +718,6 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     } else {
         req.params(false)
     };
-    if !params.hevc {
-        params.chroma_444 = false;
-        params.regions = false;
-    }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
     let client = match connect(&req.addr, req.port, &params) {
         Ok(c) => c,
@@ -902,8 +898,8 @@ impl Current {
     }
 }
 
-/// The stream's decoder at `w`×`h`; for region updates D3D11VA (pictures out in order, one per
-/// frame) and the canvas they are composed on.
+/// The stream's decoder at `w`×`h`; for region updates one that gives each frame's picture at once,
+/// and the canvas they are composed on.
 fn open_decoder(
     renderer: &renderer::Renderer,
     s: &Stream,
@@ -912,10 +908,10 @@ fn open_decoder(
     if !s.regions {
         return Ok((decoder::Decoder::new(&renderer.device, s.hevc, w, h, s.fps)?, None));
     }
-    let d = decoder::Decoder::open(&renderer.device, true, w, h, s.fps, decoder::Backend::D3d11va)
-        .context("HEVC 局部更新需要 D3D11VA 硬件解码")?;
+    let d = decoder::Decoder::prompt(&renderer.device, s.hevc, w, h, s.fps)
+        .context("无法初始化局部更新所需的逐帧即时解码器")?;
     let canvas = regions::Canvas::new(&renderer.device, s.chroma_444)?;
-    let r = regions::Regions::new(&renderer.device, (w, h), s.fps)?;
+    let r = regions::Regions::new(&renderer.device, s.hevc, (w, h), s.fps)?;
     Ok((d, Some((canvas, r))))
 }
 
@@ -1117,9 +1113,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         if f.key {
                             r.invalidate();
                         }
-                        c.decoder.decode(&f.data, f.id).and_then(|d| {
-                            canvas.video(&d.context("no picture for a plain frame")?, video, f.id)
-                        })
+                        c.decoder.picture(&f.data, f.id).and_then(|d| canvas.video(&d, video, f.id))
                     };
                     match result {
                         Ok(d) => {

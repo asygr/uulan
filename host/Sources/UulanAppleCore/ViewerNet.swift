@@ -71,7 +71,7 @@ public struct ViewerParams: Equatable, Sendable {
     /// The monitor the session window is shown on (physical pixels and scale in percent). Nil
     /// falls back to `ViewerSession.localScreen` / the main display.
     public var screen: (width: Int, height: Int, scale: Int)?
-    /// Ask for HEVC region updates (composed here: ViewerRegions.swift; they bring 4:4:4 without a
+    /// Ask for region updates (composed here: ViewerRegions.swift; they bring 4:4:4 without a
     /// 4:4:4 decoder).
     public var regions: Bool
 
@@ -143,7 +143,7 @@ public struct ViewerInfo: Equatable, Sendable {
     public var kbps = 0
     public var hevc = false
     public var chroma444 = false
-    /// The host sends HEVC region updates (composed by VideoRenderer).
+    /// The host sends region updates (composed by VideoRenderer).
     public var regions = false
     public var audio = false
     public var clipboard = false
@@ -570,12 +570,12 @@ public final class ViewerSession {
     public static func connect(_ p: ViewerParams, ffi: UulanViewerFFI = UulanViewerFFI.shared) throws -> ViewerSession {
         // Region updates bring 4:4:4 without a 4:4:4 decoder (Rust asks again in 4:2:0 if the host
         // grants 4:4:4 without them).
-        let regions = p.hevc && p.regions && regionUpdatesSupported()
+        let regions = p.regions && regionUpdatesSupported()
         var req: [String: Any] = [
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
             "audio": p.audio, "clipboard": p.clipboard,
-            "chroma_444": p.hevc && p.chroma444 && (hevc444Supported() || regions),
+            "chroma_444": p.chroma444 && (regions || p.hevc && hevc444Supported()),
             "regions": regions, "decodes_444": hevc444Supported(),
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]

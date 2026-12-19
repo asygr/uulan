@@ -264,7 +264,7 @@ impl SessionRequest {
 
     /// Region updates asked for, of a host that sends them.
     pub fn regions(&self) -> bool {
-        self.settings.for_host(self.host_os).regions()
+        self.settings.for_host(self.host_os).composes_regions()
     }
 
     pub fn params(&self, game_mode: bool) -> Params {
@@ -273,11 +273,8 @@ impl SessionRequest {
         if let Some((w, h)) = self.size_override {
             p.width = w;
             p.height = h;
-            if s.codec == crate::config::CodecPref::Auto {
-                p.hevc = self.hevc_available && (s.chroma_444 || s.regions() || w as u64 * h as u64 > 2560 * 1600);
-            }
-            p.regions = s.regions() && p.hevc;
-            p.chroma_444 = s.chroma_444 && p.hevc;
+            p.hevc = s.use_hevc((w as u32, h as u32), self.hevc_available);
+            p.chroma_444 = s.chroma_444_with(p.hevc);
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;

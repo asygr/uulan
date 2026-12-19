@@ -156,7 +156,7 @@ impl CodecPref {
 
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
-/// This viewer composes HEVC region updates (client/src/win/regions.rs, ViewerRegions.swift).
+/// This viewer composes region updates (client/src/win/regions.rs, ViewerRegions.swift).
 pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos"));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -170,11 +170,10 @@ pub struct Settings {
     pub custom_mbps: u32,
     pub codec: CodecPref,
     pub chroma_444: bool,
-    /// HEVC region updates (HEVC 局部更新): a desktop viewer of a Mac host gets only the changed
-    /// parts of the screen. HEVC, also with 4:4:4. Saved under a new name since it is on by
-    /// default: every config saved before has `hevc_regions` off.
-    #[serde(rename = "regions")]
-    pub hevc_regions: bool,
+    /// Region updates (局部更新): a desktop viewer of a Mac host gets only the changed parts of the
+    /// screen, whatever the codec, also in 4:4:4. (Configs saved before they were on by default
+    /// have them off as `hevc_regions`.)
+    pub regions: bool,
     pub audio: bool,
     pub clipboard: bool,
     pub cursor_in_video: bool,
@@ -199,7 +198,7 @@ impl Default for Settings {
             custom_mbps: 80,
             codec: CodecPref::Auto,
             chroma_444: false,
-            hevc_regions: true,
+            regions: true,
             audio: true,
             clipboard: true,
             cursor_in_video: false,
@@ -236,28 +235,34 @@ impl Settings {
     }
 
     /// HEVC for anything above ~4 MP (4K) or when 4:4:4 mode is enabled: Apple's H.264 encoder
-    /// needs ~23 ms per 4K frame, HEVC ~10 ms, and hardware 4:4:4 decoding uses HEVC. H.264
-    /// otherwise: lowest latency and decodes everywhere.
+    /// needs ~23 ms per 4K frame, HEVC ~10 ms, and hardware 4:4:4 decoding uses HEVC. Also for
+    /// region updates, which need about half as many bits in HEVC. H.264 otherwise: lowest latency
+    /// and decodes everywhere.
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
             CodecPref::H264 => false,
             CodecPref::Hevc => true,
             CodecPref::Auto => {
-                hevc_available && (self.chroma_444 || self.regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
+                hevc_available && (self.chroma_444 || self.composes_regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
             }
         }
     }
 
     /// Region updates asked for: the desktop viewers compose them (Windows, Mac; not the phones).
-    pub fn regions(&self) -> bool {
-        self.hevc_regions && COMPOSES_REGIONS && self.codec != CodecPref::H264
+    pub fn composes_regions(&self) -> bool {
+        self.regions && COMPOSES_REGIONS
+    }
+
+    /// Whether to ask for 4:4:4 in this codec: region updates bring it in any, plain video in HEVC only.
+    pub fn chroma_444_with(&self, hevc: bool) -> bool {
+        self.chroma_444 && (hevc || self.composes_regions())
     }
 
     /// These settings as a host running `os` takes them (None: not known): only a Mac sends region
     /// updates, a Windows host none (its viewer needn't pick HEVC for them).
     pub fn for_host(&self, os: Option<u8>) -> Settings {
         let mut s = self.clone();
-        s.hevc_regions &= os != Some(crate::proto::OS_WINDOWS);
+        s.regions &= os != Some(crate::proto::OS_WINDOWS);
         s
     }
 
@@ -272,7 +277,7 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            chroma_444: self.chroma_444 && hevc,
+            chroma_444: self.chroma_444_with(hevc),
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -281,7 +286,7 @@ impl Settings {
             swap_ctrl_cmd: self.swap_ctrl_cmd,
             viewport: None,
             screen: None,
-            regions: self.regions() && hevc,
+            regions: self.composes_regions(),
         }
     }
 }
@@ -591,7 +596,7 @@ mod tests {
 
     #[test]
     fn chroma_444_prefers_hevc_when_available() {
-        let mut s = Settings { hevc_regions: false, ..Settings::default() };
+        let mut s = Settings { regions: false, ..Settings::default() };
         assert!(!s.chroma_444);
         // 1080p Auto without 4:4:4 uses H.264.
         assert!(!s.use_hevc((1920, 1080), true));
@@ -612,27 +617,33 @@ mod tests {
         // to_params forwards chroma_444 when HEVC is used.
         let p = s.to_params("123456", 0, Some((1920, 1080)), true);
         assert!(p.chroma_444 && p.hevc);
-        s.hevc_regions = true;
-        let p = s.to_params("", 0, Some((1920, 1080)), true);
-        assert!(p.chroma_444 && p.hevc);
-        assert_eq!(p.regions, COMPOSES_REGIONS);
+        // Region updates bring it whatever the codec: chosen, or all this computer decodes.
+        s.regions = true;
+        for (codec, hevc_available, hevc) in
+            [(CodecPref::Auto, true, true), (CodecPref::Auto, false, false), (CodecPref::H264, true, false), (CodecPref::Hevc, true, true)]
+        {
+            s.codec = codec;
+            let p = s.to_params("", 0, Some((1920, 1080)), hevc_available);
+            assert_eq!((p.hevc, p.regions), (hevc, COMPOSES_REGIONS), "{codec:?}");
+            assert_eq!(p.chroma_444, hevc || COMPOSES_REGIONS, "{codec:?}");
+        }
     }
 
     #[test]
     fn region_updates_are_on_by_default_toward_a_mac() {
         // Saved before under the old name, off: on now.
         let cfg: Config = serde_json::from_str(r#"{"settings":{"hevc_regions":false}}"#).unwrap();
-        assert!(cfg.settings.hevc_regions);
+        assert!(cfg.settings.regions);
         let cfg: Config = serde_json::from_str(r#"{"settings":{"regions":false}}"#).unwrap();
-        assert!(!cfg.settings.hevc_regions);
+        assert!(!cfg.settings.regions);
         let s = Settings::default();
         for os in [None, Some(crate::proto::OS_MAC)] {
-            assert_eq!(s.for_host(os).regions(), COMPOSES_REGIONS);
+            assert_eq!(s.for_host(os).composes_regions(), COMPOSES_REGIONS);
             assert_eq!(s.for_host(os).use_hevc((1920, 1080), true), COMPOSES_REGIONS);
         }
         // A Windows host sends none: a small screen stays H.264.
         let windows = s.for_host(Some(crate::proto::OS_WINDOWS));
-        assert!(!windows.regions() && !windows.use_hevc((1920, 1080), true));
+        assert!(!windows.composes_regions() && !windows.use_hevc((1920, 1080), true));
         assert!(windows.use_hevc((3840, 2160), true));
     }
 

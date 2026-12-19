@@ -574,24 +574,13 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
     }
 }
 
-fn codec_name(info: &VideoInfo) -> &'static str {
-    match (info.hevc, info.chroma_444, info.regions) {
-        (true, true, true) => "HEVC 4:4:4 regions",
-        (true, _, true) => "HEVC regions",
-        (true, true, _) => "HEVC 4:4:4",
-        (true, false, _) => "HEVC",
-        _ => "H.264",
-    }
+fn codec_name(info: &VideoInfo) -> String {
+    uulan_core::net::stream_name(info.hevc, info.chroma_444, info.regions)
 }
 
-fn codec_id(info: &VideoInfo) -> &'static str {
-    match (info.hevc, info.chroma_444, info.regions) {
-        (true, true, true) => "HEVC_444_REGIONS",
-        (true, _, true) => "HEVC_REGIONS",
-        (true, true, _) => "HEVC_444",
-        (true, false, _) => "HEVC",
-        _ => "H264",
-    }
+/// For telemetry: "HEVC_444_REGIONS".
+fn codec_id(info: &VideoInfo) -> String {
+    codec_name(info).to_uppercase().replace(['.', ':'], "").replace(' ', "_")
 }
 
 fn random_token() -> u32 {
@@ -733,7 +722,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         regions: stream,
         viewport: hello.viewport,
         hevc: hello.hevc,
-        chroma_444: hello.hevc && hello.flags & F_CHROMA_444 != 0,
+        // Region updates pack it into 4:2:0 pictures; plain video needs HEVC for it.
+        chroma_444: hello.flags & F_CHROMA_444 != 0 && (hello.hevc || stream & uulan_core::regions::CAP_444 != 0),
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {

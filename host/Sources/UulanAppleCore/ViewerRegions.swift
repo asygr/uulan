@@ -7,7 +7,7 @@ import VideoToolbox
 import CUulan
 #endif
 
-// HEVC region updates on an Apple viewer, as the Windows viewer composes them
+// Region updates on an Apple viewer, as the Windows viewer composes them
 // (client/src/win/regions.rs; the format is crates/core/src/regions.rs): a canvas the pictures are
 // composed on, kept apart from the decoders' reference pictures. A plain picture replaces the
 // canvas; a region packet moves blocks within it and pastes changed blocks from an atlas picture
@@ -136,9 +136,9 @@ public final class RegionParser {
     #endif
 }
 
-/// Whether this device can compose region updates (it has a Metal GPU).
+/// Whether this device can compose region updates (it has a Metal GPU), of any codec it decodes.
 public func regionUpdatesSupported() -> Bool { regionSupportCache }
-private let regionSupportCache: Bool = MTLCreateSystemDefaultDevice() != nil && hevcDecodeSupported()
+private let regionSupportCache: Bool = MTLCreateSystemDefaultDevice() != nil
 
 struct RegionError: Error, CustomStringConvertible {
     let description: String
@@ -152,15 +152,15 @@ extension VideoFrame {
 
 // MARK: - decoding, one picture at a time
 
-/// HEVC access units in, pictures out at once (no reordering: the host sends none), as NV12
+/// Access units in, pictures out at once (no reordering: the host sends none), as NV12
 /// buffers Metal can read.
 final class PictureDecoder {
     private let builder: SampleBuilder
     private var session: VTDecompressionSession?
     private var sessionFormat: CMFormatDescription?
 
-    init(quiet: Bool) {
-        builder = SampleBuilder(hevc: true, logChanges: !quiet)
+    init(hevc: Bool, quiet: Bool) {
+        builder = SampleBuilder(hevc: hevc, logChanges: !quiet)
     }
 
     deinit { close() }
@@ -189,7 +189,7 @@ final class PictureDecoder {
             let st = VTDecompressionSessionCreate(
                 allocator: nil, formatDescription: format, decoderSpecification: nil,
                 imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
-            guard st == noErr, let s else { throw RegionError("no HEVC decoder (\(st))") }
+            guard st == noErr, let s else { throw RegionError("no \(builder.hevc ? "HEVC" : "H.264") decoder (\(st))") }
             VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
             session = s
         }
@@ -208,7 +208,7 @@ final class PictureDecoder {
         }
         let f = CVPixelBufferGetPixelFormatType(picture)
         guard f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else {
-            throw RegionError("HEVC region pictures are NV12, this one is \(fourCC(f))")
+            throw RegionError("region pictures are NV12, this one is \(fourCC(f))")
         }
         return picture
     }
@@ -244,18 +244,20 @@ public final class RegionCompositor {
 
     private final class Track {
         let w: Int, h: Int
-        let decoder = PictureDecoder(quiet: true)
+        let decoder: PictureDecoder
         var ready = false
-        init(_ w: Int, _ h: Int) {
+        init(_ w: Int, _ h: Int, hevc: Bool) {
             self.w = w
             self.h = h
+            decoder = PictureDecoder(hevc: hevc, quiet: true)
         }
     }
 
     public let chroma444: Bool
     private let parser: RegionParser
     private let painter: RegionPainter
-    private let full = PictureDecoder(quiet: false)
+    private let hevc: Bool
+    private let full: PictureDecoder
     private var tracks: [Track] = []
     private var canvas: CVPixelBuffer?
     private var canvasId: UInt32?
@@ -265,11 +267,13 @@ public final class RegionCompositor {
     private var tags: CFDictionary?
     private var upload: CVPixelBuffer?
 
-    public init(chroma444: Bool, parser: RegionParser) throws {
+    public init(hevc: Bool, chroma444: Bool, parser: RegionParser) throws {
         guard let painter = RegionPainter.make() else { throw RegionError("no Metal device for region updates") }
+        self.hevc = hevc
         self.chroma444 = chroma444
         self.parser = parser
         self.painter = painter
+        full = PictureDecoder(hevc: hevc, quiet: false)
     }
 
     /// After a lost or rejected frame: nothing composes until the next plain keyframe.
@@ -301,10 +305,10 @@ public final class RegionCompositor {
     }
 
     private func region(_ f: VideoFrame) throws -> CVPixelBuffer {
-        guard let canvas, let canvasId else { throw RegionError("HEVC region reference is unavailable") }
+        guard let canvas, let canvasId else { throw RegionError("region reference is unavailable") }
         let (w, h) = (CVPixelBufferGetWidth(canvas), CVPixelBufferGetHeight(canvas))
-        guard let u = parser.decode(f.data, w, h, f.id) else { throw RegionError("invalid HEVC region update") }
-        guard u.base == canvasId else { throw RegionError("HEVC region reference is unavailable") }
+        guard let u = parser.decode(f.data, w, h, f.id) else { throw RegionError("invalid region update") }
+        guard u.base == canvasId else { throw RegionError("region reference is unavailable") }
         var patches: [RegionPatch] = []
         let split = u.second == nil ? u.copies.count : u.firstCopies
         let (a, b) = (u.copies[..<split], u.copies[split...])
@@ -342,7 +346,7 @@ public final class RegionCompositor {
         } else {
             if !intra { throw RegionError("missing first keyframe for atlas size \(w)x\(h)") }
             if tracks.count >= Self.maxCached { tracks.removeFirst() }
-            track = Track(w, h)
+            track = Track(w, h, hevc: hevc)
         }
         tracks.append(track)
         for t in tracks.dropLast(Self.maxActive) { t.ready = false }

@@ -38,7 +38,7 @@ pub enum Cmd {
     Audio,
     Clipboard,
     CursorInVideo,
-    /// HEVC region updates on / off.
+    /// Region updates on / off.
     Regions,
     SwapCtrlCmd,
     Vsync,
@@ -276,7 +276,7 @@ pub struct Stream {
     pub kbps: u32,
     pub hevc: bool,
     pub chroma_444: bool,
-    /// HEVC region updates.
+    /// Region updates.
     pub regions: bool,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
@@ -340,6 +340,19 @@ impl State<'_> {
     /// The host has `cap` (before the stream is up: assumed, the menu is rebuilt once it is).
     fn can(&self, cap: u32) -> bool {
         self.stream.is_none_or(|s| s.caps & cap != 0)
+    }
+
+    /// The host sends region updates of a stream in this codec (assumed as in [`Self::can`]).
+    fn sends_regions(&self, hevc: bool) -> bool {
+        self.stream.is_none_or(|s| proto::sends_regions(s.caps, hevc))
+    }
+
+    /// The codec with region updates or 4:4:4 on: HEVC unless H.264 was picked or is all there is.
+    fn hevc(&self) -> bool {
+        match self.settings.codec {
+            CodecPref::Auto => self.hevc_available,
+            c => c == CodecPref::Hevc,
+        }
     }
 }
 
@@ -557,40 +570,36 @@ fn file_items(st: &State) -> Vec<Entry> {
 }
 
 /// The stream's codec as menus and the status line show it.
-pub fn codec_name(hevc: bool, chroma_444: bool, regions: bool) -> &'static str {
-    match (hevc, chroma_444) {
-        (_, true) if regions => "HEVC 4:4:4 局部更新",
-        (_, false) if regions => "HEVC 局部更新",
-        (true, true) => "HEVC 4:4:4",
-        (true, false) => "HEVC",
-        (false, true) => "H.264 4:4:4",
-        (false, false) => "H.264",
-    }
+pub fn codec_name(hevc: bool, chroma_444: bool, regions: bool) -> String {
+    crate::net::stream_name(hevc, chroma_444, regions).replace("regions", "局部更新")
 }
 
 fn chroma_444_entry(st: &State) -> Entry {
-    // Region updates come as 4:2:0 video whatever the canvas' chroma: any HEVC decoder will do.
-    let regions = st.can(proto::CAP_HEVC_REGIONS);
-    if !st.hevc_444_available && !(regions && st.settings.hevc_regions) {
-        let hint = if regions { "，开启 HEVC 局部更新后可用" } else { "" };
-        let label = format!("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码{hint}）");
-        Entry::cmd(&label, Cmd::Chroma444, false).disabled()
-    } else if st.settings.codec == CodecPref::H264 {
-        Entry::cmd("4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）", Cmd::Chroma444, false).disabled()
-    } else {
-        Entry::cmd("4:4:4 清晰文字（办公/代码）", Cmd::Chroma444, st.settings.chroma_444)
+    const NAME: &str = "4:4:4 清晰文字（办公/代码）";
+    // Region updates come as 4:2:0 video whatever the canvas' chroma: any codec and decoder will do.
+    let regions = st.sends_regions(st.hevc());
+    let why = match st.hevc() {
+        _ if regions && st.settings.regions => None,
+        false => Some("仅 H.265 支持 4:4:4"),
+        true if st.hevc_444_available => None,
+        true => Some("显卡不支持 4:4:4 硬件解码"),
+    };
+    match why {
+        None => Entry::cmd(NAME, Cmd::Chroma444, st.settings.chroma_444),
+        Some(why) => {
+            let hint = if regions { "，开启局部更新后可用" } else { "" };
+            Entry::cmd(format!("{NAME}（{why}{hint}）"), Cmd::Chroma444, false).disabled()
+        }
     }
 }
 
 fn regions_entry(st: &State) -> Entry {
-    const NAME: &str = "HEVC 局部更新（4K 高帧率）";
-    if !st.can(proto::CAP_HEVC_REGIONS) {
-        Entry::cmd(&format!("{NAME}（需要新版 Mac 被控端）"), Cmd::Regions, false).disabled()
-    } else if st.settings.codec == CodecPref::H264 {
-        Entry::cmd(&format!("{NAME}（仅 H.265）"), Cmd::Regions, false).disabled()
-    } else {
-        Entry::cmd(NAME, Cmd::Regions, st.settings.hevc_regions)
+    const NAME: &str = "局部更新（4K 高帧率）";
+    if st.sends_regions(st.hevc()) {
+        return Entry::cmd(NAME, Cmd::Regions, st.settings.regions);
     }
+    let why = if st.sends_regions(true) { "对方的版本只支持 H.265" } else { "需要新版 Mac 被控端" };
+    Entry::cmd(format!("{NAME}（{why}）"), Cmd::Regions, false).disabled()
 }
 
 pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
@@ -862,7 +871,7 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
             true
         }
         Cmd::Regions => {
-            s.hevc_regions = !s.hevc_regions;
+            s.regions = !s.regions;
             true
         }
         Cmd::SwapCtrlCmd => {
@@ -1213,7 +1222,7 @@ mod tests {
 
     #[test]
     fn apply_says_when_to_reconnect() {
-        let mut s = Settings { hevc_regions: false, ..Settings::default() };
+        let mut s = Settings { regions: false, ..Settings::default() };
         assert_eq!(apply(Cmd::Fps(60), &mut s, false), Some(true));
         assert_eq!(s.fps, 60);
         assert_eq!(apply(Cmd::Stats, &mut s, false), Some(false));
@@ -1222,13 +1231,13 @@ mod tests {
         assert_eq!(apply(Cmd::Chroma444, &mut s, false), Some(true));
         assert!(s.chroma_444);
         assert_eq!(apply(Cmd::Regions, &mut s, false), Some(true));
-        assert!(s.chroma_444 && s.hevc_regions);
+        assert!(s.chroma_444 && s.regions);
         assert_eq!(apply(Cmd::Chroma444, &mut s, true), Some(true));
-        assert!(!s.chroma_444 && s.hevc_regions);
+        assert!(!s.chroma_444 && s.regions);
         assert_eq!(apply(Cmd::Chroma444, &mut s, false), Some(true));
-        assert!(s.chroma_444 && s.hevc_regions);
+        assert!(s.chroma_444 && s.regions);
         assert_eq!(apply(Cmd::Regions, &mut s, false), Some(true));
-        assert!(s.chroma_444 && !s.hevc_regions);
+        assert!(s.chroma_444 && !s.regions);
         assert_eq!(apply(Cmd::Fullscreen, &mut s, false), None);
         assert_eq!(hotkey('o'), Some(Action::OpenMenu));
         assert_eq!(Cmd::Game.hotkey(), Some('G'));
@@ -1320,6 +1329,22 @@ mod tests {
                 if label == "4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）"
         ));
 
+        // Region updates bring it in H.264 too, from a host that sends them of any codec.
+        for (caps, regions, label, switch) in [
+            (proto::CAP_HEVC_REGIONS | proto::CAP_REGIONS_ANY_CODEC, true, "4:4:4 清晰文字（办公/代码）", "局部更新（4K 高帧率）"),
+            (proto::CAP_REGIONS_ANY_CODEC, false, "4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4，开启局部更新后可用）", "局部更新（4K 高帧率）"),
+            (proto::CAP_HEVC_REGIONS, true, "4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）", "局部更新（4K 高帧率）（对方的版本只支持 H.265）"),
+        ] {
+            let mut mac = stream(OS_MAC, 1);
+            mac.caps = caps;
+            let any = caps & proto::CAP_REGIONS_ANY_CODEC != 0;
+            let on = any && regions;
+            let h264_s = Settings { regions, ..h264_s.clone() };
+            let q = menu(MenuKind::Quality, &state(Viewer::Windows, &h264_s, Some(&mac)));
+            assert!(q.iter().any(|e| matches!(e, Entry::Item { label: l, checked, enabled, .. } if l == label && (*checked, *enabled) == (on, on))), "{q:?}");
+            assert!(q.iter().any(|e| matches!(e, Entry::Item { label: l, checked, enabled, .. } if l == switch && (*checked, *enabled) == (on, any))), "{q:?}");
+        }
+
         // Disabled with explanatory suffix when hevc_444_available is false.
         let mut dis = state(Viewer::Windows, &s, Some(&st_hevc));
         dis.hevc_444_available = false;
@@ -1334,11 +1359,11 @@ mod tests {
         let mut mac = stream(OS_MAC, 1);
         for (caps, regions, label) in [
             (proto::CAP_HEVC_REGIONS, true, "4:4:4 清晰文字（办公/代码）"),
-            (proto::CAP_HEVC_REGIONS, false, "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码，开启 HEVC 局部更新后可用）"),
+            (proto::CAP_HEVC_REGIONS, false, "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码，开启局部更新后可用）"),
             (0, true, "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）"),
         ] {
             mac.caps = caps;
-            let s = Settings { hevc_regions: regions, ..s.clone() };
+            let s = Settings { regions, ..s.clone() };
             // Both viewers compose region updates (the Mac one since 2026-12-19).
             for v in [Viewer::Windows, Viewer::Mac] {
                 let mut st = state(v, &s, Some(&mac));

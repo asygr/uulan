@@ -9,7 +9,7 @@
 //! - [`hello`]: the handshake, the feature flags a host grants and its capability bits.
 //! - [`udp`]: video/audio out (paced, NACK repair, small packets), input/ping/telemetry in.
 //! - [`adapt`]: pacing, frame rate / bitrate and resolution steps from the viewer's reports.
-//! - [`regions`]: HEVC region updates: what each capture becomes and which encoder gets it.
+//! - [`regions`]: region updates: what each capture becomes and which encoder gets it.
 //! - [`stream`]: stream size from the display, the request, the viewer's window.
 //! - [`session`]: one viewer: dispatch, the 500 ms control loop, privacy screen, clipboard, files.
 //! - [`server`]: listening, discovery, one session at a time.

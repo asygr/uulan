@@ -35,7 +35,7 @@ void uulan_free_string(char *s);
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
-/// screen_scale, regions (ask for HEVC region updates), decodes_444 (this viewer decodes HEVC
+/// screen_scale, regions (ask for region updates), decodes_444 (this viewer decodes HEVC
 /// 4:4:4)}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
@@ -86,7 +86,7 @@ bool uulan_has_privacy_image(void);
 void uulan_net_file_pull(const UulanNet *h);
 void uulan_net_request_keyframe(const UulanNet *h, bool throttled);
 
-/// HEVC region updates (crates/core/src/regions.rs; composed by the Mac viewer, ViewerRegions.swift).
+/// Region updates (crates/core/src/regions.rs; composed by the Mac viewer, ViewerRegions.swift).
 /// A block: from (src_x, src_y) of its picture to x, y, w, h of the canvas.
 typedef struct {
     uint16_t src_x, src_y, x, y, w, h;
@@ -190,7 +190,7 @@ void uulan_hs_audio(uint64_t id, const int16_t *pcm, size_t samples, uint8_t cha
 /// How long the video waiting to be sent takes at the pacing rate.
 uint64_t uulan_hs_backlog_us(uint64_t id);
 
-// HEVC region updates (UulanMac/RegionEncoder.swift): the engine decides what each capture
+// Region updates (UulanMac/RegionEncoder.swift): the engine decides what each capture
 // becomes; Swift keeps the captures and the VideoToolbox encoders.
 
 /// An NV12 or 444v picture's planes (a locked CVPixelBuffer).

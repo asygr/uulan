@@ -7,7 +7,7 @@ pub const MAX_PAYLOAD: usize = 1376;
 /// of UDP payload, which fits a path with an MTU of 1280.
 pub const SMALL_PAYLOAD: usize = 1176;
 /// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each; it is
-/// a region packet (`regions`: HEVC 局部更新, only once granted in HelloAck).
+/// a region packet (`regions`: 局部更新, only once granted in HelloAck).
 pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
 pub const VIDEO_F_REGION: u8 = 1 << 2;
@@ -247,8 +247,16 @@ pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 7;
 pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
 /// T_VIEWPORT: the stream follows the viewer's window size.
 pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
-/// HEVC region updates (`regions`), granted per session through the Hello's stream trailer.
+/// Region updates (`regions`) of an HEVC stream, granted per session through the Hello's stream trailer.
 pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
+/// Region updates whatever the stream's codec ([`sends_regions`]). Such a host has
+/// [`CAP_HEVC_REGIONS`] too: viewers from before this bit look for that one.
+pub const CAP_REGIONS_ANY_CODEC: u32 = 1 << 11;
+
+/// Whether a host with these capabilities sends region updates of an HEVC (or H.264) stream.
+pub fn sends_regions(caps: u32, hevc: bool) -> bool {
+    caps & (CAP_REGIONS_ANY_CODEC | if hevc { CAP_HEVC_REGIONS } else { 0 }) != 0
+}
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {

@@ -246,13 +246,13 @@ public final class VideoRenderer {
         self.requestKeyframe = requestKeyframe
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
-        compositor = Self.makeCompositor(chroma444: chroma444, regions: regions)
+        compositor = Self.makeCompositor(hevc: hevc, chroma444: chroma444, regions: regions)
     }
 
-    private static func makeCompositor(chroma444: Bool, regions: RegionParser?) -> RegionCompositor? {
+    private static func makeCompositor(hevc: Bool, chroma444: Bool, regions: RegionParser?) -> RegionCompositor? {
         guard let regions else { return nil }
         do {
-            return try RegionCompositor(chroma444: chroma444, parser: regions)
+            return try RegionCompositor(hevc: hevc, chroma444: chroma444, parser: regions)
         } catch {
             log("viewer: can't compose region updates: \(error)")
             return nil
@@ -290,7 +290,7 @@ public final class VideoRenderer {
                 }
             }
             builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
-            compositor = Self.makeCompositor(chroma444: chroma444, regions: regions)
+            compositor = Self.makeCompositor(hevc: hevc, chroma444: chroma444, regions: regions)
             composedFormat = nil
             self.requestKeyframe = requestKeyframe
             needKey = false

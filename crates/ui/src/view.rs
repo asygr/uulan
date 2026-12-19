@@ -684,7 +684,7 @@ impl MainView {
         let size = settings.max_resolution.estimate(native);
         let limited = native.is_some_and(|n| n != size);
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
-        let chroma_444 = hevc && settings.chroma_444;
+        let chroma_444 = settings.chroma_444_with(hevc);
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
         if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
@@ -693,9 +693,10 @@ impl MainView {
         if hevc && hevc_ok == Some(false) {
             hints.push("这台电脑不能解码 HEVC（显卡不支持 HEVC 硬件解码）：请改用 H.264。");
         }
-        if settings.chroma_444 && settings.codec == CodecPref::H264 {
+        // (Region updates bring 4:4:4 in either codec.)
+        if settings.chroma_444 && !chroma_444 && settings.codec == CodecPref::H264 {
             hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC)，当前选择了 H.264，连接时会自动回退 4:2:0。");
-        } else if settings.chroma_444 && hevc_ok == Some(false) {
+        } else if settings.chroma_444 && !chroma_444 {
             hints.push("这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。");
         }
         if kbps > 150_000 {
@@ -1367,8 +1368,11 @@ impl MainView {
         );
         let chroma_no_hevc = s.hevc == Some(false);
         let chroma_h264 = st.codec == CodecPref::H264;
-        let chroma_disabled = busy || chroma_no_hevc || chroma_h264;
-        let chroma_tip = if chroma_no_hevc {
+        let chroma_regions_only = st.composes_regions() && (chroma_no_hevc || chroma_h264);
+        let chroma_disabled = busy || !chroma_regions_only && (chroma_no_hevc || chroma_h264);
+        let chroma_tip = if chroma_regions_only {
+            "控制 Mac 时由局部更新传 4:4:4，不挑编码；控制 Windows 需要 H.265 (HEVC)，否则自动回退 4:2:0"
+        } else if chroma_no_hevc {
             "这台电脑不支持 HEVC 硬件解码，无法开启 4:4:4"
         } else if chroma_h264 {
             "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 支持 4:4:4"

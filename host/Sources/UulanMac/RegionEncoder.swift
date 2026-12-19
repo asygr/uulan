@@ -5,12 +5,13 @@ import Foundation
 import UulanAppleCore
 import VideoToolbox
 
-/// HEVC region updates (crates/core/src/regions.rs): the engine (uulan_hs_region_*) decides
+/// Region updates (crates/core/src/regions.rs): the engine (uulan_hs_region_*) decides
 /// what each capture becomes (nothing, moved blocks, a few blocks inline, the changed blocks
 /// packed into a small atlas picture, or the whole capture) and when an encoder must start with an
 /// IDR. This keeps the capture sent last and the VideoToolbox encoders, the full-size one and one per
 /// atlas size (all opened ahead), and does as told, a capture at a time on its own thread.
 ///
+/// The codec is the encoders' business (VTSession): any that gives an access unit per picture will do.
 /// Every encoder is a 4:2:0 one, for 4:4:4 captures too: the engine packs those into the NV12 pictures
 /// (the changed blocks with full chroma, or the whole of one without).
 ///
@@ -29,6 +30,7 @@ final class RegionEncoder: FrameEncoder {
     var sendBacklogUs: (() -> UInt64)?
 
     private let id: UInt64
+    private let hevc: Bool
     /// Swift's clock to the engine's.
     private let engineUs: (UInt64) -> UInt64
 
@@ -133,12 +135,13 @@ final class RegionEncoder: FrameEncoder {
         return nextFrameId
     }
 
-    init(id: UInt64, width: Int, height: Int, fps: Int, bitrateKbps: Int, chroma444: Bool, firstFrameId: UInt32 = 1,
+    init(id: UInt64, width: Int, height: Int, fps: Int, bitrateKbps: Int, hevc: Bool, chroma444: Bool, firstFrameId: UInt32 = 1,
          engineUs: @escaping (UInt64) -> UInt64) throws {
         guard width > 0, height > 0, width <= 8192, height <= 8192, width % 2 == 0, height % 2 == 0 else {
-            throw HostError.encoder("HEVC regions: unsupported size \(width)x\(height)")
+            throw HostError.encoder("regions: unsupported size \(width)x\(height)")
         }
         self.id = id
+        self.hevc = hevc
         self.chroma444 = chroma444
         self.width = width
         self.height = height
@@ -147,8 +150,8 @@ final class RegionEncoder: FrameEncoder {
         self.nextFrameId = max(1, firstFrameId)
         self.engineUs = engineUs
         // Fail now (the session falls back) rather than on the first picture.
-        full = try Track(width: width, height: height, fps: fps, kbps: bitrateKbps, atlas: false)
-        log("encoder: HEVC regions\(chroma444 ? " 4:4:4" : "") \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
+        full = try openTrack(width, height, fps: fps, kbps: bitrateKbps, .base)
+        log("encoder: \(hevc ? "HEVC" : "H.264")\(chroma444 ? " 4:4:4" : "") regions \(width)x\(height)@\(fps) \(bitrateKbps)kbps")
         let t = Thread { [weak self] in self?.run() }
         t.name = "uulan.regions"
         t.qualityOfService = .userInteractive
@@ -544,7 +547,7 @@ final class RegionEncoder: FrameEncoder {
         }
         if track == nil {
             if full == nil {
-                full = try? Track(width: width, height: height, fps: fps, kbps: kbps, atlas: false)
+                full = try? openTrack(width, height, fps: fps, kbps: kbps, .base)
             }
             track = full
             if chroma444 {
@@ -703,7 +706,7 @@ final class RegionEncoder: FrameEncoder {
         estimateQueue.sync {}
         outputLock.lock()
         defer { outputLock.unlock() }
-        log("HEVC regions: discarding \(flight.count) ticket(s), restarting with a full IDR")
+        log("regions: discarding \(flight.count) ticket(s), restarting with a full IDR")
         lock.lock()
         statDropped += flight.count
         // The screen may already be idle. Retry a lost atlas chain once as a full IDR.
@@ -767,7 +770,7 @@ final class RegionEncoder: FrameEncoder {
             for k in 0..<n {
                 guard let self, self.isRunning else { return }
                 let (w, h) = (Int(out[2 * k]), Int(out[2 * k + 1]))
-                guard let t = try? Track(width: w, height: h, fps: fps, kbps: 4_000, atlas: true) else { continue }
+                guard let t = try? self.openTrack(w, h, fps: fps, kbps: 4_000, .atlas) else { continue }
                 t.prime(width: w, height: h)
                 self.keep(t, out[2 * k] << 16 | out[2 * k + 1])
             }
@@ -804,7 +807,7 @@ final class RegionEncoder: FrameEncoder {
         if let open { return open }
         let (w, h) = (Int(size >> 16), Int(size & 0xFFFF))
         do {
-            return keep(try Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true), size)
+            return keep(try openTrack(w, h, fps: fps, kbps: kbps, .atlas), size)
         } catch {
             // macOS may allow no more sessions: close all but the engine's three (the ones used
             // last, it never asks them for a P picture after this) and try once more.
@@ -815,9 +818,9 @@ final class RegionEncoder: FrameEncoder {
             if !spare.isEmpty {
                 for k in spare { closeAtlas(k) }
                 closer.sync {}
-                if let t = try? Track(width: w, height: h, fps: fps, kbps: kbps, atlas: true) { return keep(t, size) }
+                if let t = try? openTrack(w, h, fps: fps, kbps: kbps, .atlas) { return keep(t, size) }
             }
-            log("HEVC regions: atlas \(w)x\(h) encoder unavailable (\(error)), whole captures for now")
+            log("regions: atlas \(w)x\(h) encoder unavailable (\(error)), whole captures for now")
             return nil
         }
     }
@@ -862,16 +865,23 @@ final class RegionEncoder: FrameEncoder {
 
     // MARK: one stream
 
-    /// One HEVC 4:2:0 session encoding a picture at a time.
+    private func openTrack(_ w: Int, _ h: Int, fps: Int, kbps: Int, _ use: VTSession.Use) throws -> Track {
+        // Always 4:2:0 (see above).
+        let session = try VTSession(width: w, height: h, hevc: hevc, chroma444: false, fps: fps, kbps: kbps, use: use)
+        if use == .atlas && !session.fixedQP {
+            log("regions: \(w)x\(h) atlas encoder takes no QP, its rate control instead")
+        }
+        return Track(session, fps: fps, kbps: kbps)
+    }
+
+    /// One encoder's stream, a picture at a time.
     private final class Track {
-        private let session: VTCompressionSession
-        // Low-latency VT can block inside EncodeFrame itself. Serial per session preserves
+        private let session: VTSession
+        // One that blocks while it encodes gets a queue. Serial per session preserves
         // reference order while the planner compares the next capture on its own thread.
         private let submissions: DispatchQueue?
-        private var fps: Int
-        private var kbps: Int
-        /// The encoder takes a QP per picture (low-latency rate control only).
-        private let fixedQP: Bool
+        private let fps: Int
+        private let kbps: Int
         /// The encoder's clock: its rate control goes by the timestamps, and spends what it saved
         /// while it got no pictures (region updates went instead) at twice the bitrate, for seconds.
         /// So it is told of no pause longer than this.
@@ -879,25 +889,9 @@ final class RegionEncoder: FrameEncoder {
         private var clock = CMTime.invalid
         private var lastPts = CMTime.invalid
 
-        /// `atlas`: low-latency rate control, so each picture can have the QP the engine asks for.
-        init(width: Int, height: Int, fps: Int, kbps: Int, atlas: Bool) throws {
-            let made = try VTSession.make(width: width, height: height, hevc: true, chroma444: false, fps: fps, kbps: kbps,
-                                          lowLatency: atlas)
-            session = made.session
-            submissions = atlas ? DispatchQueue(label: "uulan.atlas.\(width)x\(height)", qos: .userInteractive) : nil
-            if atlas {
-                // Each atlas picture refers to the one before only. Low-latency rate control
-                // otherwise keeps 15 (a DPB of 16, two sub-layers): 20 decoder surfaces a size.
-                let st = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ReferenceBufferCount, value: NSNumber(value: 1))
-                if st != noErr { log("HEVC regions: \(width)x\(height) atlas encoder keeps its references (\(st))") }
-            }
-            var v: Unmanaged<CFTypeRef>?
-            fixedQP = made.lowLatency
-                && VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_SupportsBaseFrameQP, allocator: nil, valueOut: &v) == noErr
-                && (v?.takeRetainedValue() as? Bool) == true
-            if atlas && !fixedQP {
-                log("HEVC regions: \(width)x\(height) atlas encoder takes no QP, its rate control instead")
-            }
+        init(_ session: VTSession, fps: Int, kbps: Int) {
+            self.session = session
+            submissions = session.blocks ? DispatchQueue(label: "uulan.regions.track", qos: .userInteractive) : nil
             self.fps = fps
             self.kbps = kbps
         }
@@ -925,36 +919,21 @@ final class RegionEncoder: FrameEncoder {
 
         private func encode(_ pb: CVPixelBuffer, pts: CMTime, key: Bool, fps: Int, kbps: Int, qp: Int,
                             done: @escaping (AccessUnit?) -> Void) {
-            VTSession.setRate(session, from: self.kbps, to: kbps)
-            self.kbps = kbps
-            if fps != self.fps {
-                VTSession.setFps(session, fps, hevc: true)
-                self.fps = fps
-            }
+            session.setRate(kbps)
+            session.setFps(fps)
             clock = lastPts.isValid ? CMTimeAdd(clock, CMTimeMinimum(CMTimeSubtract(pts, lastPts), Self.longestPause)) : pts
             lastPts = pts
-            var options: [String: Any] = [:]
-            if key { options[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true }
-            // Once given, every picture of the session needs it.
-            if fixedQP && qp > 0 { options[kVTEncodeFrameOptionKey_BaseFrameQP as String] = qp }
-            let props: CFDictionary? = options.isEmpty ? nil : options as CFDictionary
-            let st = VTCompressionSessionEncodeFrame(
-                session, imageBuffer: pb, presentationTimeStamp: clock, duration: .invalid,
-                frameProperties: props, infoFlagsOut: nil
-            ) { status, flags, sbuf in
-                guard status == noErr, !flags.contains(.frameDropped), let sbuf else { return done(nil) }
-                done(VTSession.annexB(sbuf, hevc: true))
-            }
+            let session = self.session
+            let st = session.encode(pb, pts: clock, key: key, qp: qp) { done($0.flatMap(session.annexB)) }
             if st != noErr {
-                log("HEVC regions: VTCompressionSessionEncodeFrame failed: \(st)")
+                log("regions: VTCompressionSessionEncodeFrame failed: \(st)")
                 done(nil)
             }
         }
 
         func close() {
             submissions?.sync {}
-            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(session)
+            session.close()
         }
     }
 }

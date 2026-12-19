@@ -369,7 +369,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
     let host = v["host"].as_str().unwrap_or_default().to_string();
     let port = int("port", DEFAULT_PORT as u64) as u16;
     let (vw, vh) = (int("viewport_w", 0) as u16, int("viewport_h", 0) as u16);
-    let hevc = flag("hevc");
+    let (hevc, regions) = (flag("hevc"), flag("regions"));
     let p = Params {
         width: int("width", 0) as u16,
         height: int("height", 0) as u16,
@@ -379,7 +379,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         cursor_in_video: flag("cursor_in_video"),
         audio: flag("audio"),
         clipboard: flag("clipboard"),
-        chroma_444: hevc && flag("chroma_444"),
+        chroma_444: (hevc || regions) && flag("chroma_444"),
         display_id: int("display_id", 0) as u32,
         password: v["password"].as_str().unwrap_or_default().to_string(),
         swap_ctrl_cmd: flag("swap_ctrl_cmd"),
@@ -388,8 +388,8 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
-        // HEVC region updates: a viewer that composes them (the Mac one; they need no 4:4:4 decoder).
-        regions: hevc && flag("regions"),
+        // Region updates: a viewer that composes them (the Mac one; they need no 4:4:4 decoder).
+        regions,
     };
     let mut c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     // 4:4:4 granted without region updates (a Windows host, or one that couldn't make them) on a
@@ -913,7 +913,7 @@ pub(crate) fn net_stats_impl(s: &NetSession) -> (u64, u64, u64) {
     (frames, bytes, rtt_us)
 }
 
-// ---- HEVC region updates (a viewer that composes them: the Mac one) ----
+// ---- region updates (a viewer that composes them: the Mac one) ----
 
 /// A block of a region update: from (`src_x`, `src_y`) of its picture (an atlas, the canvas
 /// before the update for moves) to `x`, `y`, `w`, `h` of the canvas.

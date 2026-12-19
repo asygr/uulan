@@ -280,8 +280,7 @@ public struct RemoteDirectoryListing {
 public enum ViewerCodecLabel {
     /// As uulan_core::session_ui::codec_name.
     public static func label(hevc: Bool, chroma444: Bool, regions: Bool = false) -> String {
-        if regions { return chroma444 ? "HEVC 4:4:4 局部更新" : "HEVC 局部更新" }
-        return hevc ? (chroma444 ? "HEVC 4:4:4" : "HEVC") : (chroma444 ? "H.264 4:4:4" : "H.264")
+        (hevc ? "HEVC" : "H.264") + (chroma444 ? " 4:4:4" : "") + (regions ? " 局部更新" : "")
     }
 }
 

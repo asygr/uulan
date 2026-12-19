@@ -784,13 +784,6 @@ impl Ui {
                 super::d3d11va::describe_444()
             ));
         }
-        if params.chroma_444 && req.hevc_available && req.settings.codec != crate::config::CodecPref::H264 {
-            params.hevc = true;
-        }
-        if !params.hevc {
-            params.chroma_444 = false;
-            params.regions = false;
-        }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
             params.viewport = Some((w.min(u16::MAX as u32) as u16, h.min(u16::MAX as u32) as u16));
@@ -890,7 +883,7 @@ impl Ui {
                     s.custom_mbps = g.custom_mbps;
                     s.codec = g.codec;
                     s.chroma_444 = g.chroma_444;
-                    s.hevc_regions = g.hevc_regions;
+                    s.regions = g.regions;
                     s.audio = g.audio;
                     s.clipboard = g.clipboard;
                     s.cursor_in_video = g.cursor_in_video;
