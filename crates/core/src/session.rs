@@ -129,14 +129,18 @@ pub struct Privacy {
 /// A virtual monitor: pixels, scale in percent.
 pub type Screen = (u16, u16, u16);
 
-/// The sizes 超级屏 offers. None: this viewer's screen, its pixels and its scale (a Retina Mac
-/// gets a Windows desktop as sharp as its own).
-pub const SUPER_SCREENS: [(&str, Screen); 5] = [
+/// The sizes 超级屏 offers. The first: this viewer's screen, its pixels and its scale (a Retina Mac
+/// gets a Windows desktop as sharp as its own). The big ones twice, the same pixels both times:
+/// at 100 % (the most room for windows) and as HiDPI (200 %: text twice the size). 1440 lines of
+/// 2560 or 3440 would leave a HiDPI desktop too small to be of use.
+pub const SUPER_SCREENS: [(&str, Screen); 7] = [
     ("和本机屏幕一样（分辨率、缩放都一致，最清晰）", crate::proto::OWN_SCREEN),
     ("2560 × 1440", (2560, 1440, 100)),
     ("3440 × 1440（21:9 超宽）", (3440, 1440, 100)),
     ("3840 × 2160（4K）", (3840, 2160, 100)),
+    ("3840 × 2160（4K）HiDPI", (3840, 2160, 200)),
     ("5120 × 1440（32:9 超宽）", (5120, 1440, 100)),
+    ("5120 × 1440（32:9 超宽）HiDPI", (5120, 1440, 200)),
 ];
 
 impl Privacy {
@@ -396,7 +400,7 @@ mod tests {
     #[test]
     fn super_screen_is_dark_with_a_size() {
         use crate::proto::*;
-        let (own, wide, uhd) = (SUPER_SCREENS[0].1, SUPER_SCREENS[2].1, SUPER_SCREENS[3].1);
+        let (own, wide, uhd, uhd_2x) = (SUPER_SCREENS[0].1, SUPER_SCREENS[2].1, SUPER_SCREENS[3].1, SUPER_SCREENS[4].1);
         let mut p = Privacy::default();
         assert_eq!(p.super_screen(wide).0, PRIVACY_MODE_DISPLAYS_OFF);
         assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
@@ -404,9 +408,13 @@ mod tests {
         // Another size while it is on; the same one again turns it off.
         assert_eq!(p.super_screen(own).0, PRIVACY_MODE_DISPLAYS_OFF);
         assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
-        assert_eq!(p.super_screen(uhd).0, PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
-        assert_eq!(p.super_screen(uhd).0, PRIVACY_MODE_OFF);
+        // (The same pixels as HiDPI are another size, too.)
+        for size in [uhd, uhd_2x] {
+            assert_eq!(p.super_screen(size).0, PRIVACY_MODE_DISPLAYS_OFF);
+            assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
+            assert_eq!(p.screen, Some(size));
+        }
+        assert_eq!(p.super_screen(uhd_2x).0, PRIVACY_MODE_OFF);
         assert!(p.on_state(PRIVACY_OFF).0.unwrap().contains("已恢复"));
         assert_eq!(p.screen, None);
         // From 熄屏 to 超级屏 this viewer's size: not the same (a Mac's 熄屏 leaves the windows).

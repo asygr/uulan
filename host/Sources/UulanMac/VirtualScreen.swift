@@ -94,10 +94,14 @@ final class VirtualScreen {
         let fit = min(1, 7680 / Double(sw), 4320 / Double(sh))
         var w = max(640, Int(Double(sw) * fit)) & ~1
         let h = max(480, Int(Double(sh) * fit)) & ~1
+        // At 100% (a screen without scaling, or a 超级屏 picked without HiDPI) all the room its
+        // pixels give, if macOS shows that many at 1x: 5120x2000 it does, 4608x2592 and 5120x2160
+        // come up as 1080p (macOS 27.3).
+        let plain = screen != nil && scale <= 100 && w * h <= 5120 * 2000
         // 2x HiDPI for Retina / phone scales (>= 175%, so 2K@150% isn't forced down to 1280x720)
         // and past 3440x1800, keeping logical height usable on ultrawides like 3840x1080.
         let hiDPI = (scale >= 175 && w / 2 >= 960 && h / 2 >= 540)
-            || ((w > 3440 || h > 1800) && h / 2 >= 600)
+            || ((w > 3440 || h > 1800) && h / 2 >= 600 && !plain)
         // A virtual display exactly 3840 or 4096 points wide never comes online (macOS 27.3,
         // whatever its height, scale and rate); two points less does.
         let points = hiDPI ? 2 : 1
