@@ -52,6 +52,14 @@ class ModelsSerializationTest {
         val p = JSONObject(old.toConnectParamsJson("192.168.1.20", 47800, "pw", 0, 3840, 2160, true))
         assertEquals(0, p.getInt("width"))
         assertEquals(39813, p.getInt("kbps"))
+        // 「自动」在小画面上也优先 HEVC，由被控端定；选了 H.264、或本机解不了就不提。
+        fun asked(codec: CodecPref, hevc: Boolean) =
+            JSONObject(old.copy(codec = codec).toConnectParamsJson("h", 1, "pw", 0, 1920, 1080, hevc)).let {
+                it.getBoolean("hevc") to it.getBoolean("prefer_hevc")
+            }
+        assertEquals(false to true, asked(CodecPref.Auto, true))
+        assertEquals(false to false, asked(CodecPref.Auto, false))
+        assertEquals(false to false, asked(CodecPref.H264, true))
         // 不知道对方屏幕多大：可能是 4K，用 HEVC；限制到 2K 时不用。
         assertTrue(StreamSettings().useHevc(0, 0, hevcAvailable = true))
         assertFalse(StreamSettings(maxResolution = Resolution.R1440).useHevc(0, 0, hevcAvailable = true))

@@ -103,7 +103,7 @@ fn res_choices() -> Choices {
 fn codec_label(c: CodecPref, hevc: Option<bool>) -> String {
     match (c, hevc) {
         (CodecPref::Hevc, Some(false)) => "HEVC (H.265)（这台电脑不能解码）".into(),
-        (CodecPref::Auto, _) => "自动（4K 用 HEVC，其余 H.264）".into(),
+        (CodecPref::Auto, _) => "自动（优先 HEVC）".into(),
         _ => c.label().into(),
     }
 }

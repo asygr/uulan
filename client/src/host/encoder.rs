@@ -152,6 +152,11 @@ fn old_intel_igpu(vendor: u32, device: u32) -> bool {
         )
 }
 
+/// Whether this GPU had better encode H.264 when the viewer takes either ("automatic").
+pub fn slow_hevc(device: &ID3D11Device, vendor: u32) -> bool {
+    old_intel_igpu(vendor, unsafe { device_id(device) })
+}
+
 /// The PCI device id of the GPU behind `device`.
 unsafe fn device_id(device: &ID3D11Device) -> u32 {
     device

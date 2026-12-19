@@ -539,14 +539,18 @@ impl Setup<'_> {
         let t1 = Instant::now();
         let mut software = cap.software;
         let req = if display.virt { (0, 0) } else { self.spec.req };
+        let hevc = self.spec.hevc && !(self.spec.hevc_optional && super::encoder::slow_hevc(&cap.device, cap.vendor));
+        if hevc != self.spec.hevc {
+            log("automatic codec: H.264, this Intel GPU encodes HEVC on the units that draw the desktop");
+        }
         loop {
-            let base = base_size(cap.native, req, self.spec.hevc, software);
+            let base = base_size(cap.native, req, hevc, software);
             let size = window_size(cap.native, base, viewport, 0);
             let (fps, kbps) = match rate {
                 Some((fps, kbps)) => (fps, effective_kbps(kbps, base, size)),
                 None => (self.spec.rates)(base, size),
             };
-            let mut want_444 = self.spec.hevc && self.spec.chroma_444;
+            let mut want_444 = hevc && self.spec.chroma_444;
             if want_444 && !cap.can_output(DXGI_FORMAT_AYUV, size) {
                 log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
                 want_444 = false;
@@ -558,7 +562,7 @@ impl Setup<'_> {
                 size.1,
                 fps,
                 kbps,
-                self.spec.hevc,
+                hevc,
                 want_444,
                 software,
                 self.next_id.clone(),
@@ -566,7 +570,7 @@ impl Setup<'_> {
                 self.ctl.enc_stats.clone(),
             )?;
             // No hardware encoder opened and the CPU took over: at about 1080p, not the full size.
-            if enc.software && !software && base_size(cap.native, req, self.spec.hevc, true) != base {
+            if enc.software && !software && base_size(cap.native, req, hevc, true) != base {
                 drop(enc);
                 software = true;
                 continue;

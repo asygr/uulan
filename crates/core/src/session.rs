@@ -477,6 +477,7 @@ mod tests {
             fps: 60,
             bitrate_kbps: 20_000,
             hevc: false,
+            prefer_hevc: false,
             chroma_444: false,
             cursor_in_video: false,
             audio: false,

@@ -58,6 +58,8 @@ public struct ViewerParams: Equatable, Sendable {
     public var fps: Int
     public var kbps: Int
     public var hevc: Bool
+    /// Without `hevc`: HEVC all the same if the host's encoder is as fast with it.
+    public var preferHevc: Bool
     public var audio: Bool
     public var clipboard: Bool
     public var chroma444: Bool
@@ -84,6 +86,7 @@ public struct ViewerParams: Equatable, Sendable {
         fps: Int = 60,
         kbps: Int = 50_000,
         hevc: Bool = false,
+        preferHevc: Bool = false,
         audio: Bool = true,
         clipboard: Bool = true,
         chroma444: Bool = false,
@@ -101,6 +104,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.fps = fps
         self.kbps = kbps
         self.hevc = hevc
+        self.preferHevc = preferHevc
         self.audio = audio
         self.clipboard = clipboard
         self.chroma444 = chroma444
@@ -120,6 +124,7 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.fps == rhs.fps &&
             lhs.kbps == rhs.kbps &&
             lhs.hevc == rhs.hevc &&
+            lhs.preferHevc == rhs.preferHevc &&
             lhs.audio == rhs.audio &&
             lhs.clipboard == rhs.clipboard &&
             lhs.chroma444 == rhs.chroma444 &&
@@ -574,6 +579,7 @@ public final class ViewerSession {
         var req: [String: Any] = [
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
+            "prefer_hevc": p.preferHevc,
             "audio": p.audio, "clipboard": p.clipboard,
             "chroma_444": p.chroma444 && (regions || p.hevc && hevc444Supported()),
             "regions": regions, "decodes_444": hevc444Supported(),

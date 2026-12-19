@@ -234,10 +234,9 @@ impl Settings {
         format!("{name}（{}{:.0} Mbit/s）", if quality == Quality::Custom { "" } else { "约 " }, kbps as f64 / 1000.0)
     }
 
-    /// HEVC for anything above ~4 MP (4K) or when 4:4:4 mode is enabled: Apple's H.264 encoder
-    /// needs ~23 ms per 4K frame, HEVC ~10 ms, and hardware 4:4:4 decoding uses HEVC. Also for
-    /// region updates, which need about half as many bits in HEVC. H.264 otherwise: lowest latency
-    /// and decodes everywhere.
+    /// Whether it takes HEVC whatever the host's encoder is like: anything above ~4 MP (4K; Apple's
+    /// H.264 encoder needs ~23 ms per 4K frame, HEVC ~10 ms), 4:4:4 (hardware decodes it in HEVC
+    /// only) and region updates (about half as many bits). Below that see [`Self::prefer_hevc`].
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
             CodecPref::H264 => false,
@@ -246,6 +245,13 @@ impl Settings {
                 hevc_available && (self.chroma_444 || self.composes_regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
             }
         }
+    }
+
+    /// "Automatic" where this computer decodes HEVC: the host is asked for it at any size, unless its
+    /// GPU is faster with H.264 (`proto::CODEC_PREFER_HEVC`). It looks better at the same bitrate,
+    /// and a Mac encodes it faster too (M4: 5 ms against 8.5 at 1080p, 7 against 9.3 at 1440p).
+    pub fn prefer_hevc(&self, hevc_available: bool) -> bool {
+        self.codec == CodecPref::Auto && hevc_available
     }
 
     /// Region updates asked for: the desktop viewers compose them (Windows, Mac; not the phones).
@@ -259,7 +265,7 @@ impl Settings {
     }
 
     /// These settings as a host running `os` takes them (None: not known): only a Mac sends region
-    /// updates, a Windows host none (its viewer needn't pick HEVC for them).
+    /// updates, a Windows host none (its viewer needn't insist on HEVC for them).
     pub fn for_host(&self, os: Option<u8>) -> Settings {
         let mut s = self.clone();
         s.regions &= os != Some(crate::proto::OS_WINDOWS);
@@ -277,6 +283,7 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
+            prefer_hevc: self.prefer_hevc(hevc_available),
             chroma_444: self.chroma_444_with(hevc),
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
@@ -598,8 +605,11 @@ mod tests {
     fn chroma_444_prefers_hevc_when_available() {
         let mut s = Settings { regions: false, ..Settings::default() };
         assert!(!s.chroma_444);
-        // 1080p Auto without 4:4:4 uses H.264.
+        // 1080p Auto without 4:4:4: HEVC if the host is good at it.
         assert!(!s.use_hevc((1920, 1080), true));
+        let p = s.to_params("", 0, Some((1920, 1080)), true);
+        assert_eq!((p.hevc, p.prefer_hevc), (false, true));
+        assert!(!s.to_params("", 0, Some((1920, 1080)), false).prefer_hevc);
         // Enabling 4:4:4 with Auto + hevc_available selects HEVC even below 4K.
         s.chroma_444 = true;
         assert!(s.use_hevc((1920, 1080), true));
@@ -609,7 +619,7 @@ mod tests {
         s.codec = CodecPref::H264;
         assert!(!s.use_hevc((3840, 2160), true));
         let p_h264 = s.to_params("123456", 0, Some((1920, 1080)), true);
-        assert!(!p_h264.hevc && !p_h264.chroma_444);
+        assert!(!p_h264.hevc && !p_h264.prefer_hevc && !p_h264.chroma_444);
         // Without HEVC hardware support, Auto disables 4:4:4 too.
         s.codec = CodecPref::Auto;
         let p_no_hevc = s.to_params("123456", 0, Some((1920, 1080)), false);
@@ -641,7 +651,7 @@ mod tests {
             assert_eq!(s.for_host(os).composes_regions(), COMPOSES_REGIONS);
             assert_eq!(s.for_host(os).use_hevc((1920, 1080), true), COMPOSES_REGIONS);
         }
-        // A Windows host sends none: a small screen stays H.264.
+        // A Windows host sends none: a small screen doesn't need HEVC.
         let windows = s.for_host(Some(crate::proto::OS_WINDOWS));
         assert!(!windows.composes_regions() && !windows.use_hevc((1920, 1080), true));
         assert!(windows.use_hevc((3840, 2160), true));

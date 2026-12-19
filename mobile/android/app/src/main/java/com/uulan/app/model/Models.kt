@@ -176,6 +176,7 @@ data class StreamSettings(
         return (px * quality.bpp / 1000.0).toInt().coerceIn(3_000, 400_000)
     }
 
+    /** 一定要 HEVC 的情形。「自动」在更小的画面上也优先 HEVC，但由被控端定（prefer_hevc）。 */
     fun useHevc(nativeWidth: Int = 2560, nativeHeight: Int = 1440, hevcAvailable: Boolean): Boolean = when (codec) {
         CodecPref.H264 -> false
         CodecPref.Hevc -> true
@@ -227,6 +228,7 @@ data class StreamSettings(
             put("fps", fps)
             put("kbps", bitrateKbps(nativeWidth, nativeHeight))
             put("hevc", useHevc(nativeWidth, nativeHeight, hevcAvailable))
+            put("prefer_hevc", codec == CodecPref.Auto && hevcAvailable)
             put("audio", audio)
             put("clipboard", clipboard)
             put("chroma_444", chroma444)

@@ -207,6 +207,7 @@ fn params(password: &str) -> Params {
         fps: 60,
         bitrate_kbps: 50_000,
         hevc: true,
+        prefer_hevc: false,
         chroma_444: false,
         cursor_in_video: true,
         audio: false,

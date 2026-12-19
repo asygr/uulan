@@ -84,6 +84,12 @@ pub const T_SMALL_PACKETS: u8 = 0x27;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 
+/// The Hello's codec byte. PREFER_HEVC: H.264 would do, but HEVC is welcome where the host's encoder
+/// is as fast with it ("automatic"); hosts from before it take it for H.264, as they were asked then.
+pub const CODEC_H264: u8 = 0;
+pub const CODEC_HEVC: u8 = 1;
+pub const CODEC_PREFER_HEVC: u8 = 2;
+
 // Hello flags / granted flags
 pub const F_CURSOR_IN_VIDEO: u8 = 1 << 0;
 pub const F_AUDIO: u8 = 1 << 1;

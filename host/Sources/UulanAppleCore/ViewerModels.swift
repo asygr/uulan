@@ -444,6 +444,8 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
         return min(max(Int(px * quality.bpp / 1000.0), 3_000), 400_000)
     }
 
+    /// Whether it takes HEVC whatever the host's encoder is like. Below that size "automatic" asks for
+    /// it too, but leaves it to the host (`preferHevc`).
     public func useHevc(size: (width: Int, height: Int), hevcAvailable: Bool) -> Bool {
         switch codec {
         case .h264: return false
@@ -475,6 +477,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
             fps: fps,
             kbps: bitrateKbps(size: est),
             hevc: hevc,
+            preferHevc: codec == .auto && hevcAvailable,
             audio: audio,
             clipboard: clipboard,
             chroma444: hevc && chroma444 && hevc444Available,

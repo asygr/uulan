@@ -145,7 +145,7 @@ fun SettingsTab(
                     WindowDropdownPreference(
                         title = "视频编码",
                         summary = if (hevcAvailable) {
-                            "自动模式下 4K 或 4:4:4 优先选择 HEVC"
+                            "自动模式优先用 HEVC，对方显卡编 HEVC 更慢时用 H.264"
                         } else {
                             "当前设备不支持 HEVC 硬件解码，已限制使用 H.264"
                         },

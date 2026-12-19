@@ -10,6 +10,8 @@ pub struct Hello {
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
+    /// With `hevc`: H.264 does as well, where this host's GPU is faster with it.
+    pub hevc_optional: bool,
     pub flags: u8,
     pub display_id: u32,
     pub password: Vec<u8>,
@@ -55,7 +57,8 @@ impl Hello {
             req: (w as u32, h as u32),
             fps: fps as u32,
             kbps,
-            hevc: codec == 1,
+            hevc: codec == CODEC_HEVC || codec == CODEC_PREFER_HEVC,
+            hevc_optional: codec == CODEC_PREFER_HEVC,
             flags,
             display_id,
             password,
@@ -88,7 +91,11 @@ impl Hello {
             .u16(self.req.1 as u16)
             .u16(self.fps as u16)
             .u32(self.kbps)
-            .u8(self.hevc as u8)
+            .u8(match (self.hevc, self.hevc_optional) {
+                (true, true) => CODEC_PREFER_HEVC,
+                (true, false) => CODEC_HEVC,
+                (false, _) => CODEC_H264,
+            })
             .u8(self.flags)
             .u32(self.display_id)
             .u16(self.password.len() as u16)
@@ -195,6 +202,7 @@ mod tests {
             fps: 60,
             kbps: 50_000,
             hevc: true,
+            hevc_optional: false,
             flags: F_AUDIO | F_CLIPBOARD,
             display_id: 7,
             password: b"pw".to_vec(),
@@ -203,6 +211,10 @@ mod tests {
             stream: None,
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
+        for (hevc, hevc_optional) in [(false, false), (true, true)] {
+            let c = Hello { hevc, hevc_optional, ..h.clone() };
+            assert_eq!(Hello::parse(&c.encode()), Ok(c));
+        }
         // The stream trailer, with and without a screen.
         use uulan_core::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
         for screen in [None, Some((2560, 1440, 200))] {

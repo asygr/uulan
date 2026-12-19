@@ -137,6 +137,9 @@ pub struct VideoSpec {
     /// The viewer's window: start at its size.
     pub viewport: Option<(u32, u32)>,
     pub hevc: bool,
+    /// With `hevc`: the viewer takes H.264 as well; a platform whose encoder is slower with HEVC
+    /// uses that.
+    pub hevc_optional: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     /// The viewer gets audio: a platform that captures it with the video starts it here

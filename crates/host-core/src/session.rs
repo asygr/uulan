@@ -722,6 +722,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         regions: stream,
         viewport: hello.viewport,
         hevc: hello.hevc,
+        hevc_optional: hello.hevc_optional,
         // Region updates pack it into 4:2:0 pictures; plain video needs HEVC for it.
         chroma_444: hello.flags & F_CHROMA_444 != 0 && (hello.hevc || stream & uulan_core::regions::CAP_444 != 0),
         cursor_in_video,

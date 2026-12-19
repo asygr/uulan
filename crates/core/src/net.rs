@@ -28,6 +28,8 @@ pub struct Params {
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    /// Without `hevc`: HEVC all the same if the host's encoder is as fast with it.
+    pub prefer_hevc: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     pub audio: bool,
@@ -945,7 +947,11 @@ fn hello(p: &Params) -> Vec<u8> {
         .u16(p.height)
         .u16(p.fps)
         .u32(p.bitrate_kbps)
-        .u8(p.hevc as u8)
+        .u8(match (p.hevc, p.prefer_hevc) {
+            (true, _) => CODEC_HEVC,
+            (false, true) => CODEC_PREFER_HEVC,
+            (false, false) => CODEC_H264,
+        })
         .u8(flags)
         .u32(p.display_id)
         .u16(pw.len() as u16)
@@ -2382,6 +2388,7 @@ mod tests {
             fps: 120,
             bitrate_kbps: 58_000,
             hevc: false,
+            prefer_hevc: false,
             chroma_444: false,
             cursor_in_video: false,
             audio: true,
@@ -2418,6 +2425,13 @@ mod tests {
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
         p.chroma_444 = true;
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+    }
+
+    #[test]
+    fn hello_codec() {
+        // After version, width, height, fps and kbps.
+        let codec = |hevc, prefer_hevc| hello(&Params { hevc, prefer_hevc, ..test_params() })[12];
+        assert_eq!([codec(false, false), codec(true, false), codec(true, true), codec(false, true)], [0, 1, 1, 2]);
     }
 
     fn hello_ack_payload() -> Vec<u8> {

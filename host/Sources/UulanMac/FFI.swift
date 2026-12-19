@@ -280,6 +280,7 @@ private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
     p.fps = int("fps", 60)
     p.kbps = int("kbps", 50_000)
     p.hevc = bool("hevc", false)
+    p.preferHevc = bool("prefer_hevc", false)
     p.audio = bool("audio", true)
     p.clipboard = bool("clipboard", true)
     p.chroma444 = bool("chroma_444", false)
