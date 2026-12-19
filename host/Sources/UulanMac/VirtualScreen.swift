@@ -86,21 +86,14 @@ final class VirtualScreen {
     }
 
     /// The display for a viewer showing the session on `screen` (pixels, scale in percent);
-    /// without one (older viewers), the requested stream size, else 1920x1080. When the viewer
-    /// explicitly asked for a smaller fixed stream size (`reqW`/`reqH`), fit to it so the GPU
-    /// doesn't render 4K only to downsample to 2K. Supports 60 / 120 / 144 Hz.
+    /// whatever stream size it asked for; without one (older viewers), that size (`reqW`/`reqH`),
+    /// else 1920x1080. Supports 60 / 120 / 144 Hz.
     static func spec(screen: (Int, Int, Int)?, reqW: Int, reqH: Int, fps: Int) -> Spec {
-        var (w, h, scale) = screen ?? (reqW >= 640 && reqH >= 480 ? (reqW, reqH, 100) : (1920, 1080, 100))
-        if reqW >= 640, reqH >= 480, (w > reqW || h > reqH) {
-            let k = min(1, Double(reqW) / Double(w), Double(reqH) / Double(h))
-            w = Int((Double(w) * k).rounded())
-            h = Int((Double(h) * k).rounded())
-            scale = max(100, Int((Double(scale) * k).rounded()))
-        }
+        let (sw, sh, scale) = screen ?? (reqW >= 640 && reqH >= 480 ? (reqW, reqH, 100) : (1920, 1080, 100))
         // At most 8K; even sizes, so a HiDPI mode is exactly half.
-        let fit = min(1, 7680 / Double(w), 4320 / Double(h))
-        w = max(640, Int(Double(w) * fit)) & ~1
-        h = max(480, Int(Double(h) * fit)) & ~1
+        let fit = min(1, 7680 / Double(sw), 4320 / Double(sh))
+        let w = max(640, Int(Double(sw) * fit)) & ~1
+        let h = max(480, Int(Double(sh) * fit)) & ~1
         // 2x HiDPI for Retina / phone scales (>= 175%, so 2K@150% isn't forced down to 1280x720)
         // and past 3440x1800 (which macOS won't show at 1x on a virtual display), keeping logical
         // height usable on ultrawides like 3840x1080.

@@ -623,15 +623,16 @@ pub extern "C" fn uulan_hs_now_us() -> u64 {
     uulan_core::net::now_us()
 }
 
-/// During ls_hs_video_start, once the display's size is known: `out` gets base w, h, stream
-/// w, h, fps, kbps.
+/// Once a display's size is known: `out` gets base w, h, stream w, h, fps, kbps. `full`: the
+/// display's own size whatever resolution the viewer asked for (a virtual display, made for its
+/// screen).
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_plan(id: u64, native_w: u32, native_h: u32, out: *mut u32) -> bool {
+pub unsafe extern "C" fn uulan_hs_plan(id: u64, native_w: u32, native_h: u32, full: bool, out: *mut u32) -> bool {
     let Some(c) = ctx(id) else { return false };
     let g = c.plan.lock().unwrap();
     let Some(p) = g.as_ref() else { return false };
     let native = (native_w, native_h);
-    let base = hc::stream::base_size(native, p.req, p.hevc, false);
+    let base = hc::stream::base_size(native, if full { (0, 0) } else { p.req }, p.hevc, false);
     let size = hc::stream::window_size(native, base, p.viewport, 0);
     let (fps, kbps) = (p.rates)(base, size);
     let o = std::slice::from_raw_parts_mut(out, 6);

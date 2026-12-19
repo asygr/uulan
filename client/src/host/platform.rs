@@ -529,7 +529,8 @@ struct Setup<'a> {
 }
 
 impl Setup<'_> {
-    /// Opens capture and an encoder for `display`. `rate`: frame rate and bitrate to use, None
+    /// Opens capture and an encoder for `display`, at most at the resolution the viewer asked for;
+    /// the virtual monitor, made for the viewer's screen, at its own size. `rate`: frame rate and bitrate to use, None
     /// for the session's starting ones.
     fn open(&self, display: &Display, viewport: Option<(u32, u32)>, rate: Option<(u32, u32)>) -> Result<Pipeline> {
         let t0 = Instant::now();
@@ -537,8 +538,9 @@ impl Setup<'_> {
         cap.cursor_in_video = self.spec.cursor_in_video;
         let t1 = Instant::now();
         let mut software = cap.software;
+        let req = if display.virt { (0, 0) } else { self.spec.req };
         loop {
-            let base = base_size(cap.native, self.spec.req, self.spec.hevc, software);
+            let base = base_size(cap.native, req, self.spec.hevc, software);
             let size = window_size(cap.native, base, viewport, 0);
             let (fps, kbps) = match rate {
                 Some((fps, kbps)) => (fps, effective_kbps(kbps, base, size)),
@@ -564,7 +566,7 @@ impl Setup<'_> {
                 self.ctl.enc_stats.clone(),
             )?;
             // No hardware encoder opened and the CPU took over: at about 1080p, not the full size.
-            if enc.software && !software && base_size(cap.native, self.spec.req, self.spec.hevc, true) != base {
+            if enc.software && !software && base_size(cap.native, req, self.spec.hevc, true) != base {
                 drop(enc);
                 software = true;
                 continue;

@@ -492,14 +492,12 @@ public final class ViewerSession {
     #if os(macOS)
     /// Panel pixels and effective scale in percent for a macOS display (used for Hello's screen trailer).
     public static func screenInfo(for id: CGDirectDisplayID) -> (width: Int, height: Int, scale: Int)? {
+        // What macOS draws, not the panel's own pixels: in a scaled mode ("looks like 2304x1296" on
+        // a 4K panel) that is 4608x2592, scaled to the panel at the end. A stream of that size goes
+        // the way this Mac's own windows go; one of the panel's size is scaled up first (edges
+        // 20-30 % softer).
         guard let cur = CGDisplayCopyDisplayMode(id), cur.width > 0 else { return nil }
-        // The panel's own pixels: a scaled mode ("looks like 2560x1440" on a 4K panel) renders
-        // at another size and resamples.
-        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-        let modes = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
-        let native = modes.first { $0.ioFlags & 0x0200_0000 != 0 }  // kDisplayModeNativeFlag
-        let (w, h) = native.map { ($0.pixelWidth, $0.pixelHeight) } ?? (cur.pixelWidth, cur.pixelHeight)
-        return (w, h, w * 100 / cur.width)
+        return (cur.pixelWidth, cur.pixelHeight, cur.pixelWidth * 100 / cur.width)
     }
     #endif
 

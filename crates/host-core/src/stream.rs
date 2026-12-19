@@ -5,8 +5,7 @@
 use crate::adapt::{RateChange, CONGEST_SCALES};
 use uulan_core::proto::{REASON_DECODE, REASON_ENCODE};
 
-/// Hardware H.264 encoders and decoders stop at 4096 pixels a side (HEVC: 8192).
-pub const H264_MAX_SIDE: u32 = 4096;
+pub use uulan_core::config::H264_MAX_SIDE;
 
 /// Stream size for a requested size: fits the display's aspect ratio, never upscales; 0x0 = native.
 pub fn fit(native: (u32, u32), req: (u32, u32)) -> (u32, u32) {

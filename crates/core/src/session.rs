@@ -271,6 +271,12 @@ impl SessionRequest {
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;
         }
+        // The host may make a virtual display of this screen's size (熄屏, 超级屏, no monitor of its
+        // own): "automatic" is the codec that carries it.
+        if s.codec == crate::config::CodecPref::Auto && self.size_override.is_none() {
+            let side = self.screen.map_or(0, |(w, h, _)| w.max(h) as u32);
+            p.hevc |= self.hevc_available && side > crate::config::H264_MAX_SIDE;
+        }
         p.screen = self.screen;
         // Game mode moves the Mac pointer relatively; without a local cursor the user
         // would not see it, so draw it into the video.
@@ -359,6 +365,30 @@ mod tests {
         assert!(p.on_state(PRIVACY_OFF_AT_HOST).0.unwrap().contains("快捷键"));
         assert_eq!(p.reapply(), None);
         assert_eq!(p.toggle(PRIVACY_MODE_COVER).0, PRIVACY_MODE_COVER);
+    }
+
+    #[test]
+    fn automatic_codec_carries_this_screens_size() {
+        let hevc = |screen, available| {
+            let req = SessionRequest {
+                addr: String::new(),
+                port: 0,
+                password: String::new(),
+                display_id: 0,
+                native: None,
+                hevc_available: available,
+                settings: Default::default(),
+                size_override: None,
+                bitrate_override: None,
+                host_os: Some(crate::proto::OS_WINDOWS),
+                screen,
+            };
+            req.params(false).hevc
+        };
+        // 2K asked for: H.264, unless a virtual monitor of this screen's size would not fit it.
+        assert!(!hevc(Some((3840, 2160, 150)), true));
+        assert!(hevc(Some((4608, 2592, 200)), true));
+        assert!(!hevc(Some((4608, 2592, 200)), false));
     }
 
     #[test]

@@ -177,9 +177,10 @@ void uulan_clip_remote(uint64_t h, uint8_t kind, const uint8_t *png, size_t len)
 
 /// The engine's clock in microseconds: Swift converts its timestamps to it.
 uint64_t uulan_hs_now_us(void);
-/// While ls_hs_video_start runs, once the display's size is known: out[6] = base w, h, stream w,
-/// h, fps, kbps. False if the session is gone.
-bool uulan_hs_plan(uint64_t id, uint32_t native_w, uint32_t native_h, uint32_t *out);
+/// Once a display's size is known: out[6] = base w, h, stream w, h, fps, kbps; `full`: the
+/// display's own size whatever resolution the viewer asked for (a virtual display, made for its
+/// screen). False if the session is gone.
+bool uulan_hs_plan(uint64_t id, uint32_t native_w, uint32_t native_h, bool full, uint32_t *out);
 /// One encoded access unit (timestamps in uulan_hs_now_us time, 0 unknown).
 void uulan_hs_frame(uint64_t id, const uint8_t *data, size_t len, bool key, uint64_t capture_us,
                     uint64_t encode_done_us, uint32_t frame_id);

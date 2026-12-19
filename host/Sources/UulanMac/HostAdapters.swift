@@ -206,7 +206,7 @@ final class HostSessionAdapter {
         let id = self.id
         let (pw, ph) = displayPixelSize(display.displayID)
         var plan = [UInt32](repeating: 0, count: 6)
-        guard uulan_hs_plan(id, UInt32(pw), UInt32(ph), &plan) else {
+        guard uulan_hs_plan(id, UInt32(pw), UInt32(ph), VirtualScreen.spec(of: display.displayID) != nil, &plan) else {
             throw HostError.capture("session stopped during startup")
         }
         let (baseW, baseH) = (Int(plan[0]), Int(plan[1]))
@@ -401,7 +401,7 @@ final class HostSessionAdapter {
         let id = self.id
         let (pw, ph) = displayPixelSize(display)
         var plan = [UInt32](repeating: 0, count: 6)
-        guard uulan_hs_plan(id, UInt32(pw), UInt32(ph), &plan) else { throw HostError.capture("the session is over") }
+        guard uulan_hs_plan(id, UInt32(pw), UInt32(ph), VirtualScreen.spec(of: display) != nil, &plan) else { throw HostError.capture("the session is over") }
         let (w, h) = (Int(plan[0]), Int(plan[1]))
         sink.set(nil)
         old.invalidate()

@@ -54,21 +54,14 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// The viewer's screen (pixels, scaled down to `req` when the viewer asked for a smaller fixed
-    /// stream size so the GPU doesn't render 4K only to downsample to 2K); without one (older
+    /// The viewer's screen, pixels and scale, whatever stream size it asked for; without one (older
     /// viewers), the requested stream size, else 1920x1080. Supports 60 / 120 / 144 Hz.
     pub fn new(screen: Option<(u16, u16, u16)>, req: (u32, u32), fps: u32) -> Spec {
-        let (mut w, mut h, mut scale) = match screen {
+        let (mut w, mut h, scale) = match screen {
             Some((w, h, s)) if w > 0 && h > 0 => (w as u32, h as u32, s.max(100)),
             _ if req.0 >= 640 && req.1 >= 480 => (req.0, req.1, 100),
             _ => (1920, 1080, 100),
         };
-        if req.0 >= 640 && req.1 >= 480 && (w > req.0 || h > req.1) {
-            let k = (req.0 as f64 / w as f64).min(req.1 as f64 / h as f64).min(1.0);
-            w = (w as f64 * k).round() as u32;
-            h = (h as f64 * k).round() as u32;
-            scale = ((scale as f64 * k).round() as u16).max(100);
-        }
         let fit = (7680.0 / w as f64).min(4320.0 / h as f64).min(1.0);
         w = ((w as f64 * fit) as u32).max(640) & !1;
         h = ((h as f64 * fit) as u32).max(480) & !1;
@@ -679,12 +672,17 @@ mod tests {
 
     #[test]
     fn spec_matches_screen_req_and_refresh() {
-        // 4K 200% viewer asking for 2K stream: 2K virtual monitor at ~133% scale (no 4K->2K waste).
-        let s = Spec::new(Some((3840, 2160, 200)), (2560, 1440), 144);
-        assert_eq!(s, Spec { width: 2560, height: 1440, hz: 144, scale: 133 });
-        // Native stream request keeps full 4K @ 200%.
-        let s = Spec::new(Some((3840, 2160, 200)), (0, 0), 120);
-        assert_eq!(s, Spec { width: 3840, height: 2160, hz: 120, scale: 200 });
+        // The viewer's screen, also when it asked for a smaller stream.
+        for req in [(0, 0), (2560, 1440)] {
+            let s = Spec::new(Some((3840, 2160, 200)), req, 144);
+            assert_eq!(s, Spec { width: 3840, height: 2160, hz: 144, scale: 200 });
+        }
+        // A Mac whose 4K screen "looks like 2304 x 1296".
+        let s = Spec::new(Some((4608, 2592, 200)), (3840, 2160), 60);
+        assert_eq!(s, Spec { width: 4608, height: 2592, hz: 60, scale: 200 });
+        // An older viewer doesn't say.
+        let s = Spec::new(None, (2560, 1440), 120);
+        assert_eq!(s, Spec { width: 2560, height: 1440, hz: 120, scale: 100 });
         // 1080p viewer asking for 60 fps.
         let s = Spec::new(Some((1920, 1080, 100)), (2560, 1440), 60);
         assert_eq!(s, Spec { width: 1920, height: 1080, hz: 60, scale: 100 });
