@@ -46,7 +46,7 @@ final class DisplayConverter {
     """
 
     private static let pipeline: MTLComputePipelineState? = {
-        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        guard let device = screenGPU() else { return nil }
         do {
             let library = try device.makeLibrary(source: shader, options: nil)
             guard let fn = library.makeFunction(name: "nv12") else { return nil }
@@ -78,7 +78,11 @@ final class DisplayConverter {
         pool = p
         func descriptor(_ format: MTLPixelFormat, _ w: Int, _ h: Int, _ usage: MTLTextureUsage) -> MTLTextureDescriptor {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+            #if arch(x86_64)
+            d.storageMode = .managed
+            #else
             d.storageMode = .shared
+            #endif
             d.usage = usage
             return d
         }

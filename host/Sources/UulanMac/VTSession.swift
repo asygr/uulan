@@ -21,7 +21,7 @@ final class VTSession {
 
     let hevc: Bool
     let chroma444: Bool
-    let mode: Mode
+    private(set) var mode: Mode
     /// For the log: whether VT says it runs in hardware.
     let hardware: String
     /// The encoder takes a QP per picture (low-latency rate control only).
@@ -44,10 +44,14 @@ final class VTSession {
     /// `encode` returns only once the picture is out: never from a thread that has to go on.
     var blocks: Bool { mode != .pipelined }
 
-    /// Real-time, no reordering, an explicit long GOP (IDRs only when asked for), BT.709.
-    init(width: Int, height: Int, hevc: Bool, chroma444: Bool, fps: Int, kbps: Int, use: Use) throws {
+    /// Real-time, no reordering, an explicit long GOP (IDRs only when asked for), BT.709. `open` finds
+    /// one that works (EncoderTrial.swift); `lowLatency`: false for never, `encoderID`: this one only.
+    init(width: Int, height: Int, hevc: Bool, chroma444: Bool, fps: Int, kbps: Int, use: Use,
+         lowLatency: Bool = true, encoderID: String? = nil) throws {
         let codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-        let lowLatency = use == .atlas || use == .video && !hevc && width * height <= 2560 * 1600
+        let lowLatency = lowLatency && (use == .atlas || use == .video && !hevc && width * height <= 2560 * 1600)
+        var spec: [String: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        if let encoderID { spec[kVTVideoEncoderSpecification_EncoderID as String] = encoderID }
         var s: VTCompressionSession?
         var status: OSStatus = -1
         var lowLatencyMode = false
@@ -56,10 +60,9 @@ final class VTSession {
         if lowLatency && !chroma444 {
             status = VTCompressionSessionCreate(
                 allocator: nil, width: Int32(width), height: Int32(height), codecType: codec,
-                encoderSpecification: [
+                encoderSpecification: spec.merging([
                     kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true,
-                    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
-                ] as CFDictionary,
+                ]) { $1 } as CFDictionary,
                 imageBufferAttributes: nil, compressedDataAllocator: nil,
                 outputCallback: nil, refcon: nil, compressionSessionOut: &s)
             if status == noErr { lowLatencyMode = true }
@@ -68,9 +71,7 @@ final class VTSession {
         if !lowLatencyMode {
             status = VTCompressionSessionCreate(
                 allocator: nil, width: Int32(width), height: Int32(height), codecType: codec,
-                encoderSpecification: [
-                    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
-                ] as CFDictionary,
+                encoderSpecification: spec as CFDictionary,
                 imageBufferAttributes: nil, compressedDataAllocator: nil,
                 outputCallback: nil, refcon: nil, compressionSessionOut: &s)
         }
@@ -179,9 +180,17 @@ final class VTSession {
     /// at 20 1 to 7 %): a grid.
     private static func h264QP(_ qp: Int) -> Int { qp - qp / 6 }
 
+    /// Makes it give out the pictures it still has.
+    func drain() {
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+    }
+
+    /// It holds pictures back otherwise. Before its first one.
+    func flushEach() { mode = .flush }
+
     /// Waits for the pictures in it.
     func close() {
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        drain()
         VTCompressionSessionInvalidate(session)
     }
 

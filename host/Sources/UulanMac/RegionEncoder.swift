@@ -140,6 +140,9 @@ final class RegionEncoder: FrameEncoder {
         guard width > 0, height > 0, width <= 8192, height <= 8192, width % 2 == 0, height % 2 == 0 else {
             throw HostError.encoder("regions: unsupported size \(width)x\(height)")
         }
+        guard EncoderTrial.regions(hevc: hevc) else {
+            throw HostError.encoder("this Mac's \(hevc ? "HEVC" : "H.264") encoder takes no QP per picture")
+        }
         self.id = id
         self.hevc = hevc
         self.chroma444 = chroma444
@@ -867,7 +870,7 @@ final class RegionEncoder: FrameEncoder {
 
     private func openTrack(_ w: Int, _ h: Int, fps: Int, kbps: Int, _ use: VTSession.Use) throws -> Track {
         // Always 4:2:0 (see above).
-        let session = try VTSession(width: w, height: h, hevc: hevc, chroma444: false, fps: fps, kbps: kbps, use: use)
+        let session = try VTSession.open(width: w, height: h, hevc: hevc, chroma444: false, fps: fps, kbps: kbps, use: use)
         if use == .atlas && !session.fixedQP {
             log("regions: \(w)x\(h) atlas encoder takes no QP, its rate control instead")
         }

@@ -31,6 +31,11 @@ extern "C" {
     fn ls_hs_close(id: u64);
     /// `regions`: the region updates granted (VideoSpec::regions; 0: plain video).
     fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool, regions: u32) -> *mut c_char;
+    /// An Intel Mac tries its encoders out (EncoderTrial.swift): ahead of the first session.
+    #[cfg(target_arch = "x86_64")]
+    fn ls_hs_try_encoders();
+    /// ENC_*: what this Mac encodes.
+    fn ls_hs_encoders() -> u32;
     fn ls_hs_video_rate(id: u64, fps: u32, kbps: u32);
     fn ls_hs_video_resize(id: u64, w: u32, h: u32, fps: u32, kbps: u32) -> *mut c_char;
     fn ls_hs_video_keyframe(id: u64);
@@ -240,6 +245,30 @@ impl Host for MacPlatform {
     }
 }
 
+/// An Intel Mac finds out by trying (EncoderTrial.swift), Apple silicon has them all.
+const ENC_HEVC: u32 = 1;
+/// About as fast as H.264.
+const ENC_HEVC_FAST: u32 = 2;
+const ENC_HEVC_REGIONS: u32 = 4;
+const ENC_H264_REGIONS: u32 = 8;
+
+/// Whether HEVC, and which region updates: what the viewer asked for as far as this Mac has it (`mac`:
+/// ENC_*). Where region updates fail after all, plain video of that codec replaces them.
+fn pick_codec(spec: &VideoSpec, mac: u32) -> (bool, u32) {
+    let has = |e: u32| mac & e != 0;
+    if !spec.hevc {
+        return (false, spec.regions);
+    }
+    if spec.regions != 0 && spec.h264_regions && !has(ENC_HEVC_REGIONS) && has(ENC_H264_REGIONS) {
+        return (false, spec.regions);
+    }
+    if !has(ENC_HEVC) || spec.hevc_optional && !has(ENC_HEVC_FAST) {
+        // Who asked for HEVC may compose region updates of that only.
+        return (false, 0);
+    }
+    (true, spec.regions)
+}
+
 struct MacSession {
     id: u64,
     display: (u32, String),
@@ -256,6 +285,16 @@ impl HostSession for MacSession {
 
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>> {
         let c = ctx(self.id).ok_or_else(|| anyhow::anyhow!("session stopped during startup"))?;
+        let mut spec = spec;
+        let (hevc, regions) = pick_codec(&spec, unsafe { ls_hs_encoders() });
+        if hevc != spec.hevc {
+            hc::log(if regions != 0 {
+                "H.264 instead of HEVC: this Mac has region updates in that only"
+            } else {
+                "H.264 instead of HEVC: this Mac has no encoder for it, or a slow one"
+            });
+        }
+        (spec.hevc, spec.regions) = (hevc, regions);
         *c.video.lock().unwrap() = Some(out);
         *c.plan.lock().unwrap() = Some(Plan { req: spec.req, viewport: spec.viewport, hevc: spec.hevc, rates: spec.rates });
         if spec.regions != 0 {
@@ -632,7 +671,9 @@ pub unsafe extern "C" fn uulan_hs_plan(id: u64, native_w: u32, native_h: u32, fu
     let g = c.plan.lock().unwrap();
     let Some(p) = g.as_ref() else { return false };
     let native = (native_w, native_h);
-    let base = hc::stream::base_size(native, if full { (0, 0) } else { p.req }, p.hevc, false);
+    // An Intel Mac's HEVC encoders are only sure of H.264's 4096×2304 (a 5K iMac has more).
+    let large = p.hevc && cfg!(not(target_arch = "x86_64"));
+    let base = hc::stream::base_size(native, if full { (0, 0) } else { p.req }, large, false);
     let size = hc::stream::window_size(native, base, p.viewport, 0);
     let (fps, kbps) = (p.rates)(base, size);
     let o = std::slice::from_raw_parts_mut(out, 6);
@@ -1245,6 +1286,8 @@ fn start_with(
             for d in displays() {
                 hc::log(format!("display {}: {} {}x{}{}", d.id, d.name, d.width, d.height, if d.main { " (main)" } else { "" }));
             }
+            #[cfg(target_arch = "x86_64")]
+            let _ = std::thread::Builder::new().name("encoder-trial".into()).spawn(|| unsafe { ls_hs_try_encoders() });
             *g = Some(s.clone());
             s
         }
@@ -1340,5 +1383,47 @@ pub unsafe extern "C" fn uulan_hs_test_copy_files(paths_json: *const c_char) {
     let c = CTXS.lock().unwrap().values().find(|c| !c.link.stopped()).cloned();
     if let Some(c) = c {
         c.link.copied(Copied::Files(paths));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_by_what_the_mac_encodes() {
+        let pick = |(hevc, hevc_optional, regions, h264_regions), mac| {
+            let spec = VideoSpec {
+                req: (0, 0),
+                regions,
+                viewport: None,
+                hevc,
+                hevc_optional,
+                h264_regions,
+                chroma_444: false,
+                cursor_in_video: false,
+                audio: false,
+                rates: Box::new(|_, _| (60, 20_000)),
+                motion: Default::default(),
+            };
+            pick_codec(&spec, mac)
+        };
+        let silicon = ENC_HEVC | ENC_HEVC_FAST | ENC_HEVC_REGIONS | ENC_H264_REGIONS;
+        let (intel, slow) = (ENC_HEVC | ENC_HEVC_FAST | ENC_H264_REGIONS, ENC_HEVC | ENC_H264_REGIONS);
+        // Automatic, with region updates and without; set to HEVC; set to H.264; an older viewer's automatic.
+        let (auto, plain, hevc, h264, old) =
+            ((true, false, 8, true), (true, true, 0, false), (true, false, 8, false), (false, false, 8, false), (true, false, 8, false));
+        for asked in [auto, plain, hevc, h264, old] {
+            assert_eq!(pick(asked, silicon), (asked.0, asked.2), "Apple silicon does as asked");
+        }
+        for mac in [intel, slow] {
+            assert_eq!(pick(auto, mac), (false, 8), "region updates in H.264");
+            assert_eq!(pick(hevc, mac), (true, 8), "the encoder falls back to plain video");
+            assert_eq!(pick(h264, mac), (false, 8));
+        }
+        assert_eq!((pick(plain, intel), pick(plain, slow)), ((true, 0), (false, 0)));
+        // No region updates at all: HEVC. No HEVC: H.264, with region updates for who composes them.
+        assert_eq!(pick(auto, ENC_HEVC | ENC_HEVC_FAST), (true, 8));
+        assert_eq!((pick(auto, ENC_H264_REGIONS), pick(old, ENC_H264_REGIONS)), ((false, 8), (false, 0)));
     }
 }

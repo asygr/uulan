@@ -76,8 +76,8 @@ final class VideoEncoder: FrameEncoder {
         self.output = output
         let session: VTSession
         do {
-            session = try VTSession(width: width, height: height, hevc: hevc, chroma444: chroma444, fps: fps,
-                                    kbps: bitrateKbps, use: .video)
+            session = try VTSession.open(width: width, height: height, hevc: hevc, chroma444: chroma444, fps: fps,
+                                         kbps: bitrateKbps, use: .video)
         } catch {
             self.chroma444 = false
             throw error

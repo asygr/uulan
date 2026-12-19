@@ -298,7 +298,7 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
 
 在 [Releases](https://github.com/jizizr/uulan/releases) 下载：
 
-- `uulan-macos-arm64.pkg`：Apple 芯片的 Mac，macOS 14 以上，安装和**更新**都用它：先退出正在运行的
+- `uulan-macos-arm64.pkg`（Apple 芯片）、`uulan-macos-x64.pkg`（Intel 芯片）：macOS 14 以上的 Mac，安装和**更新**都用它：先退出正在运行的
   uulan（远程会话会断开），装到「应用程序」，再自动打开（原来在菜单栏里跑着的，装好后照样回到菜单栏）。
   它没有 Apple 开发者签名，第一次打开会被拦，到「系统设置 → 隐私与安全性」里点「仍要打开」。
 
@@ -442,7 +442,8 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 tools/package-mac.sh
 ```
 
-产出 `dist/uulan.app` 和裸二进制 `dist/uulan`。macOS 的屏幕录制、辅助功能权限认的是 bundle id 加签名证书，
+产出 `dist/uulan.app` 和裸二进制 `dist/uulan`。加 `--intel` 编 Intel Mac 用的，放在 `dist/intel`（在 Apple 芯片上要先
+`rustup target add x86_64-apple-darwin`；打安装包的脚本也要加 `--intel`）。macOS 的屏幕录制、辅助功能权限认的是 bundle id 加签名证书，
 所以发布版和本机编译的开发版用同一张证书：uulan 自己的自签名证书「uulan Release Signing」。CI 从仓库的 Secrets
 `MACOS_SIGN_P12`（p12 的 base64）和 `MACOS_SIGN_P12_PASSWORD` 取它；本机有 `local/signing/uulan-signing.p12`
 （同一张证书，不进 git，密码在旁边的 `p12-password`）时脚本自动用它，导入 `target/` 下单独的钥匙串（不碰登录钥匙串）。
@@ -562,7 +563,12 @@ APK 或未签名 IPA，不标 Latest。改了共用协议的话，手机端新�
    （100 Mbit/s 时 13%）。最好的办法是把路由器 5 GHz 设成 149 信道、80 MHz。改不了路由器时，运行一次
    `tools/awdl-permission.sh`（要输管理员密码，只放行 `ifconfig awdl0 down/up` 两条命令，`--remove` 撤销），
    之后会话走 Wi-Fi 时 uulan 会自动关掉 AWDL，结束后再打开。
-7. Mac 版只在 Apple 芯片上测过。Windows ↔ Mac 两个方向都在用；Windows ↔ Windows、Mac ↔ Mac 协议上支持，测得少。
+7. Mac 版只在 Apple 芯片上完整测过。Intel Mac 各机型的硬件编码器不一样，被控端每次启动时自己试一遍再决定怎么编：
+   局部更新要编码器能逐帧指定 QP，Chromium 的测试里 Intel Mac 的 HEVC 都不能、H.264 可以，这时「自动」用 H.264 发局部更新
+   （4:4:4 也靠它）；两种都不能的只发整幅画面。关掉局部更新时「自动」优先 HEVC，比 H.264 慢很多才用 H.264。手动选了 HEVC 就
+   按 HEVC 编，没有局部更新；编不了 HEVC 的一律用 H.264。画面最大 4096×2304（5K iMac 会缩小到这个尺寸）。`uulan --host-probe` 列出这台 Mac 的
+   编码器和试出来的结果，反馈问题时请附上。
+   Windows ↔ Mac 两个方向都在用；Windows ↔ Windows、Mac ↔ Mac 协议上支持，测得少。
 8. Releases 里的 Mac 包没有 Apple 开发者签名和公证，第一次打开要到「隐私与安全性」点「仍要打开」。它用 uulan
    自己的证书签名，更新后屏幕录制和辅助功能的授权照样有效。
 

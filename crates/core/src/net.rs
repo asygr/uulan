@@ -29,6 +29,7 @@ pub struct Params {
     pub bitrate_kbps: u32,
     pub hevc: bool,
     /// Without `hevc`: HEVC all the same if the host's encoder is as fast with it.
+    /// With it: chosen automatically, so region updates in H.264 do too if the host has no others.
     pub prefer_hevc: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
@@ -968,8 +969,14 @@ fn hello(p: &Params) -> Vec<u8> {
     }
     // The stream trailer: the HelloAck then ends with what was granted.
     if p.regions {
-        use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
-        w.u32(CAP_REGIONS | CAP_TIERS | CAP_DUAL_ATLAS | if p.chroma_444 { CAP_444 } else { 0 });
+        use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_H264_TOO, CAP_REGIONS, CAP_TIERS};
+        w.u32(
+            CAP_REGIONS
+                | CAP_TIERS
+                | CAP_DUAL_ATLAS
+                | if p.chroma_444 { CAP_444 } else { 0 }
+                | if p.hevc && p.prefer_hevc { CAP_H264_TOO } else { 0 },
+        );
     }
     w.0
 }
@@ -2425,6 +2432,11 @@ mod tests {
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
         p.chroma_444 = true;
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+        // HEVC because the viewer is set to it, or automatically.
+        p.hevc = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+        p.prefer_hevc = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024, 0]);
     }
 
     #[test]

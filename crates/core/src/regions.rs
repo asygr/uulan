@@ -44,6 +44,9 @@ pub const CAP_DUAL_ATLAS: u32 = 32;
 /// A 4:4:4 canvas, and atlases with full chroma (`Plan::packed_444`). Requires the first two bits.
 /// (Bits 6 to 8 were other layouts, never released.)
 pub const CAP_444: u32 = 1 << 9;
+/// In the Hello only, with HEVC chosen automatically: a host that can't send region updates of that
+/// may send them in H.264 (an Intel Mac).
+pub const CAP_H264_TOO: u32 = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {

@@ -250,6 +250,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     let selftest = args.first().is_some_and(|a| a == "--selftest");
     #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|a| a == "--host-probe") {
+        return mac::host_probe();
+    }
+    #[cfg(target_os = "macos")]
     mac::init(selftest);
     #[cfg(target_os = "macos")]
     if selftest {

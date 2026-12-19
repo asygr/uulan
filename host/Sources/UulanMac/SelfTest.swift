@@ -401,7 +401,7 @@ private final class SelfTest {
     }
 
     private func runHevc444Test(hevc: Bool) {
-        guard hevc && hevc444Supported() else {
+        guard hevc && hevc444Supported() && EncoderTrial.hevc444 else {
             note("HEVC 4:4:4：本机硬件不支持 HEVC 4:4:4，跳过")
             return
         }
@@ -437,6 +437,10 @@ private final class SelfTest {
     /// asked for afterwards.
     private func runRegionsTest(hevc: Bool, chroma444: Bool) {
         let name = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444, regions: true)
+        guard EncoderTrial.regions(hevc: hevc) else {
+            note("\(name)：本机的编码器做不了，跳过")
+            return
+        }
         guard regionUpdatesSupported() else {
             note("\(name)：本机不支持（要 Metal），跳过")
             return

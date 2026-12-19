@@ -140,6 +140,8 @@ pub struct VideoSpec {
     /// With `hevc`: the viewer takes H.264 as well; a platform whose encoder is slower with HEVC
     /// uses that.
     pub hevc_optional: bool,
+    /// With `hevc` and `regions`: a platform that has no region updates of that sends H.264 ones.
+    pub h264_regions: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     /// The viewer gets audio: a platform that captures it with the video starts it here

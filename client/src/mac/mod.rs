@@ -27,6 +27,7 @@ type EventCb = extern "C" fn(*mut c_void, *const c_char);
 extern "C" {
     fn ls_init(selftest: bool);
     fn ls_selftest(seconds: i32) -> i32;
+    fn ls_host_probe();
     fn ls_free(p: *mut c_char);
     fn ls_computer_name() -> *mut c_char;
     fn ls_interface_kinds() -> *mut c_char;
@@ -83,6 +84,11 @@ pub fn init(selftest: bool) {
 /// (host/Sources/UulanMac/SelfTest.swift). The process exit code: 0 passed, 1 failed, 2 couldn't run.
 pub fn selftest(seconds: u32) -> i32 {
     unsafe { ls_selftest(seconds.min(600) as i32) }
+}
+
+/// `uulan --host-probe`: this Mac's displays and hardware encoders, on stdout (before `init`).
+pub fn host_probe() {
+    unsafe { ls_host_probe() }
 }
 
 pub fn hevc_available() -> bool {
@@ -419,13 +425,14 @@ struct MacSession {
     game_reconnect: bool,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool, bool) {
+fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, bool, u32, bool, bool) {
     (
         p.width,
         p.height,
         p.fps,
         p.bitrate_kbps,
         p.hevc,
+        p.prefer_hevc,
         p.chroma_444,
         p.audio,
         p.clipboard,

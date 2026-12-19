@@ -47,7 +47,7 @@ final class Downscaler {
     private let debug = ProcessInfo.processInfo.environment["UULAN_SCALER_DEBUG"] != nil
 
     init?() {
-        guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { return nil }
+        guard let dev = screenGPU(), let q = dev.makeCommandQueue() else { return nil }
         do {
             let lib = try dev.makeLibrary(source: Self.shader, options: nil)
             guard let fn = lib.makeFunction(name: "area") else { return nil }
@@ -119,7 +119,12 @@ final class Downscaler {
         cb.commit()
         // Not until it is done: from here on the encoder waits for the GPU's writes by itself. (Not
         // before: now and then it encodes what the buffer held.)
+        #if arch(x86_64)
+        // On an Intel Mac the encoder may be another chip.
+        cb.waitUntilCompleted()
+        #else
         cb.waitUntilScheduled()
+        #endif
         return dst
     }
 

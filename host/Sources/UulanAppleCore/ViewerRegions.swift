@@ -138,7 +138,7 @@ public final class RegionParser {
 
 /// Whether this device can compose region updates (it has a Metal GPU), of any codec it decodes.
 public func regionUpdatesSupported() -> Bool { regionSupportCache }
-private let regionSupportCache: Bool = MTLCreateSystemDefaultDevice() != nil
+private let regionSupportCache: Bool = screenGPU() != nil
 
 struct RegionError: Error, CustomStringConvertible {
     let description: String
@@ -517,7 +517,7 @@ final class RegionPainter {
     }
 
     private init() throws {
-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+        guard let device = screenGPU(), let queue = device.makeCommandQueue() else {
             throw RegionError("no Metal device")
         }
         var cache: CVMetalTextureCache?

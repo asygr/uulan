@@ -17,7 +17,7 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=都行、优先 HEVC：控制端选了「自动」且画面不大时发，被控端编 HEVC 更慢才用 H.264；旧被控端当成 0), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的像素和缩放百分比，100 = 1 倍；Mac 控制端报系统实际渲染的尺寸，缩放成「2304×1296」的 4K 屏是 4608×2592、200%；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务），流就是这块虚拟屏的尺寸，不受请求的 width、height 限制；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) 局部更新（用 codec 选的编码），bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集，bit9 (`CAP_444`) 4:4:4 画布和全色度图集；bit5、bit9 都需同时协商 bit3、bit4；bit6..8 没有发布过，不用；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=都行、优先 HEVC：控制端选了「自动」且画面不大时发，被控端编 HEVC 更慢才用 H.264；旧被控端当成 0), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的像素和缩放百分比，100 = 1 倍；Mac 控制端报系统实际渲染的尺寸，缩放成「2304×1296」的 4K 屏是 4608×2592、200%；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务），流就是这块虚拟屏的尺寸，不受请求的 width、height 限制；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) 局部更新（用 codec 选的编码），bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集，bit9 (`CAP_444`) 4:4:4 画布和全色度图集，bit10 (`CAP_H264_TOO`) codec = 1 是「自动」选的，被控端发不了 HEVC 的局部更新时可以改用 H.264 发（答复里的 codec 就是 0；这一位不会出现在答复里，旧被控端忽略）；bit5、bit9 都需同时协商 bit3、bit4；bit6..8 没有发布过，不用；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
 | 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 的局部更新，bit11 `CAP_REGIONS_ANY_CODEC` 不论编码都能发，两位一起带：旧控制端只认 bit10），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。被控端能发这种编码的局部更新（上面两位）时才同意；旧被控端只同意 HEVC，对 H.264 答 0；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4；整幅 4:4:4 只有 HEVC，H.264 的 4:4:4 只能随局部更新） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
@@ -207,7 +207,8 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 - H.264 的 SPS 都声明不重排（`bitstream_restriction_flag` = 1、`max_num_reorder_frames` = 0），否则解码端可能攒帧：Windows 的
   Media Foundation 解 4K 时第一帧就不出画面。低延迟码控自己会写，普通会话不写，由 Mac 被控端补上。
 - 客户端「自动」编码：本机能硬件解 HEVC 就用 HEVC。超过 2560×1600、4:4:4、局部更新时直接要 HEVC（codec = 1，旧被控端也认）；
-  其余发 codec = 2，由被控端定。Mac 编 HEVC 在各种大小下都比 H.264 快，总用 HEVC；Windows 上只有 10 代酷睿及更早的 Intel 核显用 H.264
+  其余发 codec = 2，由被控端定。Apple 芯片编 HEVC 在各种大小下都比 H.264 快，总用 HEVC；Intel Mac 启动时两种都试编，HEVC 明显更慢才用 H.264，
+  要局部更新而 HEVC 的做不了、H.264 的可以时（stream 带 bit10）也用 H.264；Windows 上只有 10 代酷睿及更早的 Intel 核显用 H.264
   （HEVC 的运动搜索跑在画桌面的单元上：UHD 630 编 2304×1440 的 HEVC 每帧 31–125 ms，H.264 稳定 20 ms）。没有 HEVC 编码器的照常退回 H.264。
 - 4:4:4 模式（协商 `F_CHROMA_444`）：在双方硬件支持的前提下使用 8-bit 4:4:4 编码（Mac 为 `HEVC_Main444_AutoLevel`，Windows NVENC 为 `AYUV` HEVC/H.264 4:4:4）；任一方不支持时自动回退 4:2:0。
 
