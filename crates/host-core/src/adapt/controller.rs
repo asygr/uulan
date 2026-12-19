@@ -76,6 +76,7 @@ pub struct AdaptiveController {
     ceiling_fps: u32,
     ceiling_kbps: u32,
     floor_kbps: u32,
+    starved_kbps: u32,
 
     rung: usize,
     fps: u32,
@@ -146,6 +147,7 @@ impl AdaptiveController {
             ceiling_fps,
             ceiling_kbps,
             floor_kbps,
+            starved_kbps: (width as u64 * height as u64 * 3 / 2000) as u32,
             rung,
             fps,
             net_cap_kbps,
@@ -189,6 +191,11 @@ impl AdaptiveController {
     /// Bitrate the session started with (the resolution step-down compares against it).
     pub fn initial_kbps(&self) -> u32 {
         self.initial_kbps
+    }
+    /// Below this a picture of the session's size gets too few bits, and a smaller one looks better:
+    /// 12 Mbit/s at 4K, 5.5 at 1440p, 3 at 1080p.
+    pub fn starved_kbps(&self) -> u32 {
+        self.starved_kbps
     }
     /// The last evaluated window looked network-congested (loss or queueing delay).
     pub fn last_net_bad(&self) -> bool {

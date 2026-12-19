@@ -40,9 +40,10 @@ pub enum Action {
     Congest { level: usize, reason: &'static str },
 }
 
-/// Wi-Fi: when the link stays congested although the bitrate was already cut, lower the
-/// resolution one step instead of starving every frame of bits; step back up after 30 s without
-/// congestion. Clean seconds count on a still screen too.
+/// When the link stays congested although the bitrate was cut until the picture is starved of bits
+/// (`AdaptiveController::starved_kbps`), lower the resolution one step; step back up after 30 s
+/// without congestion (a bad second now and then only delays that). Clean seconds count on a still
+/// screen too.
 #[derive(Debug, Default)]
 struct CongestLadder {
     level: usize,
@@ -55,9 +56,10 @@ impl CongestLadder {
     /// `kbps`: the bitrate while `m` was measured (before `ctrl` changed it on that).
     fn tick(&mut self, m: &OneSecMetrics, ctrl: &AdaptiveController, kbps: u32, now_us: u64) -> Option<Action> {
         let active = m.enc_frames >= 10;
-        // Congested although the bitrate was already cut: not on the way down from a start the
-        // link never carried (the cuts that come of it are no sign that a lower resolution is due).
-        let cut = kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
+        // Only once the bitrate has nothing left to give. Above that the cuts do the work, and what
+        // calls for them may be no slow link at all: after a burst of loss the pacing goes down to
+        // 100 Mbit/s, where 4K pictures wait for each other on a clean link.
+        let cut = kbps <= ctrl.starved_kbps() && kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
         if active {
             self.net_bad.push_back(ctrl.last_net_bad() && cut);
             if self.net_bad.len() > 8 {
@@ -65,7 +67,7 @@ impl CongestLadder {
             }
         }
         if ctrl.last_net_bad() {
-            self.clean_secs = 0;
+            self.clean_secs = self.clean_secs.saturating_sub(10);
         } else if active || m.client_fresh {
             self.clean_secs += 1;
         }
@@ -116,6 +118,11 @@ impl Adaptation {
 
     pub fn congest_level(&self) -> usize {
         self.congest.level
+    }
+
+    /// Back to the full resolution: the session shows another display now.
+    pub fn full_resolution(&mut self) {
+        self.congest = CongestLadder::default();
     }
 
     /// One 500 ms tick. `hidden`: the viewer's window is minimized (no resolution steps then).
@@ -227,7 +234,7 @@ mod tests {
         let mut t = 5_000_000u64;
         let mut congest = None;
         let mut rates = 0;
-        for i in 0..80 {
+        for i in 0..160 {
             t += 500_000;
             let rtt = if i < 2 { 2_000 } else { 40_000 };
             let acts = a.tick(&host, &[delta(rtt)], t, false, t);
@@ -245,7 +252,80 @@ mod tests {
         assert!(rates >= 2);
         let (level, kbps) = congest.expect("resolution step");
         assert_eq!(level, 1);
-        assert!(kbps <= 60_000);
+        assert!(kbps <= a.ctrl.starved_kbps(), "{kbps}");
+    }
+
+    /// A 4K session on a link that carries it easily, but loses the tails of big pictures from 30 s
+    /// for 12 s (which turns the pacing down to 100 Mbit/s) and then for a second every `again` s:
+    /// seconds at a lower resolution.
+    fn over_bursty_link(ask: u32, fps: u32, again: u64) -> usize {
+        let mut a = Adaptation::new(AdaptiveController::new(3840, 2160, fps, fps, ask, 0), PaceController::default(), true);
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut t, mut free, mut low) = (0f64, 0f64, 0);
+        for tick in 1..=1800u64 {
+            let now = tick * 500_000;
+            let (mut waits, mut all, mut big) = (Vec::new(), 0, 0);
+            while t < now as f64 {
+                let mean = a.ctrl.kbps() as f64 * CONGEST_SCALES[a.congest_level()] * 125.0 / a.ctrl.fps() as f64;
+                // Small changes mostly, now and then much of the picture.
+                let size: f64 = if rand() < 0.12 { mean * (2.0 + 4.0 * rand()) } else { mean * 1.2 * rand() };
+                let packets = (size / 1376.0).ceil() as u32;
+                all += packets;
+                big += if packets > uulan_core::proto::BIG_FRAME_PKTS as u32 { packets } else { 0 };
+                let start = free.max(t);
+                waits.push((start - t) as u64);
+                free = start + size * 8.0 / a.pace.mbps() as f64;
+                t += 1e6 / a.ctrl.fps() as f64;
+            }
+            waits.sort_unstable();
+            let sec = now / 1_000_000;
+            let lost = if (30..42).contains(&sec) || (sec > 60 && sec % again == 0) { big / 15 } else { 0 };
+            let d = TelemetryDelta {
+                raw: ClientTelemetry { rtt_min_us: 2_500, rtt_p95_us: 4_000, ..Default::default() },
+                pkts_expected: all,
+                pkts_missing_orig: lost,
+                pkts_expected_big: big,
+                pkts_missing_big: lost,
+                ..Default::default()
+            };
+            let host = HostInterval {
+                cap_frames: waits.len() as u32,
+                enc_frames: waits.len() as u32,
+                send_queue: StageSummary { p95_us: waits[(waits.len() * 95 / 100).min(waits.len() - 1)], ..Default::default() },
+                ..Default::default()
+            };
+            a.tick(&host, &[d], now, false, now);
+            low += (tick % 2 == 0 && a.congest_level() > 0) as usize;
+        }
+        low
+    }
+
+    #[test]
+    fn slow_pacing_on_a_clean_link_keeps_the_resolution() {
+        // "Ultra" at 60 and 120 fps, 15 minutes (before: 30 to 250 s of them at 0.75 or 0.5).
+        for (ask, fps) in [(74_649, 60), (149_299, 120)] {
+            for again in [20, 40, 10_000] {
+                assert_eq!(over_bursty_link(ask, fps, again), 0, "{ask} kbit/s at {fps} fps, again every {again} s");
+            }
+        }
+    }
+
+    #[test]
+    fn a_starved_resolution_comes_back_although_a_second_is_bad_now_and_then() {
+        // 4K60 over 5 Mbit/s for a minute, then a fast link with a bad second every 20 s.
+        let s = through_queue(3840, 2160, 60, 74_649, |t| {
+            let s = t / 1_000_000;
+            if (30..90).contains(&s) || (s > 90 && s % 20 == 0) { 5_000 } else { 500_000 }
+        }, 400);
+        assert!(s.iter().any(|r| r.2 == 2), "{s:?}");
+        let last = s.iter().rev().find(|r| r.2 > 0).unwrap().0;
+        assert!(last < 250, "lower resolution until {last} s");
     }
 
     #[test]

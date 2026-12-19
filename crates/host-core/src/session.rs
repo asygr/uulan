@@ -934,9 +934,8 @@ impl Control {
                     // asked for before it heard of the switch (sized for the old display) may
                     // have been done on the new one since.
                     let size = self.video.info().size;
-                    let (vp, congest) = (self.geometry.viewport, self.geometry.congest);
-                    self.geometry = Geometry::new(info.native, info.base, size, vp);
-                    self.geometry.congest = congest;
+                    self.geometry = Geometry::new(info.native, info.base, size, self.geometry.viewport);
+                    self.adapt.full_resolution();
                     self.cursor_scale();
                     self.resize_due = true;
                     if self.status.size != size {
