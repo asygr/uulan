@@ -9,6 +9,8 @@ use std::sync::{Mutex, OnceLock};
 /// Hardware H.264 encoders and decoders stop at 4096 pixels a side (HEVC: 8192).
 pub const H264_MAX_SIDE: u32 = 4096;
 
+/// 传输分辨率上限: the most the host may send. Normally its screen as it is (`Native`: no limit); a
+/// lower one is for a GPU that can't keep up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resolution {
     Native,
@@ -45,13 +47,13 @@ impl Resolution {
 
     pub fn label(self) -> &'static str {
         match self {
-            Resolution::Native => "原生分辨率",
-            Resolution::R2160 => "4K  3840×2160",
-            Resolution::R1944 => "1944p  3456×1944",
-            Resolution::R1800 => "1800p  3200×1800",
-            Resolution::R1440 => "2K  2560×1440",
-            Resolution::R1080 => "1080p  1920×1080",
-            Resolution::R720 => "720p  1280×720",
+            Resolution::Native => "不限制",
+            Resolution::R2160 => "最高 4K（3840×2160）",
+            Resolution::R1944 => "最高 1944p（3456×1944）",
+            Resolution::R1800 => "最高 1800p（3200×1800）",
+            Resolution::R1440 => "最高 2K（2560×1440）",
+            Resolution::R1080 => "最高 1080p（1920×1080）",
+            Resolution::R720 => "最高 720p（1280×720）",
         }
     }
 
@@ -81,6 +83,7 @@ impl Resolution {
     }
 }
 
+/// 画质: how hard the picture is compressed, i.e. the bitrate. Never its size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {
     Smooth,
@@ -159,7 +162,9 @@ pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos"));
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub resolution: Resolution,
+    /// Saved under a new name: `resolution` was a choice with 2K as the default, and a saved one
+    /// doesn't say whether it was picked.
+    pub max_resolution: Resolution,
     pub fps: u16,
     pub quality: Quality,
     pub custom_mbps: u32,
@@ -188,7 +193,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            resolution: Resolution::R1440,
+            max_resolution: Resolution::Native,
             fps: 120,
             quality: Quality::Ultra,
             custom_mbps: 80,
@@ -218,6 +223,18 @@ impl Settings {
         ((px * self.quality.bpp() / 1000.0) as u32).clamp(3_000, 400_000)
     }
 
+    /// A quality's name and what it takes on a screen of `native` size: "超清（约 149 Mbit/s）".
+    pub fn quality_label(&self, quality: Quality, native: Option<(u32, u32)>) -> String {
+        let name = quality.label();
+        let size = match (quality, native) {
+            (Quality::Custom, _) => (0, 0), // doesn't go by the size
+            (_, None) => return name.into(),
+            (_, n) => self.max_resolution.estimate(n),
+        };
+        let kbps = Settings { quality, ..self.clone() }.bitrate_kbps(size);
+        format!("{name}（{}{:.0} Mbit/s）", if quality == Quality::Custom { "" } else { "约 " }, kbps as f64 / 1000.0)
+    }
+
     /// HEVC for anything above ~4 MP (4K) or when 4:4:4 mode is enabled: Apple's H.264 encoder
     /// needs ~23 ms per 4K frame, HEVC ~10 ms, and hardware 4:4:4 decoding uses HEVC. H.264
     /// otherwise: lowest latency and decodes everywhere.
@@ -245,9 +262,10 @@ impl Settings {
     }
 
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
-        let (w, h) = self.resolution.request();
-        let size = self.resolution.estimate(native);
-        let hevc = self.use_hevc(size, hevc_available);
+        let (w, h) = self.max_resolution.request();
+        let size = self.max_resolution.estimate(native);
+        // A screen of unknown size may be 4K: the codec that does both.
+        let hevc = self.use_hevc(self.max_resolution.estimate(native.or(Some((3840, 2160)))), hevc_available);
         Params {
             width: w,
             height: h,
@@ -623,6 +641,39 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
         assert_eq!(cfg.settings.fps, 60);
         assert!(!cfg.settings.chroma_444);
+    }
+
+    #[test]
+    fn the_host_screen_is_sent_as_it_is() {
+        // Saved before, 2K (the old default) or picked: no limit now.
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"resolution":"R1440"}}"#).unwrap();
+        assert_eq!(cfg.settings.max_resolution, Resolution::Native);
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"max_resolution":"R1080"}}"#).unwrap();
+        assert_eq!(cfg.settings.max_resolution, Resolution::R1080);
+        // The quality is the bitrate, whatever it is the size stays.
+        let mut kbps = Vec::new();
+        for quality in [Quality::Smooth, Quality::High, Quality::Ultra, Quality::Original, Quality::Custom] {
+            let p = Settings { quality, ..Settings::default() }.to_params("", 0, Some((3840, 2160)), true);
+            assert_eq!((p.width, p.height, p.hevc), (0, 0, true));
+            kbps.push(p.bitrate_kbps / 1000);
+        }
+        assert_eq!(kbps, [39, 79, 149, 298, 80]);
+        // A screen of unknown size may be 4K; a limit says it isn't.
+        let windows = |max_resolution| Settings { max_resolution, ..Settings::default() }.for_host(Some(crate::proto::OS_WINDOWS));
+        assert!(windows(Resolution::Native).to_params("", 0, None, true).hevc);
+        assert!(!windows(Resolution::R1440).to_params("", 0, None, true).hevc);
+    }
+
+    #[test]
+    fn quality_labels_say_the_bitrate() {
+        let mut s = Settings::default();
+        let uhd = Some((3840, 2160));
+        assert_eq!(s.quality_label(Quality::Ultra, uhd), "超清（约 149 Mbit/s）");
+        assert_eq!(s.quality_label(Quality::Ultra, None), "超清");
+        assert_eq!(s.quality_label(Quality::Custom, None), "自定义（80 Mbit/s）");
+        s.fps = 60;
+        s.max_resolution = Resolution::R1440;
+        assert_eq!(s.quality_label(Quality::Ultra, uhd), "超清（约 33 Mbit/s）");
     }
 
     #[test]

@@ -1232,6 +1232,12 @@ impl Control {
                     }
                 }
                 Action::Congest { level, reason } => {
+                    // The one time the picture gets smaller by itself: say so.
+                    match (self.geometry.congest, level) {
+                        (0, 1..) => self.link().notice("网络太慢，画面暂时缩小了，网络恢复后会自动还原"),
+                        (1.., 0) => self.link().notice("网络恢复了，画面已还原"),
+                        _ => {}
+                    }
                     self.geometry.congest = level;
                     self.resize_due = true;
                     self.try_resize(reason);

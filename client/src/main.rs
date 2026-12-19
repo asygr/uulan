@@ -42,7 +42,7 @@ usage: uulan                      open the main window
 
   --port N            control port on the host (default 47800; UDP uses N+1)
   --password PW       host password (default: the one saved by the launcher)
-  --res R             native | 4k | 1944p | 1800p | 2k | 1080p | 720p  (default: launcher setting)
+  --res R             at most: native (no limit) | 4k | 1944p | 1800p | 2k | 1080p | 720p  (default: launcher setting)
   --width W --height H
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
@@ -129,7 +129,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--port" => port = val("--port")?.parse()?,
             "--password" => password = Some(val("--password")?),
             "--res" => {
-                s.resolution = match val("--res")?.to_ascii_lowercase().as_str() {
+                s.max_resolution = match val("--res")?.to_ascii_lowercase().as_str() {
                     "native" | "原生" => Resolution::Native,
                     "4k" | "2160p" | "2160" => Resolution::R2160,
                     "1944p" | "1944" => Resolution::R1944,

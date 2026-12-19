@@ -369,13 +369,13 @@ mod tests {
 
     #[test]
     fn automatic_codec_carries_this_screens_size() {
-        let hevc = |screen, available| {
+        let hevc = |native, screen, available| {
             let req = SessionRequest {
                 addr: String::new(),
                 port: 0,
                 password: String::new(),
                 display_id: 0,
-                native: None,
+                native: Some(native),
                 hevc_available: available,
                 settings: Default::default(),
                 size_override: None,
@@ -385,10 +385,12 @@ mod tests {
             };
             req.params(false).hevc
         };
-        // 2K asked for: H.264, unless a virtual monitor of this screen's size would not fit it.
-        assert!(!hevc(Some((3840, 2160, 150)), true));
-        assert!(hevc(Some((4608, 2592, 200)), true));
-        assert!(!hevc(Some((4608, 2592, 200)), false));
+        // A 2K host: H.264, unless a virtual monitor of this screen's size would not fit it.
+        let qhd = (2560, 1440);
+        assert!(!hevc(qhd, Some((3840, 2160, 150)), true));
+        assert!(hevc(qhd, Some((4608, 2592, 200)), true));
+        assert!(!hevc(qhd, Some((4608, 2592, 200)), false));
+        assert!(hevc((3840, 2160), None, true));
     }
 
     #[test]

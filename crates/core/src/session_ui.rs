@@ -485,20 +485,17 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
             out.push(Entry::sub("显示器", Icon::Display, items));
         }
     }
-    let items = Resolution::ALL
-        .iter()
-        .map(|r| Entry::cmd(r.label(), Cmd::Resolution(*r), !st.resolution_overridden && s.resolution == *r))
-        .collect();
-    out.push(Entry::sub("分辨率", Icon::Resolution, items));
     let items = FPS_CHOICES.iter().map(|f| Entry::cmd(format!("{f} fps"), Cmd::Fps(*f), s.fps == *f)).collect();
     out.push(Entry::sub("帧率", Icon::Fps, items));
+    // What each takes on the screen shown, at its full size.
+    let native = st.stream.and_then(|i| i.displays.iter().find(|d| d.id == i.display_id)).map(|d| (d.width as u32, d.height as u32));
     let items = Quality::ALL
         .iter()
         .map(|q| {
             let label = if *q == Quality::Custom {
                 format!("自定义（{} Mbit/s，在主窗口「设备」页修改）", s.custom_mbps)
             } else {
-                q.label().to_string()
+                s.quality_label(*q, native)
             };
             Entry::cmd(label, Cmd::Quality(*q), s.quality == *q)
         })
@@ -520,6 +517,18 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
         })
         .collect();
     out.push(Entry::sub("编码", Icon::Codec, items));
+}
+
+/// 传输分辨率上限, for a host whose GPU can't keep up. Not an everyday choice: away from the top.
+fn max_resolution_entry(st: &State, icon: Option<Icon>) -> Entry {
+    let items = Resolution::ALL
+        .iter()
+        .map(|r| {
+            let label = if *r == Resolution::Native { "不限制（对方屏幕的原尺寸）" } else { r.label() };
+            Entry::cmd(label, Cmd::Resolution(*r), !st.resolution_overridden && st.settings.max_resolution == *r)
+        })
+        .collect();
+    Entry::Sub { label: "传输分辨率上限".into(), icon, items }
 }
 
 fn combo_items(st: &State, out: &mut Vec<Entry>) {
@@ -598,6 +607,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             if v == Viewer::Windows {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
             }
+            out.push(max_resolution_entry(st, Some(Icon::Resolution)));
             out.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
         }
         MenuKind::Files => out = file_items(st),
@@ -685,6 +695,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             if v == Viewer::Windows {
                 more.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
             }
+            more.push(max_resolution_entry(st, None));
             more.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
             out.push(Entry::sub("更多", Icon::More, more));
             out.push(Entry::Separator);
@@ -822,7 +833,7 @@ pub fn display_tabs(st: &State) -> Vec<DisplayTab> {
 pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
     Some(match cmd {
         Cmd::Resolution(r) => {
-            s.resolution = r;
+            s.max_resolution = r;
             true
         }
         Cmd::Fps(f) => {
@@ -915,7 +926,7 @@ pub fn combos_json(host_os: u8) -> Value {
     )
 }
 
-/// Resolution, FPS, quality, codec and appearance metadata exported for mobile viewers.
+/// Resolution limit, FPS, quality, codec and appearance metadata exported for mobile viewers.
 pub fn stream_options_json() -> Value {
     use crate::config::{Appearance, CodecPref, Quality};
     json!({
@@ -1151,12 +1162,21 @@ mod tests {
             Entry::Item { icon, .. } | Entry::Sub { icon, .. } => icon.is_some(),
             Entry::Separator => true,
         }));
+        // The size is not a choice: only a limit, under 更多. The qualities say what they take.
+        assert!(!w.iter().any(|e| matches!(e, Entry::Sub { label, .. } if label.contains("分辨率"))));
+        let quality = w.iter().find_map(|e| match e {
+            Entry::Sub { label, items, .. } if label == "画质" => Some(items),
+            _ => None,
+        }).unwrap();
+        assert!(matches!(&quality[2], Entry::Item { label, checked: true, .. } if label == "超清（约 66 Mbit/s）"), "{:?}", quality[2]);
         // The connection details are the first lines of 更多.
         let more = w.iter().find_map(|e| match e {
             Entry::Sub { label, items, .. } if label == "更多" => Some(items),
             _ => None,
         }).unwrap();
         assert!(matches!(&more[0], Entry::Item { cmd: None, label, .. } if label.starts_with("pc  2560×1440 @120")));
+        assert!(more.iter().any(|e| matches!(e, Entry::Sub { label, items, .. } if label == "传输分辨率上限"
+            && matches!(&items[0], Entry::Item { checked: true, .. }))));
     }
 
     #[test]

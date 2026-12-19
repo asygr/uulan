@@ -126,7 +126,7 @@ impl MainView {
         let settings = s.cfg.settings.clone();
         let hevc = s.hevc;
         let seen_display_id = s.display_id;
-        let res_ix = Resolution::ALL.iter().position(|r| *r == settings.resolution).unwrap_or(0);
+        let res_ix = Resolution::ALL.iter().position(|r| *r == settings.max_resolution).unwrap_or(0);
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
 
@@ -193,7 +193,7 @@ impl MainView {
             if let Some(&r) = ix.and_then(|i| Resolution::ALL.get(i)) {
                 this.seen_resolution = r;
                 this.state.update(cx, |s, cx| {
-                    s.cfg.settings.resolution = r;
+                    s.cfg.settings.max_resolution = r;
                     s.save();
                     cx.notify();
                 });
@@ -240,7 +240,7 @@ impl MainView {
             privacy_img_note: None,
             save_dir_error: None,
             seen_hevc: hevc,
-            seen_resolution: settings.resolution,
+            seen_resolution: settings.max_resolution,
             seen_codec: settings.codec,
             seen_display_id,
             host_pw_error: None,
@@ -350,7 +350,7 @@ impl MainView {
         let connected = s.running.as_ref().is_some_and(|r| r.connected());
         let hide = s.cfg.ui.hide_during_session;
         let hevc = s.hevc;
-        let res = s.cfg.settings.resolution;
+        let res = s.cfg.settings.max_resolution;
         let codec_pref = s.cfg.settings.codec;
         if let Some((a, p)) = auto {
             self.pick(&a, p, window, cx);
@@ -681,7 +681,8 @@ impl MainView {
         let native = s.native_size(target.as_ref());
         let remember = s.remember;
 
-        let size = settings.resolution.estimate(native);
+        let size = settings.max_resolution.estimate(native);
+        let limited = native.is_some_and(|n| n != size);
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
         let chroma_444 = hevc && settings.chroma_444;
         let kbps = settings.bitrate_kbps(size);
@@ -738,6 +739,9 @@ impl MainView {
             }),
         );
 
+        // The segments are too narrow for it: what the chosen one takes.
+        let quality_hint = format!("{}：只影响压缩程度，不改变画面大小", settings.quality_label(settings.quality, native));
+
         let action: AnyElement = match &s.running {
             None => Button::new("connect")
                 .primary()
@@ -758,18 +762,23 @@ impl MainView {
             None => div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(format!(
-                    "预计 {}×{} @ {} fps  ·  {}  ·  约 {:.0} Mbit/s",
-                    size.0,
-                    size.1,
-                    settings.fps,
-                    match (hevc, chroma_444) {
-                        (true, true) => "HEVC 4:4:4",
-                        (true, false) => "HEVC",
-                        (false, _) => "H.264",
-                    },
-                    kbps as f64 / 1000.0
-                ))
+                .child(match native {
+                    Some(_) => format!(
+                        "预计 {}×{}{} @ {} fps  ·  {}  ·  约 {:.0} Mbit/s",
+                        size.0,
+                        size.1,
+                        if limited { "（「设置」里限制了传输分辨率）" } else { "" },
+                        settings.fps,
+                        match (hevc, chroma_444) {
+                            (true, true) => "HEVC 4:4:4",
+                            (true, false) => "HEVC",
+                            (false, _) => "H.264",
+                        },
+                        kbps as f64 / 1000.0
+                    ),
+                    None if settings.max_resolution == Resolution::Native => format!("按对方屏幕的原尺寸 @ {} fps", settings.fps),
+                    None => format!("{} @ {} fps", settings.max_resolution.label(), settings.fps),
+                })
                 .into_any_element(),
         };
         let status = s.running.as_ref().and_then(|r| {
@@ -817,9 +826,9 @@ impl MainView {
                         &theme,
                     ))
                     .when(show_display, |d| d.child(form_row("显示器", Select::new(&self.display).disabled(busy).w(field_w), &theme)))
-                    .child(form_row("分辨率", Select::new(&self.resolution).disabled(busy).w(field_w), &theme))
                     .child(form_row("帧率", fps_group, &theme))
                     .child(form_row("画质", quality_group, &theme))
+                    .child(form_row("", div().flex_1().min_w(px(0.)).text_sm().text_color(theme.muted_foreground).child(quality_hint), &theme))
                     .when(settings.quality == Quality::Custom, |d| {
                         d.child(form_row(
                             "码率",
@@ -1458,6 +1467,13 @@ impl MainView {
                             |c, v| c.settings.cursor_in_video = v,
                             false,
                             cx,
+                        ))
+                        .child(setting_row(
+                            "传输分辨率上限",
+                            Some("默认按对方屏幕的原尺寸传，窗口比它小时按窗口大小。对方的显卡编码 4K 太慢、帧率上不去时可以限制".into()),
+                            Select::new(&self.resolution).disabled(busy).w(px(210.)),
+                            false,
+                            &theme,
                         ))
                         .child(toggle(
                             "stats",

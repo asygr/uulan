@@ -884,7 +884,7 @@ impl Ui {
                     r.size_override = good.size_override;
                     r.bitrate_override = good.bitrate_override;
                     let (g, s) = (&good.settings, &mut r.settings);
-                    s.resolution = g.resolution;
+                    s.max_resolution = g.max_resolution;
                     s.fps = g.fps;
                     s.quality = g.quality;
                     s.custom_mbps = g.custom_mbps;

@@ -23,16 +23,16 @@ struct DevicesView: View {
 
     private var currentPreset: ConnectionPreset? {
         let s = appState.connectionSettings
-        if s.resolution == .r1080 && s.fps == 60 && s.quality == .high && s.codec == .h264 && !s.chroma444 {
+        if s.fps == 60 && s.quality == .smooth && s.codec == .auto && !s.chroma444 {
             return .officeSmooth
         }
-        if s.resolution == .r1440 && s.fps == 120 && s.quality == .ultra && s.codec == .auto && !s.chroma444 {
+        if s.fps == 120 && s.quality == .ultra && s.codec == .auto && !s.chroma444 {
             return .balanced120
         }
-        if s.resolution == .native && s.fps == 144 && s.quality == .original && s.codec == .auto && !s.chroma444 {
+        if s.fps == 144 && s.quality == .original && s.codec == .auto && !s.chroma444 {
             return .gaming144
         }
-        if s.resolution == .r1440 && s.fps == 90 && s.quality == .original && s.codec == .auto && s.chroma444 == hevc444Supported() {
+        if s.fps == 90 && s.quality == .original && s.codec == .auto && s.chroma444 == hevc444Supported() {
             return .crispText444
         }
         return nil
@@ -367,6 +367,11 @@ private struct ConnectSheet: View {
         self._settings = State(initialValue: appState.connectionSettings)
     }
 
+    /// The chosen display's size, if known.
+    private var selectedNative: (width: Int, height: Int)? {
+        target.displays.first(where: { $0.id == selectedDisplayId }).map { ($0.width, $0.height) }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -391,11 +396,6 @@ private struct ConnectSheet: View {
                 }
 
                 Section("本次连接画质") {
-                    Picker("分辨率", selection: $settings.resolution) {
-                        ForEach(UulanResolution.allCases) { r in
-                            Text(r.label).tag(r)
-                        }
-                    }
                     Picker("帧率", selection: $settings.fps) {
                         ForEach(UulanConnectionSettings.fpsChoices, id: \.self) { f in
                             Text("\(f) fps").tag(f)
@@ -403,7 +403,7 @@ private struct ConnectSheet: View {
                     }
                     Picker("画质", selection: $settings.quality) {
                         ForEach(UulanQuality.allCases) { q in
-                            Text(q == .custom ? "自定义（\(settings.customMbps) Mbit/s）" : q.label).tag(q)
+                            Text(settings.qualityLabel(q, native: selectedNative)).tag(q)
                         }
                     }
                     if settings.quality == .custom {
@@ -448,6 +448,11 @@ private struct ConnectSheet: View {
                     Toggle("声音", isOn: $settings.audio)
                     Toggle("剪贴板同步", isOn: $settings.clipboard)
                     Toggle("光标画进视频", isOn: $settings.cursorInVideo)
+                    Picker("传输分辨率上限", selection: $settings.maxResolution) {
+                        ForEach(UulanResolution.allCases) { r in
+                            Text(r.label).tag(r)
+                        }
+                    }
                 }
             }
             .navigationTitle("连接到 \(target.title)")
@@ -458,8 +463,7 @@ private struct ConnectSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("连接") {
-                        let disp = target.displays.first(where: { $0.id == selectedDisplayId })
-                        let native = disp.map { ($0.width, $0.height) }
+                        let native = selectedNative
                         dismiss()
                         appState.connect(
                             rawAddress: "\(target.address):\(target.port)",

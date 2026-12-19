@@ -307,6 +307,7 @@ public enum ViewerStatsFormatter {
 
 // MARK: - Connection Presets & Settings (synced with crates/core/src/config.rs)
 
+/// 传输分辨率上限: the host's screen as it is, unless limited (for a GPU that can't keep up).
 public enum UulanResolution: String, CaseIterable, Codable, Identifiable, Sendable {
     case native = "Native"
     case r2160 = "R2160"
@@ -320,19 +321,19 @@ public enum UulanResolution: String, CaseIterable, Codable, Identifiable, Sendab
 
     public var label: String {
         switch self {
-        case .native: return "原生分辨率"
-        case .r2160: return "4K  3840×2160"
-        case .r1944: return "1944p  3456×1944"
-        case .r1800: return "1800p  3200×1800"
-        case .r1440: return "2K  2560×1440"
-        case .r1080: return "1080p  1920×1080"
-        case .r720: return "720p  1280×720"
+        case .native: return "不限制"
+        case .r2160: return "最高 4K（3840×2160）"
+        case .r1944: return "最高 1944p（3456×1944）"
+        case .r1800: return "最高 1800p（3200×1800）"
+        case .r1440: return "最高 2K（2560×1440）"
+        case .r1080: return "最高 1080p（1920×1080）"
+        case .r720: return "最高 720p（1280×720）"
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .native: return "原生"
+        case .native: return "不限制"
         case .r2160: return "4K"
         case .r1944: return "1944p"
         case .r1800: return "1800p"
@@ -364,6 +365,7 @@ public enum UulanResolution: String, CaseIterable, Codable, Identifiable, Sendab
     }
 }
 
+/// 画质: how hard the picture is compressed (the bitrate), never its size.
 public enum UulanQuality: String, CaseIterable, Codable, Identifiable, Sendable {
     case smooth = "Smooth"
     case high = "High"
@@ -412,7 +414,7 @@ public enum UulanCodecPref: String, CaseIterable, Codable, Identifiable, Sendabl
 public struct UulanConnectionSettings: Equatable, Codable, Sendable {
     public static let fpsChoices: [Int] = [30, 60, 90, 120, 144]
 
-    public var resolution: UulanResolution = .r1440
+    public var maxResolution: UulanResolution = .native
     public var fps: Int = 120
     public var quality: UulanQuality = .ultra
     public var customMbps: Int = 80
@@ -424,6 +426,16 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
     public var swapCtrlCmd: Bool = true
 
     public init() {}
+
+    /// A quality's name and what it takes on a screen of this size: "超清（约 149 Mbit/s）".
+    public func qualityLabel(_ q: UulanQuality, native: (width: Int, height: Int)? = nil) -> String {
+        if q == .custom { return "自定义（\(customMbps) Mbit/s）" }
+        guard let native else { return q.label }
+        var s = self
+        s.quality = q
+        let kbps = s.bitrateKbps(size: maxResolution.estimateSize(native: native))
+        return "\(q.label)（约 \(Int((Double(kbps) / 1000).rounded())) Mbit/s）"
+    }
 
     public func bitrateKbps(size: (width: Int, height: Int)) -> Int {
         if quality == .custom {
@@ -451,9 +463,10 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
         hevc444Available: Bool = hevc444Supported(),
         viewport: (width: Int, height: Int)? = nil
     ) -> ViewerParams {
-        let req = resolution.requestSize
-        let est = resolution.estimateSize(native: nativeSize)
-        let hevc = useHevc(size: est, hevcAvailable: hevcAvailable)
+        let req = maxResolution.requestSize
+        let est = maxResolution.estimateSize(native: nativeSize)
+        // A screen of unknown size may be 4K: the codec that does both.
+        let hevc = useHevc(size: maxResolution.estimateSize(native: nativeSize ?? (3840, 2160)), hevcAvailable: hevcAvailable)
         return ViewerParams(
             host: host,
             port: port,

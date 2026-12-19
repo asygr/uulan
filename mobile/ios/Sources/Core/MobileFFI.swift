@@ -92,7 +92,8 @@ struct SavedHostEntry: Identifiable, Equatable, Codable {
 }
 
 struct DesktopConfigSettings: Equatable, Codable {
-    var resolution: String = "R1440"
+    /// 新名字：以前存的 resolution 默认是 2K，分不清是不是自己选的，不再沿用。
+    var maxResolution: String = "Native"
     var fps: Int = 120
     var quality: String = "Ultra"
     var customMbps: Int = 80
@@ -109,7 +110,8 @@ struct DesktopConfigSettings: Equatable, Codable {
     var edgePos: Double = 0.5
 
     enum CodingKeys: String, CodingKey {
-        case resolution, fps, quality
+        case maxResolution = "max_resolution"
+        case fps, quality
         case customMbps = "custom_mbps"
         case codec
         case chroma444 = "chroma_444"
@@ -126,7 +128,7 @@ struct DesktopConfigSettings: Equatable, Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? "R1440"
+        maxResolution = try c.decodeIfPresent(String.self, forKey: .maxResolution) ?? "Native"
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 120
         quality = try c.decodeIfPresent(String.self, forKey: .quality) ?? "Ultra"
         customMbps = try c.decodeIfPresent(Int.self, forKey: .customMbps) ?? 80
@@ -145,7 +147,7 @@ struct DesktopConfigSettings: Equatable, Codable {
 
     var connectionSettings: UulanConnectionSettings {
         var s = UulanConnectionSettings()
-        s.resolution = UulanResolution(rawValue: resolution) ?? .r1440
+        s.maxResolution = UulanResolution(rawValue: maxResolution) ?? .native
         s.fps = fps
         s.quality = UulanQuality(rawValue: quality) ?? .ultra
         s.customMbps = customMbps
@@ -159,7 +161,7 @@ struct DesktopConfigSettings: Equatable, Codable {
     }
 
     mutating func apply(_ s: UulanConnectionSettings) {
-        resolution = s.resolution.rawValue
+        maxResolution = s.maxResolution.rawValue
         fps = s.fps
         quality = s.quality.rawValue
         customMbps = s.customMbps

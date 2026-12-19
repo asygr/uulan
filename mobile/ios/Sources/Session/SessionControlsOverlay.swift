@@ -756,17 +756,6 @@ struct SessionControlSidebar: View {
     private var streamSection: some View {
         sidebarGroup("画质与重连") {
             sidebarMenuPicker(
-                title: "分辨率",
-                valueLabel: viewModel.settings.resolution.label,
-                options: UulanResolution.allCases.map { ($0, $0.label) },
-                selection: viewModel.settings.resolution
-            ) { next in
-                var s = viewModel.settings
-                s.resolution = next
-                viewModel.applySettings(s)
-            }
-
-            sidebarMenuPicker(
                 title: "帧率",
                 valueLabel: "\(viewModel.settings.fps) fps",
                 options: UulanConnectionSettings.fpsChoices.map { ($0, "\($0) fps") },
@@ -782,7 +771,10 @@ struct SessionControlSidebar: View {
                 valueLabel: viewModel.settings.quality == .custom
                     ? "自定义 \(viewModel.settings.customMbps)M"
                     : viewModel.settings.quality.label,
-                options: UulanQuality.allCases.map { ($0, $0.label) },
+                options: UulanQuality.allCases.map { q in
+                    let d = viewModel.info.displays.first { $0.id == viewModel.info.displayId }
+                    return (q, viewModel.settings.qualityLabel(q, native: d.map { (Int($0.width), Int($0.height)) }))
+                },
                 selection: viewModel.settings.quality
             ) { next in
                 var s = viewModel.settings
@@ -858,6 +850,17 @@ struct SessionControlSidebar: View {
             .font(.system(size: 13))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
+
+            sidebarMenuPicker(
+                title: "传输分辨率上限",
+                valueLabel: viewModel.settings.maxResolution.shortLabel,
+                options: UulanResolution.allCases.map { ($0, $0.label) },
+                selection: viewModel.settings.maxResolution
+            ) { next in
+                var s = viewModel.settings
+                s.maxResolution = next
+                viewModel.applySettings(s)
+            }
         }
     }
 

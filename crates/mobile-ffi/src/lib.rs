@@ -1675,7 +1675,7 @@ mod tests {
         assert!(!opts["resolutions"].as_array().unwrap().is_empty());
         assert_eq!(opts["fps_choices"], json!([30, 60, 90, 120, 144]));
 
-        let settings_c = CString::new(r#"{"resolution":"R1080","fps":60,"quality":"High"}"#).unwrap();
+        let settings_c = CString::new(r#"{"max_resolution":"R1080","fps":60,"quality":"High"}"#).unwrap();
         let pw_c = CString::new("123456").unwrap();
         let built: Value = serde_json::from_str(&take_c_str(unsafe {
             uulan_mobile_build_params(settings_c.as_ptr(), pw_c.as_ptr(), 0, 1920, 1080, true)

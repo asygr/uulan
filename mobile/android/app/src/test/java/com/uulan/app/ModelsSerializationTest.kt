@@ -27,7 +27,7 @@ class ModelsSerializationTest {
     @Test
     fun streamSettingsBitrateAndHevcAutoRules() {
         val settings = StreamSettings(
-            resolution = Resolution.R2160,
+            maxResolution = Resolution.R2160,
             fps = 60,
             quality = Quality.Ultra,
             codec = CodecPref.Auto,
@@ -40,15 +40,30 @@ class ModelsSerializationTest {
         val custom = settings.copy(quality = Quality.Custom, customMbps = 500)
         assertEquals(400_000, custom.bitrateKbps(3840, 2160))
 
-        val s444 = StreamSettings(resolution = Resolution.R1080, codec = CodecPref.Auto, chroma444 = true)
+        val s444 = StreamSettings(maxResolution = Resolution.R1080, codec = CodecPref.Auto, chroma444 = true)
         assertTrue(s444.useHevc(1920, 1080, hevcAvailable = true))
+    }
+
+    @Test
+    fun hostScreenIsSentAsItIs() {
+        // 以前存的「分辨率」（默认 2K）不再沿用；画质只改码率，不改请求的尺寸。
+        val old = StreamSettings.fromJson(JSONObject("""{"resolution":"R1440","quality":"Smooth"}"""))
+        assertEquals(Resolution.Native, old.maxResolution)
+        val p = JSONObject(old.toConnectParamsJson("192.168.1.20", 47800, "pw", 0, 3840, 2160, true))
+        assertEquals(0, p.getInt("width"))
+        assertEquals(39813, p.getInt("kbps"))
+        // 不知道对方屏幕多大：可能是 4K，用 HEVC；限制到 2K 时不用。
+        assertTrue(StreamSettings().useHevc(0, 0, hevcAvailable = true))
+        assertFalse(StreamSettings(maxResolution = Resolution.R1440).useHevc(0, 0, hevcAvailable = true))
+        assertEquals("超清（约 149 Mbit/s）", StreamSettings().qualityLabel(Quality.Ultra, 3840, 2160))
+        assertEquals("超清", StreamSettings().qualityLabel(Quality.Ultra))
     }
 
     @Test
     fun configAndConnectParamsRoundTrip() {
         val cfg = AppConfig(
             settings = StreamSettings(
-                resolution = Resolution.R1080,
+                maxResolution = Resolution.R1080,
                 fps = 90,
                 quality = Quality.Original,
                 customMbps = 120,
@@ -67,7 +82,7 @@ class ModelsSerializationTest {
             ui = UiConfig(appearance = Appearance.Dark),
         )
         val parsed = AppConfig.fromJsonString(cfg.toJsonString())
-        assertEquals(Resolution.R1080, parsed.settings.resolution)
+        assertEquals(Resolution.R1080, parsed.settings.maxResolution)
         assertEquals(90, parsed.settings.fps)
         assertEquals(Quality.Original, parsed.settings.quality)
         assertEquals(CodecPref.Hevc, parsed.settings.codec)
@@ -143,7 +158,6 @@ class ModelsSerializationTest {
     @Test
     fun connectionPresetsMatchSettingsAndCursorOverridePreservesSetting() {
         val crisp = StreamSettings(
-            resolution = Resolution.R1440,
             fps = 90,
             quality = Quality.Original,
             codec = CodecPref.Auto,

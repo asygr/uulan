@@ -189,7 +189,7 @@ fun DevicesTab(
                         ) {
                             ConnectionPreset.ALL.forEach { preset ->
                                 val title = if (preset.chroma444 && !hevc444Available) {
-                                    "2K 原画 90fps"
+                                    "原画 90fps"
                                 } else {
                                     preset.name
                                 }
@@ -199,7 +199,6 @@ fun DevicesTab(
                                     onClick = {
                                         engine.updateSettings { cur ->
                                             cur.copy(
-                                                resolution = preset.resolution,
                                                 fps = preset.fps,
                                                 quality = preset.quality,
                                                 codec = preset.codec,
@@ -214,8 +213,8 @@ fun DevicesTab(
                         val s = uiState.config.settings
                         Text(
                             text = activePreset?.let {
-                                if (it.chroma444 && !hevc444Available) "2K · 90 fps · 原画 · 本机不支持 4:4:4" else it.summary
-                            } ?: "当前：${s.resolution.label} · ${s.fps} fps · ${s.quality.label} · ${s.codec.label}" +
+                                if (it.chroma444 && !hevc444Available) "90 fps · 原画 · 本机不支持 4:4:4" else it.summary
+                            } ?: "当前：${s.fps} fps · ${s.quality.label} · ${s.codec.label}" +
                                 if (s.chroma444) " · 4:4:4" else "",
                             fontSize = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -738,7 +737,6 @@ private fun applyPresetToSettings(
 ): StreamSettings {
     if (preset == null) return base
     return base.copy(
-        resolution = preset.resolution,
         fps = preset.fps,
         quality = preset.quality,
         codec = preset.codec,

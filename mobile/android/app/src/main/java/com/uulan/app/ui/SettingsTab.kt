@@ -85,15 +85,6 @@ fun SettingsTab(
                 SmallTitle(text = "画质与编码")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     WindowDropdownPreference(
-                        title = "默认分辨率",
-                        summary = "按被控端屏幕比例适配，不放大",
-                        items = Resolution.entries.map { it.label },
-                        selectedIndex = Resolution.entries.indexOf(settings.resolution).coerceAtLeast(0),
-                        onSelectedIndexChange = { idx ->
-                            engine.updateSettings { it.copy(resolution = Resolution.entries[idx]) }
-                        },
-                    )
-                    WindowDropdownPreference(
                         title = "目标帧率",
                         items = FPS_CHOICES.map { "$it fps" },
                         selectedIndex = FPS_CHOICES.indexOf(settings.fps).coerceAtLeast(0),
@@ -103,6 +94,7 @@ fun SettingsTab(
                     )
                     WindowDropdownPreference(
                         title = "画质档位",
+                        summary = "只影响压缩程度（码率），不改变画面大小",
                         items = Quality.entries.map { it.label },
                         selectedIndex = Quality.entries.indexOf(settings.quality).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -180,6 +172,15 @@ fun SettingsTab(
                             if (allow444) {
                                 engine.updateSettings { it.copy(chroma444 = on) }
                             }
+                        },
+                    )
+                    WindowDropdownPreference(
+                        title = "传输分辨率上限",
+                        summary = "默认按对方屏幕的原尺寸传。对方显卡编码太慢、帧率上不去时可以限制",
+                        items = Resolution.entries.map { it.label },
+                        selectedIndex = Resolution.entries.indexOf(settings.maxResolution).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            engine.updateSettings { it.copy(maxResolution = Resolution.entries[idx]) }
                         },
                     )
                 }

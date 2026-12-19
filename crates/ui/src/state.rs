@@ -577,7 +577,7 @@ impl AppState {
             "允许被控：{}，端口 {}\n控制设置：{:?} {} fps {:?} {:?} 4:4:4={}\n",
             if self.host_on { "开" } else { "关" },
             self.cfg.host.port,
-            v.resolution,
+            v.max_resolution,
             v.fps,
             v.quality,
             v.codec,
