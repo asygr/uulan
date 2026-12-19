@@ -369,6 +369,7 @@ pub fn uninstall() -> Result<()> {
     unsafe { DeleteService(svc.0)? };
     firewall(false);
     let old_vdd = previous.as_deref().and_then(Path::parent).map(|d| d.join("vdd"));
+    super::vdisplay::cleanup();
     super::vdisplay::uninstall(old_vdd.as_deref());
     super::display_off::recover();
     super::privacy::show_pointer();

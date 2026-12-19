@@ -566,7 +566,11 @@ pub fn system_report() -> String {
         },
         if self_elevated() { "是" } else { "否" }
     );
-    s += &format!("虚拟显示器：{}\n", vdisplay::problem().unwrap_or_else(|| "驱动已装".into()));
+    s += &format!("虚拟显示器：{}\n", match vdisplay::status() {
+        vdisplay::Status::Ready => "驱动已装".to_string(),
+        vdisplay::Status::Borrowed => "借用别的程序装的".to_string(),
+        vdisplay::Status::Missing(why) => why,
+    });
     s += "\n显卡：\n";
     let mut any = false;
     unsafe {

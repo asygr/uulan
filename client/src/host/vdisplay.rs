@@ -12,8 +12,16 @@
 //!
 //! Enabling a device takes administrator rights: the system service's host has them, the app's
 //! own host goes without.
+//!
+//! The driver is not made for two programs: all its devices share one settings path (the
+//! registry), one process and its globals, so a second one started next to another gets the
+//! other's settings and spoils its mode list. Where another program has its device, uulan installs
+//! none and borrows that one as it is: turned on if it is off, at the closest of the sizes it
+//! offers, and afterwards put back the way it was. Nothing of it is written to: not its settings,
+//! not the driver, not the mode Windows keeps for it.
 
-use super::displays;
+use super::display_off::{self, Layout};
+use super::displays::{self, Display, Target};
 use super::log;
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -21,11 +29,16 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Devices::Display::{
+    SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+};
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, HWND};
 use windows::Win32::System::Registry::*;
 
-/// The driver's hardware ID (its INF).
+/// The driver's hardware ID (its INF), and the other one it goes by (devices made by a program
+/// while it runs).
 const HWID: &str = r"Root\MttVDD";
+const HWIDS: [&str; 2] = [HWID, "MttVDD"];
 /// Our device: ROOT\UULANVDD\NNNN.
 const DEVICE: &str = "UULANVDD";
 const REG_KEY: &str = r"SOFTWARE\MikeTheTech\VirtualDisplayDriver";
@@ -158,10 +171,59 @@ impl Drop for DevSet {
     }
 }
 
+/// A device with the driver.
+struct Device {
+    data: SP_DEVINFO_DATA,
+    /// Instance ID, `ROOT\UULANVDD\0000`.
+    id: String,
+}
+
 struct Found {
-    ours: Option<SP_DEVINFO_DATA>,
-    /// Another program's device with this driver (we'd share its settings: leave it alone).
-    foreign: bool,
+    ours: Option<Device>,
+    /// Another program's (one that is on, if any is).
+    other: Option<Device>,
+}
+
+impl Found {
+    /// The one to show a monitor with, see the top.
+    unsafe fn choose(self) -> Option<Device> {
+        let other_on = self.other.as_ref().is_some_and(|d| enabled(&d.data));
+        match (self.ours, self.other) {
+            (Some(_), Some(o)) if other_on || !path_is_ours() => Some(o),
+            (Some(d), _) => Some(d),
+            (None, o) => o,
+        }
+    }
+}
+
+/// Our own device, by its instance ID.
+pub fn is_ours(id: &str) -> bool {
+    id.to_ascii_uppercase().starts_with(&format!(r"ROOT\{DEVICE}\"))
+}
+
+/// The device with this instance ID has the Virtual Display Driver.
+pub fn is_driver_of(id: &str) -> bool {
+    if id.is_empty() || is_ours(id) {
+        return !id.is_empty();
+    }
+    unsafe {
+        let mut node = 0u32;
+        if CM_Locate_DevNodeW(&mut node, PCWSTR(wide(id).as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = (buf.len() * 2) as u32;
+        CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_HARDWAREID, None, Some(buf.as_mut_ptr() as *mut _), &mut len, 0) == CR_SUCCESS
+            && is_hwid(&multi_sz(&buf))
+    }
+}
+
+fn is_hwid(ids: &[String]) -> bool {
+    ids.iter().any(|i| HWIDS.iter().any(|h| h.eq_ignore_ascii_case(i)))
+}
+
+fn multi_sz(w: &[u16]) -> Vec<String> {
+    w.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
 
 unsafe fn instance_id(set: &DevSet, d: &SP_DEVINFO_DATA) -> String {
@@ -179,13 +241,13 @@ unsafe fn hardware_ids(set: &DevSet, d: &SP_DEVINFO_DATA) -> Vec<String> {
         return Vec::new();
     }
     let w: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-    w.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+    multi_sz(&w)
 }
 
-/// The display-class devices with the driver's hardware ID, present or not.
+/// The display-class devices with the driver (of others', not the ones that are no longer there).
 unsafe fn find() -> Result<(DevSet, Found)> {
     let set = DevSet(SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_DISPLAY), PCWSTR::null(), HWND::default(), SETUP_DI_GET_CLASS_DEVS_FLAGS(0))?);
-    let mut found = Found { ours: None, foreign: false };
+    let mut found = Found { ours: None, other: None };
     for i in 0.. {
         let mut d = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
         if let Err(e) = SetupDiEnumDeviceInfo(set.0, i, &mut d) {
@@ -194,14 +256,14 @@ unsafe fn find() -> Result<(DevSet, Found)> {
             }
             continue;
         }
-        if !hardware_ids(&set, &d).iter().any(|h| h.eq_ignore_ascii_case(HWID)) {
+        if !is_hwid(&hardware_ids(&set, &d)) {
             continue;
         }
-        let id = instance_id(&set, &d).to_ascii_uppercase();
-        if id.starts_with(&format!(r"ROOT\{DEVICE}\")) {
-            found.ours = Some(d);
-        } else {
-            found.foreign = true;
+        let dev = Device { id: instance_id(&set, &d).to_ascii_uppercase(), data: d };
+        if is_ours(&dev.id) {
+            found.ours = Some(dev);
+        } else if node_status(&d).is_some() && (found.other.is_none() || enabled(&d)) {
+            found.other = Some(dev);
         }
     }
     Ok((set, found))
@@ -223,10 +285,15 @@ unsafe fn set_state(set: &DevSet, d: &SP_DEVINFO_DATA, enable: bool) -> Result<(
     Ok(())
 }
 
+/// None: the device is not there (Windows only remembers it).
+unsafe fn node_status(d: &SP_DEVINFO_DATA) -> Option<(CM_DEVNODE_STATUS_FLAGS, CM_PROB)> {
+    let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
+    (CM_Get_DevNode_Status(&mut status, &mut problem, d.DevInst, 0) == CR_SUCCESS).then_some((status, problem))
+}
+
 /// Started, i.e. not disabled (and driver installed).
 unsafe fn enabled(d: &SP_DEVINFO_DATA) -> bool {
-    let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
-    CM_Get_DevNode_Status(&mut status, &mut problem, d.DevInst, 0) == CR_SUCCESS && status.0 & DN_STARTED.0 != 0
+    node_status(d).is_some_and(|(status, _)| status.0 & DN_STARTED.0 != 0)
 }
 
 // ---- install ------------------------------------------------------------------------
@@ -246,6 +313,10 @@ fn read_vddpath() -> Option<String> {
 
 fn same_dir(a: &str, b: &Path) -> bool {
     a.trim_end_matches('\\').eq_ignore_ascii_case(b.display().to_string().trim_end_matches('\\'))
+}
+
+fn path_is_ours() -> bool {
+    read_vddpath().is_some_and(|p| same_dir(&p, &dir()))
 }
 
 fn set_vddpath(path: Option<&Path>) -> Result<()> {
@@ -271,6 +342,11 @@ fn set_vddpath(path: Option<&Path>) -> Result<()> {
 const VDD_INF: &str = "VddInf";
 /// There too: why the driver could not be installed, for 本机 and the viewer.
 const VDD_ERROR: &str = "VddError";
+/// There too: the settings path another program left behind when its driver went, for uninstall.
+const VDD_PATH_BEFORE: &str = "VddPathBefore";
+/// There too, while another program's device is borrowed: `on` / `off`, its instance ID and the mode it
+/// had ("on ROOT\DISPLAY\0000 1920 1080 60"), for the next host if this one dies.
+const VDD_BORROWED: &str = "VddBorrowed";
 
 fn remember(name: &str, text: Option<&str>) {
     unsafe {
@@ -311,38 +387,41 @@ pub fn remember_install(r: &Result<()>) {
     remember(VDD_ERROR, why.as_deref());
 }
 
-/// Why there is no device to show a monitor with.
-fn missing(found: &Found) -> Option<String> {
-    if found.foreign {
-        return Some("电脑上已经有别的程序装的 Virtual Display Driver，uulan 不去动它；要用的话先卸载那一个，再重新安装".into());
+/// Whether this PC can show a virtual monitor, as far as can be told without trying (also without
+/// administrator rights).
+#[derive(Clone, Debug)]
+pub enum Status {
+    Ready,
+    /// With another program's Virtual Display Driver.
+    Borrowed,
+    /// 熄屏, 超级屏 and sessions without a monitor won't work, and why.
+    Missing(String),
+}
+
+pub fn status() -> Status {
+    unsafe {
+        let Ok((_set, found)) = find() else { return Status::Missing("查不到这台电脑的显示设备".into()) };
+        let Some(d) = found.choose() else { return Status::Missing(not_installed()) };
+        match problem_code(&d.data) {
+            Some(code) => Status::Missing(format!("虚拟显示器驱动有问题（设备管理器里的代码 {code}）")),
+            None if is_ours(&d.id) => Status::Ready,
+            None => Status::Borrowed,
+        }
     }
-    if found.ours.is_some() {
-        return None;
-    }
-    Some(match remembered(VDD_ERROR) {
+}
+
+fn not_installed() -> String {
+    match remembered(VDD_ERROR) {
         _ if super::service::state().is_none() => "没有装 uulan 系统服务，虚拟显示器驱动随它一起装".into(),
         Some(e) => format!("虚拟显示器驱动没有装上：{e}"),
         None => "虚拟显示器驱动没有装上".into(),
-    })
-}
-
-/// Device Manager's code for what is wrong with our device, if anything (disabled is how it should be).
-unsafe fn problem_code(d: &SP_DEVINFO_DATA) -> Option<u32> {
-    let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
-    let known = CM_Get_DevNode_Status(&mut status, &mut problem, d.DevInst, 0) == CR_SUCCESS;
-    (known && status.0 & DN_HAS_PROBLEM.0 != 0 && problem != CM_PROB_DISABLED).then_some(problem.0)
-}
-
-/// Why 熄屏, 超级屏 and sessions without a monitor won't work on this PC, as far as can be told
-/// without trying (also without administrator rights).
-pub fn problem() -> Option<String> {
-    unsafe {
-        let (_set, found) = find().ok()?;
-        missing(&found).or_else(|| {
-            let code = problem_code(found.ours.as_ref()?)?;
-            Some(format!("虚拟显示器驱动有问题（设备管理器里的代码 {code}）"))
-        })
     }
+}
+
+/// Device Manager's code for what is wrong with the device, if anything (disabled is how it should be).
+unsafe fn problem_code(d: &SP_DEVINFO_DATA) -> Option<u32> {
+    let (status, problem) = node_status(d)?;
+    (status.0 & DN_HAS_PROBLEM.0 != 0 && problem != CM_PROB_DISABLED).then_some(problem.0)
 }
 
 /// --install-service, as administrator: the driver package from `src` (next to the exe being
@@ -365,12 +444,15 @@ pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
     }
     unsafe {
         let (_set, found) = find()?;
-        if found.foreign {
-            bail!("这台电脑已经装了别的程序的 Virtual Display Driver，uulan 不去动它");
+        if found.other.is_some() {
+            // Installing the driver would also replace theirs.
+            crate::setup::log_line(false, "电脑上已经有别的程序装的 Virtual Display Driver：熄屏和超级屏借用它，不再装一份");
+            return Ok(());
         }
     }
+    // Left behind by a program whose driver is gone.
     if let Some(p) = read_vddpath().filter(|p| !same_dir(p, &dst) && !previous.is_some_and(|o| same_dir(p, o))) {
-        bail!("Virtual Display Driver 的设置目录已经指向 {p}（别的程序装的），uulan 不去动它");
+        remember(VDD_PATH_BEFORE, Some(&p));
     }
     set_vddpath(Some(&dst))?;
     write_settings(Spec { width: 1920, height: 1080, hz: 60 })?;
@@ -417,7 +499,7 @@ pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
         // Not until a session needs it.
         let (set, found) = find()?;
         let d = found.ours.ok_or_else(|| anyhow!("虚拟显示器设备没有建好"))?;
-        set_state(&set, &d, false)?;
+        set_state(&set, &d.data, false)?;
     }
     Ok(())
 }
@@ -433,8 +515,8 @@ unsafe fn remove_device() -> Result<()> {
         Scope: DI_REMOVEDEVICE_GLOBAL,
         HwProfile: 0,
     };
-    SetupDiSetClassInstallParamsW(set.0, Some(&d), Some(&p.ClassInstallHeader), std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32)?;
-    SetupDiCallClassInstaller(DIF_REMOVE, set.0, Some(&d))?;
+    SetupDiSetClassInstallParamsW(set.0, Some(&d.data), Some(&p.ClassInstallHeader), std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32)?;
+    SetupDiCallClassInstaller(DIF_REMOVE, set.0, Some(&d.data))?;
     Ok(())
 }
 
@@ -445,8 +527,8 @@ pub fn uninstall(previous: Option<&Path>) {
         if let Err(e) = remove_device() {
             crate::setup::log_line(true, &format!("虚拟显示器设备没有删掉：{e:#}"));
         }
-        let foreign = find().map(|(_, f)| f.foreign).unwrap_or(true);
-        if !foreign {
+        let others = find().map(|(_, f)| f.other.is_some()).unwrap_or(true);
+        if !others {
             if let Some(inf) = remembered(VDD_INF) {
                 let _ = SetupUninstallOEMInfW(PCWSTR(wide(&inf).as_ptr()), 0, None);
             }
@@ -454,9 +536,11 @@ pub fn uninstall(previous: Option<&Path>) {
     }
     remember(VDD_INF, None);
     remember(VDD_ERROR, None);
+    let before = remembered(VDD_PATH_BEFORE);
     if read_vddpath().is_some_and(|p| same_dir(&p, &dir()) || previous.is_some_and(|o| same_dir(&p, o))) {
-        let _ = set_vddpath(None);
+        let _ = set_vddpath(before.as_deref().map(Path::new));
     }
+    remember(VDD_PATH_BEFORE, None);
 }
 
 // ---- sessions -----------------------------------------------------------------------
@@ -469,17 +553,47 @@ pub fn forced() -> bool {
 
 struct State {
     users: usize,
-    /// What the enabled device shows (None: disabled, as far as we know).
-    shown: Option<Spec>,
+    /// The monitor that is on for us (None: ours is off, as far as we know).
+    shown: Option<Shown>,
     /// Bumped by every acquire and release: a pending disable only runs if it's still current.
     gen: u64,
 }
 
+struct Shown {
+    spec: Spec,
+    /// The device's instance ID.
+    id: String,
+    /// Another program's that was on already: it stays on, and this is the layout to go back to.
+    before: Option<Layout>,
+}
+
 static STATE: Mutex<State> = Mutex::new(State { users: 0, shown: None, gen: 0 });
+
+impl State {
+    /// The monitor off again, or another program's the way it was.
+    fn let_go(&mut self) -> Result<()> {
+        let Some(s) = self.shown.take() else { return Ok(()) };
+        if let Some(l) = &s.before {
+            super::desktop::follow();
+            // As the layout Windows keeps, which it was.
+            display_off::apply(Some(l), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE)?;
+        } else {
+            unsafe { turn_off(&s.id)? };
+        }
+        if !is_ours(&s.id) {
+            remember(VDD_BORROWED, None);
+        }
+        Ok(())
+    }
+}
 
 /// Held by a session streaming the virtual monitor; dropping it lets the monitor go (after
 /// LINGER, unless another session takes it).
-pub struct Hold(());
+pub struct Hold {
+    pub target: Target,
+    /// Another program's, on before: it stays when this goes.
+    pub stays: bool,
+}
 
 impl Drop for Hold {
     fn drop(&mut self) {
@@ -497,9 +611,8 @@ impl Drop for Hold {
             if st.gen != gen || st.users > 0 {
                 return;
             }
-            st.shown = None;
-            match unsafe { disable() } {
-                Ok(()) => log("virtual monitor removed (no session)"),
+            match st.let_go() {
+                Ok(()) => log("virtual monitor let go (no session)"),
                 Err(e) => log(format!("virtual monitor: {e:#}")),
             }
         });
@@ -517,128 +630,244 @@ impl Hold {
             return;
         }
         st.gen += 1;
-        st.shown = None;
-        match unsafe { disable() } {
-            Ok(()) => log("virtual monitor removed"),
+        match st.let_go() {
+            Ok(()) => log("virtual monitor let go"),
             Err(e) => log(format!("virtual monitor: {e:#}")),
         }
     }
 }
 
-unsafe fn disable() -> Result<()> {
+/// Disables device `id`, if it is (still) there and on.
+unsafe fn turn_off(id: &str) -> Result<()> {
     let (set, found) = find()?;
-    match found.ours {
-        Some(d) if enabled(&d) => set_state(&set, &d, false),
+    match [found.ours, found.other].into_iter().flatten().find(|d| d.id == id) {
+        Some(d) if enabled(&d.data) => set_state(&set, &d.data, false),
         _ => Ok(()),
     }
 }
 
-/// --setup-stop: disables our virtual monitor if a running/crashed host left it enabled so the
-/// installer can safely replace MttVDD.dll, and restores real monitors if none are on.
-pub fn disable_for_setup() {
-    if let Ok((set, found)) = unsafe { find() } {
-        if let Some(d) = found.ours.filter(|d| unsafe { enabled(d) }) {
-            if unsafe { set_state(&set, &d, false) }.is_ok() {
-                super::display_off::recover();
-            }
-        }
-    }
-}
-
-/// The system host starting: no session holds the monitor (a host before it may have left it on).
+/// The system host starting, or the setup program about to replace the driver's files: no session
+/// holds the monitor. Takes down what a host that died left on, and with it what 熄屏 left dark.
 pub fn cleanup() {
     let mut st = STATE.lock().unwrap();
     st.gen += 1;
     st.shown = None;
-    if let Ok((set, found)) = unsafe { find() } {
-        if let Some(d) = found.ours.filter(|d| unsafe { enabled(d) }) {
-            match unsafe { set_state(&set, &d, false) } {
-                Ok(()) => {
-                    log("virtual monitor: left on by an earlier host, removed");
-                    // That host may have died with 熄屏 on (the real monitors' outputs off).
-                    super::display_off::recover();
-                }
-                Err(e) => log(format!("virtual monitor: {e:#}")),
+    let ours = unsafe { find() }.ok().and_then(|(_set, f)| f.ours).filter(|d| unsafe { enabled(&d.data) });
+    let borrowed = remembered(VDD_BORROWED);
+    let borrowed = borrowed.as_deref().and_then(borrowed_from);
+    if ours.is_none() && borrowed.is_none() {
+        return;
+    }
+    for id in ours.map(|d| d.id).iter().map(String::as_str).chain(borrowed.filter(|b| !b.was_on).map(|b| b.id)) {
+        match unsafe { turn_off(id) } {
+            Ok(()) => log(format!("virtual monitor {id}: left on by an earlier host, turned off")),
+            Err(e) => {
+                log(format!("virtual monitor {id}: {e:#}"));
+                return;
             }
         }
     }
+    match borrowed.filter(|b| b.was_on) {
+        // Only Windows knows how the layout was: the one it keeps.
+        Some(b) => {
+            display_off::restore_kept();
+            let m = displays::all().into_iter().find(|m| m.adapter_id == b.id);
+            if let (Some(m), Some(mode)) = (m, b.mode) {
+                let _ = set_mode(&m.device, mode, false).inspect_err(|e| log(format!("virtual monitor {}: {e:#}", b.id)));
+            }
+        }
+        None => display_off::recover(),
+    }
+    remember(VDD_BORROWED, None);
 }
 
-/// For a session starting with no monitor: the virtual one shown at `spec` (or as it is, while
-/// another session uses it), once Windows lists it. Held until the Hold is dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BorrowedFrom<'a> {
+    was_on: bool,
+    id: &'a str,
+    mode: Option<Spec>,
+}
+
+/// Reads what VDD_BORROWED says.
+fn borrowed_from(s: &str) -> Option<BorrowedFrom<'_>> {
+    let mut words = s.split(' ');
+    let was_on = words.next()? == "on";
+    let id = words.next()?;
+    let mut num = || words.next()?.parse().ok();
+    let mode = (|| Some(Spec { width: num()?, height: num()?, hz: num()? }))();
+    Some(BorrowedFrom { was_on, id, mode })
+}
+
+/// Another program's virtual monitor is on, not for us: a PC without a real one has that.
+pub fn other_is_on() -> bool {
+    let st = STATE.lock().unwrap();
+    st.shown.is_none() && unsafe { find() }.is_ok_and(|(_set, f)| f.other.is_some_and(|d| unsafe { enabled(&d.data) }))
+}
+
+/// The virtual monitor, on at `spec` (or as it is, while another session uses it; or at the closest
+/// size another program's offers), once Windows lists it. Held until the Hold is dropped.
 pub fn acquire(spec: Spec) -> Result<Hold> {
+    super::desktop::follow();
     let mut st = STATE.lock().unwrap();
     st.gen += 1;
-    unsafe {
-        let (set, found) = find()?;
-        if let Some(why) = missing(&found) {
-            let fix = !found.foreign && super::service::state().is_some();
-            bail!("{why}{}", if fix { "；在那台电脑的 uulan「本机」页点「重新安装」" } else { "" });
+    let in_use = unsafe {
+        let (_set, found) = find()?;
+        let is_on = |id: &str| [&found.ours, &found.other].into_iter().flatten().any(|d| d.id == id && enabled(&d.data));
+        st.shown.as_ref().is_some_and(|s| (st.users > 0 || s.spec == spec) && is_on(&s.id))
+    };
+    if !in_use {
+        if let Err(e) = st.let_go() {
+            log(format!("virtual monitor: {e:#}"));
         }
-        let d = found.ours.ok_or_else(|| anyhow!("虚拟显示器驱动没有装上"))?;
-        let on = enabled(&d);
-        if on && (st.users > 0 || st.shown == Some(spec)) {
-            st.users += 1;
-            return Ok(Hold(()));
-        }
-        write_settings(spec)?;
-        if on {
-            set_state(&set, &d, false)?;
-        }
-        set_state(&set, &d, true)?;
+        st.shown = Some(unsafe { turn_on(spec)? });
     }
+    let s = st.shown.as_ref().expect("the monitor is on");
+    let (id, stays) = (s.id.clone(), s.before.is_some());
     st.users += 1;
-    st.shown = Some(spec);
-    let hold = Hold(());
+    let mut hold = Hold { target: Default::default(), stays };
     drop(st);
-    // Windows lists the monitor a moment after the driver starts.
-    let end = Instant::now() + Duration::from_secs(10);
-    let m = loop {
-        if let Some(m) = displays::all().into_iter().find(|m| m.virt) {
-            break m;
-        }
-        if Instant::now() >= end {
-            let code = unsafe { find().ok().and_then(|(_set, f)| problem_code(f.ours.as_ref()?)) };
+    let m = match appeared(&id) {
+        Some(m) => m,
+        None => {
+            let found = unsafe { find() }.ok().map(|(_set, f)| f);
+            let d = found.and_then(|f| [f.ours, f.other].into_iter().flatten().find(|d| d.id == id));
+            let code = d.and_then(|d| unsafe { problem_code(&d.data) });
             hold.release_now();
             bail!("虚拟显示器 10 秒内没有出现{}", code.map_or(String::new(), |c| format!("，设备管理器里的代码 {c}")));
         }
-        std::thread::sleep(Duration::from_millis(200));
     };
+    hold.target = m.target;
+    if in_use {
+        return Ok(hold);
+    }
+    let ours = is_ours(&id);
+    let want = if ours { spec } else { closest(&modes(&m.device), spec).unwrap_or(spec) };
     // Windows starts it at the EDID's preferred 1920x1080@60, not at the driver's first mode.
     // Check refresh rate as well as resolution (a 1080p viewer asking for 120/144 Hz needs set_mode too).
     let mut note = String::new();
-    let cur = current_mode(&m.device).unwrap_or((m.width(), m.height(), 0));
-    if cur != (spec.width, spec.height, spec.hz) {
-        note = match set_mode(&m.device, spec) {
+    let cur = current_mode(&m.device).unwrap_or(Spec { width: m.width(), height: m.height(), hz: 0 });
+    if cur != want {
+        note = match set_mode(&m.device, want, ours) {
             Ok(hz) => {
                 // Until DXGI has the new size.
                 let end = Instant::now() + Duration::from_secs(3);
                 while Instant::now() < end
-                    && !displays::all().iter().any(|d| d.virt && (d.width(), d.height()) == (spec.width, spec.height))
+                    && !displays::all().iter().any(|d| d.target == m.target && (d.width(), d.height()) == (want.width, want.height))
                 {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                format!(", set to {}x{} @{hz}Hz", spec.width, spec.height)
+                format!(", set to {}x{} @{hz}Hz", want.width, want.height)
             }
-            Err(e) => format!(", stays {}x{} @{}Hz: {e:#}", cur.0, cur.1, cur.2),
+            Err(e) => format!(", stays {}x{} @{}Hz: {e:#}", cur.width, cur.height, cur.hz),
         };
     }
-    log(format!("virtual monitor {} on (wanted {}x{} @{}Hz){note}", m.device, spec.width, spec.height, spec.hz));
+    let whose = if ours { "" } else { ", borrowed from another program" };
+    log(format!("virtual monitor {} on (wanted {}x{} @{}Hz{whose}){note}", m.device, spec.width, spec.height, spec.hz));
     Ok(hold)
 }
 
-fn current_mode(device: &str) -> Option<(u32, u32, u32)> {
+/// Enables our device at `spec`, or another program's as it is.
+unsafe fn turn_on(spec: Spec) -> Result<Shown> {
+    let (set, found) = find()?;
+    let ours = found.ours.as_ref().filter(|d| enabled(&d.data)).map(|d| d.id.clone());
+    let Some(d) = found.choose() else {
+        let fix = if super::service::state().is_some() { "；在那台电脑的 uulan「本机」页点「重新安装」" } else { "" };
+        bail!("{}{fix}", not_installed());
+    };
+    let on = enabled(&d.data);
+    if is_ours(&d.id) {
+        if !path_is_ours() {
+            set_vddpath(Some(&dir()))?;
+        }
+        write_settings(spec)?;
+        if on {
+            set_state(&set, &d.data, false)?;
+        }
+        set_state(&set, &d.data, true)?;
+        return Ok(Shown { spec, id: d.id, before: None });
+    }
+    // Installing the driver for theirs turned ours on as well: not a monitor anyone wants.
+    if let Some(id) = ours {
+        turn_off(&id)?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && displays::all().iter().any(|m| m.adapter_id == id) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let before = if on { Some(display_off::query()?) } else { None };
+    let mode = displays::all().into_iter().find(|m| m.adapter_id == d.id).and_then(|m| current_mode(&m.device));
+    let mode = mode.map_or(String::new(), |m| format!(" {} {} {}", m.width, m.height, m.hz));
+    remember(VDD_BORROWED, Some(&format!("{} {}{mode}", if on { "on" } else { "off" }, d.id)));
+    if !on {
+        set_state(&set, &d.data, true).inspect_err(|_| remember(VDD_BORROWED, None))?;
+    }
+    Ok(Shown { spec, id: d.id, before })
+}
+
+/// Windows lists the monitor a moment after the driver starts. Not at all if it keeps a layout
+/// without it (a monitor turned off in Settings, 仅电脑屏幕): then the desktop is extended to it.
+fn appeared(id: &str) -> Option<Display> {
+    let start = Instant::now();
+    let mut connected = None;
+    let mut extended = false;
+    loop {
+        if let Some(m) = displays::all().into_iter().find(|m| m.adapter_id == id) {
+            return Some(m);
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            return None;
+        }
+        if connected.is_none() && displays::connected(id) {
+            connected = Some(Instant::now());
+        }
+        if !extended && connected.is_some_and(|t| t.elapsed() >= Duration::from_secs(1)) {
+            extended = true;
+            let r = display_off::apply(None, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+            log(format!("virtual monitor: connected but not on the desktop, extending it: {r:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The sizes and rates monitor `device` offers.
+fn modes(device: &str) -> Vec<Spec> {
+    use windows::Win32::Graphics::Gdi::*;
+    let name = wide(device);
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let mut v = Vec::new();
+    while unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(v.len() as u32), &mut dm) }.as_bool() {
+        v.push(Spec { width: dm.dmPelsWidth, height: dm.dmPelsHeight, hz: dm.dmDisplayFrequency });
+    }
+    v
+}
+
+/// The mode that shows the most on a screen of `want`'s size, scaled to fit: the smallest of those
+/// that are about as good, at the wanted rate, else the next higher one.
+fn closest(modes: &[Spec], want: Spec) -> Option<Spec> {
+    let pixels = |m: &Spec| {
+        let fit = (want.width as f64 / m.width as f64).min(want.height as f64 / m.height as f64).min(1.0);
+        m.width as f64 * m.height as f64 * fit * fit
+    };
+    let best = modes.iter().map(pixels).fold(0.0, f64::max);
+    let area = |m: &Spec| m.width * m.height;
+    let size = modes.iter().filter(|m| pixels(m) >= best * 0.98).min_by_key(|m| area(m))?;
+    let same = modes.iter().filter(|m| (m.width, m.height) == (size.width, size.height));
+    same.copied().min_by_key(|m| (m.hz < want.hz, m.hz.abs_diff(want.hz)))
+}
+
+fn current_mode(device: &str) -> Option<Spec> {
     use windows::Win32::Graphics::Gdi::*;
     let name = wide(device);
     let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
     unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() }
-        .then_some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
+        .then_some(Spec { width: dm.dmPelsWidth, height: dm.dmPelsHeight, hz: dm.dmDisplayFrequency })
 }
 
-/// Switches monitor `device` (\\.\DISPLAYn) to `s`, trying s.hz then 120 Hz then 60 Hz. Returns the rate.
-fn set_mode(device: &str, s: Spec) -> Result<u32> {
+/// Switches monitor `device` (\\.\DISPLAYn) to `s`, trying s.hz then 120 Hz then 60 Hz. Returns the
+/// rate. `keep`: Windows remembers it for this monitor.
+fn set_mode(device: &str, s: Spec, keep: bool) -> Result<u32> {
     use windows::Win32::Graphics::Gdi::*;
-    super::desktop::follow();
+    let flags = if keep { CDS_UPDATEREGISTRY | CDS_GLOBAL } else { CDS_TYPE(0) };
     let name = wide(device);
     let mut rates = vec![s.hz];
     for r in [120u32, 60] {
@@ -656,7 +885,7 @@ fn set_mode(device: &str, s: Spec) -> Result<u32> {
             dmDisplayFrequency: hz,
             ..Default::default()
         };
-        last = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), HWND::default(), CDS_UPDATEREGISTRY | CDS_GLOBAL, None) };
+        last = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), HWND::default(), flags, None) };
         if last == DISP_CHANGE_SUCCESSFUL {
             return Ok(hz);
         }
@@ -684,6 +913,43 @@ mod tests {
         // 1080p viewer asking for 60 fps.
         let s = Spec::new(Some((1920, 1080, 100)), (2560, 1440), 60);
         assert_eq!(s, Spec { width: 1920, height: 1080, hz: 60 });
+    }
+
+    #[test]
+    fn the_closest_size_a_borrowed_monitor_offers() {
+        let m = |width, height, hz| Spec { width, height, hz };
+        let mut modes = Vec::new();
+        for (w, h) in [(800, 600), (1024, 768), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            modes.extend([60, 90, 120, 144, 165, 240].map(|hz| m(w, h, hz)));
+        }
+        for (want, got) in [
+            (m(2560, 1440, 144), m(2560, 1440, 144)),
+            (m(3840, 2160, 60), m(3840, 2160, 60)),
+            // A Mac's 16:10 screen: 4K loses less than a size smaller than the screen.
+            (m(3456, 2234, 120), m(3840, 2160, 120)),
+            // Ultrawide: 4K shown as high as the screen has no more pixels than 1440 lines.
+            (m(3440, 1440, 60), m(2560, 1440, 60)),
+            (m(5120, 2880, 60), m(3840, 2160, 60)),
+        ] {
+            assert_eq!(closest(&modes, want), Some(got), "{want:?}");
+        }
+        // Not the wanted rate: the next higher, else the highest.
+        assert_eq!(closest(&[m(1920, 1080, 30), m(1920, 1080, 90), m(1920, 1080, 240)], m(1920, 1080, 60)), Some(m(1920, 1080, 90)));
+        assert_eq!(closest(&[m(1920, 1080, 30), m(1920, 1080, 50)], m(1920, 1080, 60)), Some(m(1920, 1080, 50)));
+        assert_eq!(closest(&[], m(1920, 1080, 60)), None);
+    }
+
+    #[test]
+    fn devices_by_id() {
+        assert!(is_ours(r"ROOT\UULANVDD\0000") && is_ours(r"Root\UulanVdd\0001"));
+        assert!(!is_ours(r"ROOT\DISPLAY\0000") && !is_ours(""));
+        let ids: Vec<u16> = "root\\mttvdd\0other\0\0junk".encode_utf16().collect();
+        assert_eq!(multi_sz(&ids), [r"root\mttvdd", "other"]);
+        assert!(is_hwid(&multi_sz(&ids)) && !is_hwid(&["PCI\\VEN_10DE".into()]));
+        let mode = Some(Spec { width: 1920, height: 1080, hz: 60 });
+        let id = r"ROOT\DISPLAY\0002";
+        assert_eq!(borrowed_from(r"on ROOT\DISPLAY\0002 1920 1080 60"), Some(BorrowedFrom { was_on: true, id, mode }));
+        assert_eq!(borrowed_from(r"off ROOT\DISPLAY\0002"), Some(BorrowedFrom { was_on: false, id, mode: None }));
     }
 
     #[test]

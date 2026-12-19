@@ -4,6 +4,7 @@
 //! host takes port / password / on-off from the config.json the UI saves, and reports the
 //! current viewer in service-status.json, which this polls.
 
+use crate::host::vdisplay::Status;
 use crate::host::{self, service, HostOptions, Server};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,14 +20,14 @@ pub struct WinHost {
     service_status: Arc<Mutex<Option<StatusFn>>>,
 }
 
-/// vdisplay::problem, looked up every few seconds at most: the UI asks whenever it draws.
-fn monitor_problem() -> Option<String> {
-    static LAST: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+/// vdisplay::status, looked up every few seconds at most: the UI asks whenever it draws.
+fn virtual_monitor() -> Status {
+    static LAST: Mutex<Option<(Instant, Status)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
-    if last.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3)) {
-        *last = Some((Instant::now(), host::vdisplay::problem()));
+    if let Some((_, s)) = last.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(3)) {
+        return s.clone();
     }
-    last.as_ref().and_then(|(_, p)| p.clone())
+    last.insert((Instant::now(), host::vdisplay::status())).1.clone()
 }
 
 fn app_dir() -> Option<PathBuf> {
@@ -138,14 +139,14 @@ impl uulan_ui::HostBackend for WinHost {
         }];
         // Installed along with the service, which goes without it if that fails.
         if state.is_some() {
-            let problem = monitor_problem();
+            let status = virtual_monitor();
             list.push(uulan_ui::Permission {
                 name: "熄屏、超级屏和没接显示器时（虚拟显示器）",
-                granted: problem.is_none(),
+                granted: !matches!(status, Status::Missing(_)),
                 required: false,
-                hint: problem.map_or("".into(), |p| format!("用不了：{p}").into()),
+                done: if matches!(status, Status::Borrowed) { "借用别的程序装的" } else { "已安装" },
+                hint: if let Status::Missing(why) = status { format!("用不了：{why}").into() } else { "".into() },
                 action: "重新安装",
-                done: "已安装",
                 warning: None,
             });
         }

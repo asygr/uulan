@@ -4,7 +4,7 @@
 //! monitors go into standby with no signal; the privacy screen stays up underneath in case one
 //! comes back on its own. Ending it puts the layout back as it was.
 //!
-//! A host that dies with it on leaves that to the next system host: vdisplay::cleanup removes
+//! A host that dies with it on leaves that to the next system host: vdisplay::cleanup takes down
 //! the virtual monitor, and `recover` asks Windows for the layout it keeps for the real monitors.
 
 use super::displays::{self, Display};
@@ -17,13 +17,13 @@ use windows::Win32::Foundation::POINTL;
 use windows::Win32::Graphics::Gdi::{DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID};
 
 #[derive(Clone)]
-struct Layout {
+pub struct Layout {
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
 
 /// The active display paths and their modes.
-fn query() -> Result<Layout> {
+pub fn query() -> Result<Layout> {
     unsafe {
         for _ in 0..3 {
             let (mut np, mut nm) = (0u32, 0u32);
@@ -44,7 +44,7 @@ fn query() -> Result<Layout> {
     }
 }
 
-fn apply(l: Option<&Layout>, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<()> {
+pub fn apply(l: Option<&Layout>, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<()> {
     let r = unsafe { SetDisplayConfig(l.map(|l| &l.paths[..]), l.map(|l| &l.modes[..]), flags) };
     if r != 0 {
         bail!("SetDisplayConfig: error {r}");
@@ -81,12 +81,13 @@ impl Dark {
         // The system host: the display layout is set from the input desktop.
         super::desktop::follow();
         let hold = vdisplay::acquire(spec)?;
+        let target = hold.target;
         let mut dark = Dark { saved: None, hold: Some(hold) };
         let saved = query()?;
         let mut off = saved.clone();
         let mut kept = 0;
         for p in off.paths.iter_mut() {
-            if unsafe { displays::virtual_target(p.targetInfo.adapterId, p.targetInfo.id) } {
+            if displays::target_of(p) == target {
                 kept += 1;
                 // The only monitor left: at the desktop's origin.
                 let i = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
@@ -112,26 +113,27 @@ impl Dark {
                 apply(Some(&off), flags).map_err(|e| anyhow!("关不掉实体显示器：{e:#}"))?;
             }
             dark.saved = Some(saved);
-            log(format!("displays off: {real} real monitor(s), streaming the virtual monitor"));
+            log(format!("displays off: {real} other monitor(s), streaming the virtual monitor"));
         }
-        let all = wait_for(Duration::from_secs(5), |all| all.iter().all(|d| d.virt) && !all.is_empty())
+        let all = wait_for(Duration::from_secs(5), |all| all.iter().all(|d| d.target == target) && !all.is_empty())
             .ok_or_else(|| anyhow!("实体显示器 5 秒内没有关掉"))?;
-        let v = all.into_iter().find(|d| d.virt).ok_or_else(|| anyhow!("虚拟显示器不见了"))?;
+        let v = all.into_iter().next().ok_or_else(|| anyhow!("虚拟显示器不见了"))?;
         Ok((dark, v))
     }
 
-    /// The real monitors back on (and the virtual one gone): the monitor to stream again, the one
-    /// the session started on (`home`) if it is back, else the main one.
+    /// The real monitors back on (and the virtual one gone, or as it was): the monitor to stream
+    /// again, the one the session started on (`home`) if it is back, else the main one.
     pub fn end(mut self, home: &Display) -> Option<Display> {
         let was_dark = self.saved.is_some();
+        let gone = self.hold.as_ref().filter(|h| !h.stays).map(|h| h.target);
         self.restore();
         let all = if was_dark {
-            wait_for(Duration::from_secs(3), |all| !all.iter().any(|d| d.virt) && all.iter().any(|d| !d.virt))
+            wait_for(Duration::from_secs(3), |all| !all.iter().any(|d| Some(d.target) == gone) && all.iter().any(|d| !d.virt))
                 .unwrap_or_else(displays::all)
         } else {
             displays::all()
         };
-        all.iter().find(|d| d.device == home.device && !d.virt).cloned().or_else(|| displays::choose(&all, home.id))
+        all.iter().find(|d| d.device == home.device).cloned().or_else(|| displays::choose(&all, home.id))
     }
 
     fn restore(&mut self) {
@@ -163,17 +165,23 @@ impl Drop for Dark {
     }
 }
 
-/// The system host starting after one that may have died with 熄屏 on (vdisplay::cleanup just
-/// removed the virtual monitor it left): if no real monitor is on, Windows' own layout for them.
+/// The system host starting after one that may have died with 熄屏 on (vdisplay::cleanup just took
+/// down the virtual monitor it left): if no real monitor is on, Windows' own layout for them.
 pub fn recover() {
     if wait_for(Duration::from_secs(3), |all| all.iter().any(|d| !d.virt)).is_some() {
         return;
     }
+    log("displays: no real one is on");
+    restore_kept();
+}
+
+/// The layout Windows keeps for the monitors that are connected.
+pub fn restore_kept() {
     super::desktop::follow();
     let r = apply(None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
         .or_else(|_| apply(None, SDC_APPLY | SDC_TOPOLOGY_EXTEND));
-    match r {
-        Ok(()) => log("displays: none on after the virtual monitor went, put Windows' layout back"),
-        Err(e) => log(format!("displays: none on, and {e:#}")),
-    }
+    log(match r {
+        Ok(()) => "displays: put Windows' layout back".into(),
+        Err(e) => format!("displays: {e:#}"),
+    });
 }

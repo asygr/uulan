@@ -70,9 +70,10 @@ impl Host for WinHost {
             }
         }
         // No monitor of its own (off and dropped off, or unplugged): a virtual one the size of
-        // the viewer's screen (vdisplay.rs).
+        // the viewer's screen (vdisplay.rs), unless another program keeps one for that.
         let mut virtual_display = None;
-        if all.iter().all(|d| d.virt) || super::vdisplay::forced() {
+        let none = all.iter().all(|d| d.virt) && (all.is_empty() || !super::vdisplay::other_is_on());
+        if none || super::vdisplay::forced() {
             match super::vdisplay::acquire(want) {
                 Ok(h) => {
                     virtual_display = Some(h);
@@ -82,7 +83,7 @@ impl Host for WinHost {
             }
         }
         let chosen = match &virtual_display {
-            Some(_) => all.iter().find(|d| d.virt).cloned(),
+            Some(h) => all.iter().find(|d| d.target == h.target).cloned(),
             None => None,
         }
         .or_else(|| displays::choose(&all, req.display_id));

@@ -294,7 +294,7 @@ impl uulan_ui::HostBackend for FakeHost {
                     name: "熄屏、超级屏和没接显示器时（虚拟显示器）",
                     granted: false,
                     required: false,
-                    hint: "用不了：电脑上已经有别的程序装的 Virtual Display Driver，uulan 不去动它；要用的话先卸载那一个，再重新安装".into(),
+                    hint: "用不了：虚拟显示器驱动没有装上：把虚拟显示器驱动放进驱动库（没有信任它的发布者？）".into(),
                     action: "重新安装",
                     done: "已安装",
                     warning: None,
