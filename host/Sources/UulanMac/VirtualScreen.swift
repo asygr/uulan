@@ -92,13 +92,16 @@ final class VirtualScreen {
         let (sw, sh, scale) = screen ?? (reqW >= 640 && reqH >= 480 ? (reqW, reqH, 100) : (1920, 1080, 100))
         // At most 8K; even sizes, so a HiDPI mode is exactly half.
         let fit = min(1, 7680 / Double(sw), 4320 / Double(sh))
-        let w = max(640, Int(Double(sw) * fit)) & ~1
+        var w = max(640, Int(Double(sw) * fit)) & ~1
         let h = max(480, Int(Double(sh) * fit)) & ~1
         // 2x HiDPI for Retina / phone scales (>= 175%, so 2K@150% isn't forced down to 1280x720)
-        // and past 3440x1800 (which macOS won't show at 1x on a virtual display), keeping logical
-        // height usable on ultrawides like 3840x1080.
+        // and past 3440x1800, keeping logical height usable on ultrawides like 3840x1080.
         let hiDPI = (scale >= 175 && w / 2 >= 960 && h / 2 >= 540)
             || ((w > 3440 || h > 1800) && h / 2 >= 600)
+        // A virtual display exactly 3840 or 4096 points wide never comes online (macOS 27.3,
+        // whatever its height, scale and rate); two points less does.
+        let points = hiDPI ? 2 : 1
+        if w == 3840 * points || w == 4096 * points { w -= 2 * points }
         let hz = fps > 120 ? 144 : (fps > 60 ? 120 : 60)
         return Spec(pixelWidth: w, pixelHeight: h, hiDPI: hiDPI, hz: hz)
     }
