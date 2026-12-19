@@ -120,6 +120,12 @@ pub trait HostBackend: Send + Sync {
     fn set_autostart(&self, _on: bool) -> Result<(), String> {
         Err("这里不支持开机启动".into())
     }
+
+    /// Whether the system just started the app for 开机启动 (asked while it launches): like
+    /// `Launch::background`, for a system that can't pass that on the command line.
+    fn started_at_login(&self) -> bool {
+        false
+    }
 }
 
 /// How the app starts.
@@ -171,7 +177,7 @@ pub fn run(platform: Platform, mut launch: Launch) {
     app.run(move |cx| {
         gpui_kit::init(cx);
         theme::init(cx);
-        let background = launch.background;
+        let background = launch.background || platform.host.as_ref().is_some_and(|h| h.started_at_login());
         let on_ready = launch.on_ready.take();
         let state = cx.new(|cx| AppState::new(platform, cx));
         let appearance = state.read(cx).cfg.ui.appearance;

@@ -191,44 +191,54 @@ public func ls_open_permission_settings(_ kind: Int32) { onMain { HostPermission
 
 // MARK: 开机启动
 
-/// The login agent in Contents/Library/LaunchAgents (tools/package-mac.sh): `uulan --background`.
-private var loginAgent: SMAppService { SMAppService.agent(plistName: "io.github.jizizr.uulan.login.plist") }
+/// The app itself as a login item. Not a launch agent (v1.0.0): registering one starts a second
+/// uulan on the spot, and turning it off kills the uulan it started at login.
+private var loginItem: SMAppService { .mainApp }
 
 /// 开机启动: 1 on, 0 off, 2 turned off in System Settings (needs the user there), -1 not offered
-/// (not an app bundle with the agent).
+/// (not an app bundle).
 @_cdecl("ls_autostart")
 public func ls_autostart() -> Int32 {
-    switch loginAgent.status {
+    guard Bundle.main.bundlePath.hasSuffix(".app") else { return -1 }
+    switch loginItem.status {
     case .enabled: return 1
-    case .notRegistered: return 0
     case .requiresApproval: return 2
-    case .notFound: return -1
-    @unknown default: return -1
+    // notFound: never turned on on this Mac.
+    case .notRegistered, .notFound: return 0
+    @unknown default: return 0
     }
 }
 
 /// Turns 开机启动 on or off. NULL when done, else what to tell the user (free with ls_free).
 @_cdecl("ls_set_autostart")
 public func ls_set_autostart(_ on: Bool) -> UnsafeMutablePointer<CChar>? {
-    let agent = loginAgent
-    let approve = "请在「系统设置 › 通用 › 登录项与扩展」里打开 uulan，开机启动才会生效"
+    let item = loginItem
+    let registered = item.status == .enabled || item.status == .requiresApproval
     do {
         if on {
-            if agent.status != .enabled { try agent.register() }
-        } else if agent.status != .notRegistered {
-            try agent.unregister()
+            if item.status != .enabled { try item.register() }
+        } else if registered {
+            try item.unregister()
         }
     } catch {
-        if !(on && agent.status == .requiresApproval) {
+        if !(on && item.status == .requiresApproval) {
             log("autostart: \(on ? "register" : "unregister") failed: \(error)")
             return cString("开机启动没有改成：\(error.localizedDescription)")
         }
     }
-    if on && agent.status == .requiresApproval {
+    if on && item.status == .requiresApproval {
         SMAppService.openSystemSettingsLoginItems()
-        return cString(approve)
+        return cString("请在「系统设置 › 通用 › 登录项与扩展」里打开 uulan，开机启动才会生效")
     }
     return nil
+}
+
+/// Whether macOS started the app as a login item: the Apple event that opened it says so. Only
+/// while the app finishes launching, on the main thread.
+@_cdecl("ls_started_at_login")
+public func ls_started_at_login() -> Bool {
+    guard let e = NSAppleEventManager.shared().currentAppleEvent, e.eventID == AEEventID(kAEOpenApplication) else { return false }
+    return e.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
 }
 
 // MARK: viewer
