@@ -80,8 +80,10 @@ pub fn hidden_kbps(kbps: u32, fps: u32) -> u32 {
 pub struct RegionRates {
     /// What the frame rate would be but for whole pictures.
     fps: u32,
-    /// Ticks in a row that region updates kept to.
-    ticks: u32,
+    /// Ticks in a row without a single whole picture: only then is too much for the encoder the doing
+    /// of region updates. A few whole ones do it too, where each takes the encoder long (4K H.264:
+    /// 18 ms on an M4).
+    alone: u32,
     active: bool,
 }
 
@@ -90,7 +92,7 @@ const WHOLE_FEW: u32 = 10;
 
 impl RegionRates {
     pub fn new(fps: u32) -> Self {
-        RegionRates { fps, ticks: 0, active: false }
+        RegionRates { fps, alone: 0, active: false }
     }
 
     /// After each 500 ms tick: of `encoded` pictures `whole` were whole ones (None: all, the stream
@@ -99,7 +101,7 @@ impl RegionRates {
     pub fn sent(&mut self, encoded: u32, whole: Option<u32>, ctrl_fps: u32) -> bool {
         let was = self.active && self.fps > ctrl_fps;
         self.active = whole.is_some_and(|n| n < WHOLE_FEW || n * 4 <= encoded);
-        self.ticks = if self.active { self.ticks + 1 } else { 0 };
+        self.alone = if whole == Some(0) { self.alone + 1 } else { 0 };
         was && !self.active
     }
 
@@ -113,7 +115,7 @@ impl RegionRates {
         match c.reason {
             // Too much for the encoder even so (the cut is judged over two seconds): a step down,
             // to the controller's rate first.
-            REASON_ENCODE if self.ticks >= 4 => self.fps = if self.fps > c.old_fps { c.old_fps } else { c.new_fps },
+            REASON_ENCODE if self.alone >= 4 => self.fps = if self.fps > c.old_fps { c.old_fps } else { c.new_fps },
             REASON_ENCODE => self.fps = self.fps.max(c.old_fps),
             REASON_DECODE => self.fps = c.new_fps,
             _ => {}
@@ -242,6 +244,14 @@ mod tests {
         assert_eq!(r.now(90, 62_500, 100_000).0, 100);
         r.changed(&cut(90, 72, REASON_ENCODE));
         assert_eq!(r.now(72, 50_000, 100_000).0, 90);
+        // A drag after a still screen starts with whole pictures, few but slow: not their doing.
+        let mut r = RegionRates::new(144);
+        for _ in 0..4 {
+            r.sent(0, Some(0), 144);
+        }
+        r.sent(44, Some(8), 144);
+        r.changed(&cut(144, 120, REASON_ENCODE));
+        assert_eq!(r.now(120, 100_000, 120_000).0, 144);
         // A stream without them.
         r.sent(70, None, 72);
         assert_eq!(r.now(72, 50_000, 100_000).0, 72);
