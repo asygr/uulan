@@ -577,8 +577,8 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacyMode
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass) -> jni::sys::jstring {
-    new_jstring(&mut env, &crate::super_screens_json())
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass, host_os: jint) -> jni::sys::jstring {
+    new_jstring(&mut env, &crate::super_screens_json(host_os as u8))
 }
 
 /// Picks 超级屏 size `index` (again: off); returns the note to show.

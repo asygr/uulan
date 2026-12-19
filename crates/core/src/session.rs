@@ -129,12 +129,12 @@ pub struct Privacy {
 /// A virtual monitor: pixels, scale in percent.
 pub type Screen = (u16, u16, u16);
 
-/// The sizes 超级屏 offers. The first: this viewer's screen, its pixels and its scale (a Retina Mac
-/// gets a Windows desktop as sharp as its own). The big ones twice, the same pixels both times:
+/// The sizes 超级屏 offers (`super_screens`: those for a host). The first: this viewer's screen, its
+/// pixels and, on a Mac host, its scale. The big ones twice, the same pixels both times:
 /// at 100 % (the most room for windows) and as HiDPI (200 %: text twice the size). 1440 lines of
 /// 2560 or 3440 would leave a HiDPI desktop too small to be of use.
 pub const SUPER_SCREENS: [(&str, Screen); 7] = [
-    ("和本机屏幕一样（分辨率、缩放都一致，最清晰）", crate::proto::OWN_SCREEN),
+    ("和本机屏幕一样（最清晰）", crate::proto::OWN_SCREEN),
     ("2560 × 1440", (2560, 1440, 100)),
     ("3440 × 1440（21:9 超宽）", (3440, 1440, 100)),
     ("3840 × 2160（4K）", (3840, 2160, 100)),
@@ -142,6 +142,13 @@ pub const SUPER_SCREENS: [(&str, Screen); 7] = [
     ("5120 × 1440（32:9 超宽）", (5120, 1440, 100)),
     ("5120 × 1440（32:9 超宽）HiDPI", (5120, 1440, 200)),
 ];
+
+/// Those of SUPER_SCREENS a host with this OS is offered, with their index there. Windows picks the
+/// scale itself (and keeps what its user changes it to), so there is no HiDPI one to choose.
+pub fn super_screens(host_os: u8) -> impl Iterator<Item = (usize, &'static str, Screen)> {
+    let windows = host_os == crate::proto::OS_WINDOWS;
+    SUPER_SCREENS.iter().enumerate().map(|(k, (name, size))| (k, *name, *size)).filter(move |(_, _, size)| !windows || size.2 <= 100)
+}
 
 impl Privacy {
     /// The black cover is on (隐私屏 ticked).
@@ -395,6 +402,15 @@ mod tests {
         assert!(hevc(qhd, Some((4608, 2592, 200)), true));
         assert!(!hevc(qhd, Some((4608, 2592, 200)), false));
         assert!(hevc((3840, 2160), None, true));
+    }
+
+    #[test]
+    fn hidpi_super_screens_are_for_mac_hosts() {
+        use crate::proto::*;
+        assert_eq!(super_screens(OS_MAC).count(), SUPER_SCREENS.len());
+        let windows: Vec<_> = super_screens(OS_WINDOWS).collect();
+        assert_eq!(windows.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2, 3, 5]);
+        assert!(windows.iter().all(|s| !s.1.contains("HiDPI") && SUPER_SCREENS[s.0] == (s.1, s.2)));
     }
 
     #[test]

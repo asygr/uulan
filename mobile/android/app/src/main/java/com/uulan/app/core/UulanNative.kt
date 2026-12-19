@@ -147,7 +147,7 @@ object UulanNative {
     @JvmStatic external fun netPrivacyMode(handle: Long, mode: Int)
 
     /** 超级屏's sizes: JSON [{index, label, width, height, scale}] (0 x 0: this phone's screen). */
-    @JvmStatic external fun superScreens(): String
+    @JvmStatic external fun superScreens(hostOs: Int): String
 
     /** Picks 超级屏 size [index] (picked again: off); returns the note to show. */
     @JvmStatic external fun netSuperScreen(handle: Long, index: Int): String

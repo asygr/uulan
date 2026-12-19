@@ -49,25 +49,56 @@ pub struct Spec {
     pub width: u32,
     pub height: u32,
     pub hz: u32,
-    /// Viewer screen scale in percent (100 = 1x, 150 = 1.5x, 200 = 2x...).
-    pub scale: u16,
 }
 
 impl Spec {
-    /// The viewer's screen, pixels and scale, whatever stream size it asked for; without one (older
-    /// viewers), the requested stream size, else 1920x1080. Supports 60 / 120 / 144 Hz.
+    /// The viewer's screen in pixels, whatever stream size it asked for; without one (older
+    /// viewers), the requested stream size, else 1920x1080. Supports 60 / 120 / 144 Hz. Its scale is
+    /// not used: Windows picks that itself (`edid`).
     pub fn new(screen: Option<(u16, u16, u16)>, req: (u32, u32), fps: u32) -> Spec {
-        let (mut w, mut h, scale) = match screen {
-            Some((w, h, s)) if w > 0 && h > 0 => (w as u32, h as u32, s.max(100)),
-            _ if req.0 >= 640 && req.1 >= 480 => (req.0, req.1, 100),
-            _ => (1920, 1080, 100),
+        let (mut w, mut h) = match screen {
+            Some((w, h, _)) if w > 0 && h > 0 => (w as u32, h as u32),
+            _ if req.0 >= 640 && req.1 >= 480 => req,
+            _ => (1920, 1080),
         };
         let fit = (7680.0 / w as f64).min(4320.0 / h as f64).min(1.0);
         w = ((w as f64 * fit) as u32).max(640) & !1;
         h = ((h as f64 * fit) as u32).max(480) & !1;
         let hz = if fps > 120 { 144 } else if fps > 60 { 120 } else { 60 };
-        Spec { width: w, height: h, hz, scale }
+        Spec { width: w, height: h, hz }
     }
+}
+
+/// The driver's own EDID ("VDD by MTT", EDID MTT 1337), the rest of its 256 bytes zeros.
+#[rustfmt::skip]
+const EDID: [u8; 160] = [
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x36, 0x94, 0x37, 0x13, 0xe7, 0x1e, 0xe7, 0x1e,
+    0x1c, 0x22, 0x01, 0x03, 0x80, 0x32, 0x1f, 0x78, 0x07, 0xee, 0x95, 0xa3, 0x54, 0x4c, 0x99, 0x26,
+    0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c,
+    0x45, 0x00, 0x63, 0xc8, 0x10, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x17, 0xf0, 0x0f,
+    0xff, 0x37, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc,
+    0x00, 0x56, 0x44, 0x44, 0x20, 0x62, 0x79, 0x20, 0x4d, 0x54, 0x54, 0x0a, 0x20, 0x20, 0x01, 0xc2,
+    0x02, 0x03, 0x20, 0x40, 0xe6, 0x06, 0x0d, 0x01, 0xa2, 0xa2, 0x10, 0xe3, 0x05, 0xd8, 0x00, 0x67,
+    0xd8, 0x5d, 0xc4, 0x01, 0x6e, 0x80, 0x00, 0x68, 0x03, 0x0c, 0x00, 0x00, 0x00, 0x30, 0x00, 0x0b,
+];
+
+/// What the monitor says about itself: the driver's EDID, but as big as an ordinary desktop monitor
+/// (27" at 16:9; wider ones as high). Windows picks the display scaling by that, 150 % for 4K and
+/// 100 % for 1440 lines, and keeps what the user changes it to. The driver's own says 355 x 200 mm,
+/// a 16" laptop: 250 % for 4K.
+fn edid(s: Spec) -> [u8; 256] {
+    let (w, h) = ((336 * s.width / s.height).min(4095), 336u32);
+    let mut e = [0; 256];
+    e[..EDID.len()].copy_from_slice(&EDID);
+    // In cm, then in mm in the detailed timing.
+    (e[21], e[22]) = ((w / 10).min(255) as u8, (h / 10) as u8);
+    (e[66], e[67], e[68]) = (w as u8, h as u8, ((w >> 8) << 4 | h >> 8) as u8);
+    for block in e.chunks_mut(128) {
+        block[127] = block[..127].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    }
+    e
 }
 
 /// vdd_settings.xml with `s` as the only size: first at `s.hz` (the preferred mode Windows picks
@@ -97,7 +128,7 @@ fn settings_xml(s: Spec) -> String {
   <logging><SendLogsThroughPipe>false</SendLogsThroughPipe><logging>false</logging><debuglogging>false</debuglogging></logging>
   <colour><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><ColourFormat>RGB</ColourFormat></colour>
   <cursor><HardwareCursor>true</HardwareCursor><CursorMaxX>128</CursorMaxX><CursorMaxY>128</CursorMaxY><AlphaCursorSupport>true</AlphaCursorSupport><XorCursorSupportLevel>2</XorCursorSupportLevel></cursor>
-  <edid><CustomEdid>false</CustomEdid><CustomDisplayId>false</CustomDisplayId><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride></edid>
+  <edid><CustomEdid>true</CustomEdid><CustomDisplayId>false</CustomDisplayId><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride></edid>
   <iddcx><D3D12SwapChain>true</D3D12SwapChain><VirtualI2c>false</VirtualI2c><StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount></iddcx>
 </vdd_settings>
 "
@@ -105,10 +136,12 @@ fn settings_xml(s: Spec) -> String {
 }
 
 fn write_settings(s: Spec) -> Result<()> {
-    let path = dir().join("vdd_settings.xml");
-    let tmp = path.with_extension("xml.tmp");
-    std::fs::write(&tmp, settings_xml(s)).with_context(|| format!("写入 {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("写入 {}", path.display()))?;
+    for (name, data) in [("user_edid.bin", &edid(s)[..]), ("vdd_settings.xml", settings_xml(s).as_bytes())] {
+        let path = dir().join(name);
+        let tmp = dir().join(format!("{name}.tmp"));
+        std::fs::write(&tmp, data).with_context(|| format!("写入 {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("写入 {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -295,7 +328,7 @@ pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
         bail!("Virtual Display Driver 的设置目录已经指向 {p}（别的程序装的），uulan 不去动它");
     }
     set_vddpath(Some(&dst))?;
-    write_settings(Spec { width: 1920, height: 1080, hz: 60, scale: 100 })?;
+    write_settings(Spec { width: 1920, height: 1080, hz: 60 })?;
     let inf = dst.join("MttVDD.inf");
     let inf_w = wide(&inf.display().to_string());
     unsafe {
@@ -542,10 +575,7 @@ pub fn acquire(spec: Spec) -> Result<Hold> {
             Err(e) => format!(", stays {}x{} @{}Hz: {e:#}", cur.0, cur.1, cur.2),
         };
     }
-    if let Some(applied) = set_dpi_scale(&m.device, spec.scale) {
-        note += &format!(", scale {applied}%");
-    }
-    log(format!("virtual monitor {} on (wanted {}x{} @{}Hz {}%){note}", m.device, spec.width, spec.height, spec.hz, spec.scale));
+    log(format!("virtual monitor {} on (wanted {}x{} @{}Hz){note}", m.device, spec.width, spec.height, spec.hz));
     Ok(hold)
 }
 
@@ -586,86 +616,6 @@ fn set_mode(device: &str, s: Spec) -> Result<u32> {
     bail!("ChangeDisplaySettingsEx {}", last.0)
 }
 
-/// Sets the Windows DPI scaling on virtual monitor `device` to the closest standard step to
-/// `want_pct` (100..=500) via DisplayConfig's DPI scale info (-3 / -4). Best-effort: returns the
-/// applied percentage on success, None if Windows refuses or the path isn't found.
-fn set_dpi_scale(device: &str, want_pct: u16) -> Option<u16> {
-    use windows::Win32::Devices::Display::*;
-    const STEPS: [u16; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
-    #[repr(C)]
-    struct GetDpi {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        min_rel: i32,
-        cur_rel: i32,
-        max_rel: i32,
-    }
-    #[repr(C)]
-    struct SetDpi {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        rel: i32,
-    }
-    super::desktop::follow();
-    unsafe {
-        let (mut np, mut nm) = (0u32, 0u32);
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).ok().ok()?;
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).ok().ok()?;
-        let source = paths[..np as usize].iter().find(|p| {
-            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-            src.header.adapterId = p.sourceInfo.adapterId;
-            src.header.id = p.sourceInfo.id;
-            if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
-                return false;
-            }
-            let n = src.viewGdiDeviceName.iter().position(|&c| c == 0).unwrap_or(src.viewGdiDeviceName.len());
-            String::from_utf16_lossy(&src.viewGdiDeviceName[..n]).eq_ignore_ascii_case(device)
-        })?;
-        let mut get = GetDpi {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(-3),
-                size: std::mem::size_of::<GetDpi>() as u32,
-                adapterId: source.sourceInfo.adapterId,
-                id: source.sourceInfo.id,
-            },
-            min_rel: 0,
-            cur_rel: 0,
-            max_rel: 0,
-        };
-        if DisplayConfigGetDeviceInfo(&mut get.header) != 0 || get.min_rel > 0 {
-            return None;
-        }
-        let rec_idx = (-get.min_rel) as i32;
-        let want_idx = STEPS
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, &s)| s.abs_diff(want_pct))
-            .map(|(i, _)| i as i32)
-            .unwrap_or(0);
-        let rel = (want_idx - rec_idx).clamp(get.min_rel, get.max_rel);
-        let applied_idx = (rec_idx + rel).clamp(0, (STEPS.len() - 1) as i32) as usize;
-        if rel == get.cur_rel {
-            return Some(STEPS[applied_idx]);
-        }
-        let set = SetDpi {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(-4),
-                size: std::mem::size_of::<SetDpi>() as u32,
-                adapterId: source.sourceInfo.adapterId,
-                id: source.sourceInfo.id,
-            },
-            rel,
-        };
-        if DisplayConfigSetDeviceInfo(&set.header) == 0 {
-            Some(STEPS[applied_idx])
-        } else {
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,16 +625,29 @@ mod tests {
         // The viewer's screen, also when it asked for a smaller stream.
         for req in [(0, 0), (2560, 1440)] {
             let s = Spec::new(Some((3840, 2160, 200)), req, 144);
-            assert_eq!(s, Spec { width: 3840, height: 2160, hz: 144, scale: 200 });
+            assert_eq!(s, Spec { width: 3840, height: 2160, hz: 144 });
         }
         // A Mac whose 4K screen "looks like 2304 x 1296".
         let s = Spec::new(Some((4608, 2592, 200)), (3840, 2160), 60);
-        assert_eq!(s, Spec { width: 4608, height: 2592, hz: 60, scale: 200 });
+        assert_eq!(s, Spec { width: 4608, height: 2592, hz: 60 });
         // An older viewer doesn't say.
         let s = Spec::new(None, (2560, 1440), 120);
-        assert_eq!(s, Spec { width: 2560, height: 1440, hz: 120, scale: 100 });
+        assert_eq!(s, Spec { width: 2560, height: 1440, hz: 120 });
         // 1080p viewer asking for 60 fps.
         let s = Spec::new(Some((1920, 1080, 100)), (2560, 1440), 60);
-        assert_eq!(s, Spec { width: 1920, height: 1080, hz: 60, scale: 100 });
+        assert_eq!(s, Spec { width: 1920, height: 1080, hz: 60 });
+    }
+
+    #[test]
+    fn the_edid_is_a_desktop_monitors() {
+        let mm = |e: &[u8; 256]| (e[66] as u32 | (e[68] as u32 >> 4) << 8, e[67] as u32 | (e[68] as u32 & 15) << 8);
+        for (w, h, want) in [(3840, 2160, (597, 336)), (2560, 1440, (597, 336)), (5120, 1440, (1194, 336)), (1178, 2556, (154, 336))] {
+            let e = edid(Spec { width: w, height: h, hz: 60 });
+            assert_eq!(mm(&e), want, "{w}x{h}");
+            assert_eq!((e[21] as u32, e[22] as u32), (want.0 / 10, 33));
+            // Still the monitor displays::virtual_target knows (MTT 1337), and valid.
+            assert_eq!(e[..12], EDID[..12]);
+            assert!(e.chunks(128).all(|b| b.iter().fold(0u8, |s, x| s.wrapping_add(*x)) == 0));
+        }
     }
 }

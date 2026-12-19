@@ -792,16 +792,11 @@ pub unsafe extern "C" fn uulan_net_super_screen(h: *const NetSession, w: u16, hg
     }
 }
 
-/// 超级屏's sizes (uulan_core::session::SUPER_SCREENS), as JSON [{index, label, width, height,
-/// scale}]; 0 × 0 is this viewer's own screen.
-pub(crate) fn super_screens_json() -> String {
-    let all: Vec<_> = uulan_core::session::SUPER_SCREENS
-        .iter()
-        .enumerate()
-        .map(|(k, (label, size))| {
-            let (w, h, scale) = *size;
-            serde_json::json!({"index": k, "label": label, "width": w, "height": h, "scale": scale})
-        })
+/// 超级屏's sizes for a host with this OS (uulan_core::session::super_screens), as JSON [{index,
+/// label, width, height, scale}]: not every index is in it. 0 × 0 is this viewer's own screen.
+pub(crate) fn super_screens_json(host_os: u8) -> String {
+    let all: Vec<_> = uulan_core::session::super_screens(host_os)
+        .map(|(k, label, (w, h, scale))| serde_json::json!({"index": k, "label": label, "width": w, "height": h, "scale": scale}))
         .collect();
     serde_json::Value::Array(all).to_string()
 }
@@ -828,8 +823,8 @@ pub(crate) fn super_screen_current(s: &NetSession) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn uulan_mobile_super_screens() -> *mut c_char {
-    c_string(&super_screens_json())
+pub extern "C" fn uulan_mobile_super_screens(host_os: u8) -> *mut c_char {
+    c_string(&super_screens_json(host_os))
 }
 
 /// Picks 超级屏 size `index` of uulan_mobile_super_screens (again: off). Returns the note to show
@@ -1639,8 +1634,10 @@ mod tests {
         assert_eq!(mac_combos[0]["index"], 0);
         assert_eq!(mac_combos[0]["keys"], "⌘⌥Esc");
 
-        let sizes: Value = serde_json::from_str(&take_c_str(uulan_mobile_super_screens())).unwrap();
+        let sizes: Value = serde_json::from_str(&take_c_str(uulan_mobile_super_screens(OS_MAC))).unwrap();
         assert_eq!(sizes.as_array().unwrap().len(), uulan_core::session::SUPER_SCREENS.len());
+        let on_windows: Value = serde_json::from_str(&take_c_str(uulan_mobile_super_screens(OS_WINDOWS))).unwrap();
+        assert_eq!(on_windows[4]["index"], 5);
         assert_eq!((sizes[0]["width"].as_u64(), sizes[3]["width"].as_u64()), (Some(0), Some(3840)));
         assert_eq!(uulan_key_from_hid(0x04), 0x1E);
         assert_eq!(uulan_key_from_mac(0x00), 0x1E);

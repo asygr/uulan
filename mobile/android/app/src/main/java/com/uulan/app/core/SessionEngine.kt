@@ -75,7 +75,7 @@ data class ActiveSessionState(
     /** 熄屏: the host's displays are dark. */
     val displaysOff: Boolean = false,
     val privacySupported: Boolean = true,
-    /** 超级屏: the index into SessionEngine.superScreenLabels that is on, or -1. */
+    /** 超级屏: the index (see SessionEngine.superScreens) that is on, or -1. */
     val superScreen: Int = -1,
     val gameMode: Boolean = false,
     val combos: List<RemoteCombo> = emptyList(),
@@ -1256,13 +1256,14 @@ class SessionEngine private constructor(context: Context) {
         UulanNative.netPrivacyMode(h, if (sess.displaysOff) UulanNative.PRIVACY_MODE_OFF else UulanNative.PRIVACY_MODE_DISPLAYS_OFF)
     }
 
-    /** 超级屏's sizes, from the shared Rust list (the first: this phone's own screen). */
-    val superScreenLabels: List<String> by lazy {
+    /** 超级屏's sizes for this host, from the shared Rust list: index there and label (the first: this phone's own screen). */
+    fun superScreens(hostOs: Int): List<IndexedValue<String>> = superScreensByOs.getOrPut(hostOs) {
         runCatching {
-            val arr = org.json.JSONArray(UulanNative.superScreens())
-            List(arr.length()) { arr.getJSONObject(it).optString("label") }
+            val arr = org.json.JSONArray(UulanNative.superScreens(hostOs))
+            List(arr.length()) { arr.getJSONObject(it).run { IndexedValue(getInt("index"), optString("label")) } }
         }.getOrDefault(emptyList())
     }
+    private val superScreensByOs = mutableMapOf<Int, List<IndexedValue<String>>>()
 
     /** 超级屏: the host's displays dark, with a virtual monitor of size [index] (again: off). */
     fun pickSuperScreen(index: Int) {

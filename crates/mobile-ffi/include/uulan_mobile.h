@@ -67,9 +67,9 @@ uint16_t uulan_key_from_mac(uint16_t keycode);
 /// A character typed on a soft keyboard (US layout); `shift` (may be NULL) says if it needs Shift:
 uint16_t uulan_key_for_char(uint32_t ch, bool *shift);
 
-/// 超级屏's sizes as JSON [{index, label, width, height, scale}] (0 x 0: this viewer's own screen).
-/// Free with uulan_free_string.
-char *uulan_mobile_super_screens(void);
+/// 超级屏's sizes for a host with this OS as JSON [{index, label, width, height, scale}] (0 x 0: this
+/// viewer's own screen; not every index is there). Free with uulan_free_string.
+char *uulan_mobile_super_screens(uint8_t host_os);
 
 /// Returns key combos for `host_os` (0=Mac, 1=Windows) as JSON array:
 /// [{index, label, keys, scancodes: [u16...]}]. Free with uulan_free_string.

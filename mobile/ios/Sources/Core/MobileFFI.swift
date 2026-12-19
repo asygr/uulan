@@ -372,13 +372,22 @@ enum MobileBridge {
         return hosts
     }
 
-    /// 超级屏's sizes (labels), from the shared Rust list; the first is this device's own screen.
-    static let superScreenLabels: [String] = {
-        guard let raw = takeString(uulan_mobile_super_screens()),
+    /// 超级屏's sizes for a host with this OS, from the shared Rust list: index there and label; the
+    /// first is this device's own screen.
+    static func superScreens(hostOS: UInt8) -> [(index: Int, label: String)] {
+        hostOS == P.osWindows ? windowsSuperScreens : macSuperScreens
+    }
+    private static let macSuperScreens = loadSuperScreens(P.osMac)
+    private static let windowsSuperScreens = loadSuperScreens(P.osWindows)
+    private static func loadSuperScreens(_ hostOS: UInt8) -> [(index: Int, label: String)] {
+        guard let raw = takeString(uulan_mobile_super_screens(hostOS)),
               let arr = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [[String: Any]]
         else { return [] }
-        return arr.compactMap { $0["label"] as? String }
-    }()
+        return arr.compactMap { s in
+            guard let index = s["index"] as? Int, let label = s["label"] as? String else { return nil }
+            return (index, label)
+        }
+    }
 
     /// A hardware key (USB HID usage, `UIKey.keyCode`) -> PC Set-1 scancode (crates/core/src/keymap.rs).
     static func scancode(hidUsage: UInt16) -> UInt16? {

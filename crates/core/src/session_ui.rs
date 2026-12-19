@@ -6,7 +6,7 @@
 use crate::config::{CodecPref, Quality, Resolution, Settings, FPS_CHOICES};
 use crate::net::SessionInfo;
 use crate::proto::{self, DisplayInfo, OS_MAC, OS_WINDOWS};
-use crate::session::SUPER_SCREENS;
+use crate::session::{super_screens, SUPER_SCREENS};
 use serde_json::{json, Value};
 
 /// Which viewer draws the UI: labels and shortcut texts differ a little.
@@ -638,11 +638,8 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             }
             // A host that can make a virtual monitor. Unknown before the stream: not offered.
             if st.stream.is_some_and(|i| i.caps & proto::CAP_SUPER_SCREEN != 0) {
-                let items = SUPER_SCREENS
-                    .iter()
-                    .enumerate()
-                    .map(|(k, (name, size))| Entry::cmd(*name, Cmd::SuperScreen(k), st.privacy.dark() && st.privacy.screen == Some(*size)))
-                    .collect();
+                let on = |size| st.privacy.dark() && st.privacy.screen == Some(size);
+                let items = super_screens(st.host_os()).map(|(k, name, size)| Entry::cmd(name, Cmd::SuperScreen(k), on(size))).collect();
                 out.push(Entry::sub("超级屏", Icon::Resolution, items));
             }
             let has_img = crate::config::has_privacy_image();
@@ -1057,6 +1054,8 @@ mod tests {
         // A Mac host that learns to make a virtual monitor gets 超级屏 with no viewer change.
         let mac_super = Stream { caps: mac.caps | proto::CAP_SUPER_SCREEN, ..mac.clone() };
         assert!(has(&mac_super, Cmd::SuperScreen(0)));
+        // (A Mac's as HiDPI, too; Windows picks the scale itself.)
+        assert!(has(&mac_super, Cmd::SuperScreen(4)) && !has(&win, Cmd::SuperScreen(4)) && has(&win, Cmd::SuperScreen(5)));
         // A host without a privacy screen (a future platform) gets none of it.
         let bare = Stream { caps: 0, ..win.clone() };
         assert!(!has(&bare, Cmd::Privacy) && !has(&bare, Cmd::DisplayOff) && !has(&bare, Cmd::SuperScreen(0)));

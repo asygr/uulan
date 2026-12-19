@@ -886,9 +886,10 @@ struct SessionControlSidebar: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
             }
-            if viewModel.can(P.capSuperScreen), !MobileBridge.superScreenLabels.isEmpty {
+            let superScreens = MobileBridge.superScreens(hostOS: viewModel.info.hostOS)
+            if viewModel.can(P.capSuperScreen), !superScreens.isEmpty {
                 Menu {
-                    ForEach(Array(MobileBridge.superScreenLabels.enumerated()), id: \.offset) { i, label in
+                    ForEach(superScreens, id: \.index) { i, label in
                         Button {
                             viewModel.pickSuperScreen(i)
                         } label: {

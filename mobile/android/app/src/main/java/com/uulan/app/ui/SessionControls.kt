@@ -973,15 +973,16 @@ fun SessionControlSidebar(
                                     onCheckedChange = { engine.toggleDisplaysOff() },
                                 )
                             }
-                            if (session.info.can(UulanNative.CAP_SUPER_SCREEN) && engine.superScreenLabels.isNotEmpty()) {
+                            val superScreens = engine.superScreens(session.info.hostOs)
+                            if (session.info.can(UulanNative.CAP_SUPER_SCREEN) && superScreens.isNotEmpty()) {
                                 WindowDropdownPreference(
                                     title = "超级屏",
-                                    items = listOf("关闭") + engine.superScreenLabels,
-                                    selectedIndex = session.superScreen + 1,
+                                    items = listOf("关闭") + superScreens.map { it.value },
+                                    selectedIndex = superScreens.indexOfFirst { it.index == session.superScreen } + 1,
                                     onSelectedIndexChange = { idx ->
                                         when {
                                             idx == 0 && session.superScreen >= 0 -> engine.pickSuperScreen(session.superScreen)
-                                            idx > 0 && idx - 1 != session.superScreen -> engine.pickSuperScreen(idx - 1)
+                                            idx > 0 && superScreens[idx - 1].index != session.superScreen -> engine.pickSuperScreen(superScreens[idx - 1].index)
                                         }
                                     },
                                 )

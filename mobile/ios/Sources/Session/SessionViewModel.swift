@@ -44,7 +44,7 @@ final class SessionViewModel: ObservableObject {
     @Published var coveredBottomPoints: CGFloat = 0
     @Published private(set) var privacyState: UInt8 = P.privacyOff
     @Published private(set) var privacySupported = true
-    /// 超级屏: the index into MobileBridge.superScreenLabels that is on, or -1.
+    /// 超级屏: the index (see MobileBridge.superScreens) that is on, or -1.
     @Published private(set) var superScreen = -1
     @Published var gameMode = false
     @Published var showVirtualMouse = false
