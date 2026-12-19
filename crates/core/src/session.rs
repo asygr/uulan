@@ -211,8 +211,9 @@ impl Privacy {
     }
 
     /// The host said `state`: what to tell the user (if anything), and a mode to send right away
-    /// (a host too old for 熄屏 took it as off: ask for the black cover instead).
-    pub fn on_state(&mut self, state: u8) -> (Option<&'static str>, Option<u8>) {
+    /// (a host too old for 熄屏 took it as off: ask for the black cover instead). `why`: the host's
+    /// reason for the cover instead of dark displays (empty from hosts before 2026-12-20).
+    pub fn on_state(&mut self, state: u8, why: &str) -> (Option<String>, Option<u8>) {
         use crate::proto::*;
         let was = std::mem::replace(&mut self.state, state);
         let asked = std::mem::replace(&mut self.asked, PRIVACY_MODE_OFF);
@@ -226,11 +227,10 @@ impl Privacy {
             PRIVACY_ON if fallback => {
                 "对方的 uulan 版本较旧，不支持熄屏，已改用隐私屏：对方的显示器盖住了"
             }
-            PRIVACY_ON if asked == PRIVACY_MODE_DISPLAYS_OFF && self.screen.take().is_some() => {
-                "对方电脑开不了超级屏（Windows 要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
-            }
             PRIVACY_ON if asked == PRIVACY_MODE_DISPLAYS_OFF => {
-                "对方电脑没法熄屏（Windows 要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
+                let what = if self.screen.take().is_some() { "开不了超级屏" } else { "没法熄屏" };
+                let why = if why.is_empty() { "Windows 要装 uulan 系统服务和虚拟显示器驱动" } else { why };
+                return (Some(format!("对方电脑{what}（{why}），已改用隐私屏：对方的显示器盖住了")), None);
             }
             PRIVACY_ON if was != PRIVACY_ON => "隐私屏已开启：对方的显示器盖住了，看不到这边的操作",
             PRIVACY_DISPLAYS_OFF if asked == PRIVACY_MODE_DISPLAYS_OFF && self.screen.is_some() => {
@@ -244,7 +244,7 @@ impl Privacy {
             PRIVACY_OFF_AT_HOST => "对方电脑前的人按快捷键关掉了隐私屏",
             _ => return (None, None),
         };
-        (Some(note), None)
+        (Some(note.into()), None)
     }
 }
 
@@ -354,23 +354,28 @@ mod tests {
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_DISPLAYS_OFF);
         // A host too old for 熄屏 takes it as off: ask for the cover instead, and explain once
         // the cover comes up (so the fallback note isn't overwritten 2 ms later).
-        let (note, resend) = p.on_state(PRIVACY_OFF);
+        let (note, resend) = p.on_state(PRIVACY_OFF, "");
         assert_eq!(note, None);
         assert_eq!(resend, Some(PRIVACY_MODE_COVER));
-        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("不支持熄屏"));
+        assert!(p.on_state(PRIVACY_ON, "").0.unwrap().contains("不支持熄屏"));
         assert!(p.cover() && !p.dark());
         assert_eq!(p.reapply(), Some(PRIVACY_MODE_COVER));
         // A host that can't turn its displays off covers them instead.
         p = Privacy::default();
         p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("已改用隐私屏"));
+        assert!(p.on_state(PRIVACY_ON, "").0.unwrap().contains("没法熄屏（Windows 要装"));
+        // It says why, unless it is an older one.
+        p = Privacy::default();
+        p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
+        let note = p.on_state(PRIVACY_ON, "虚拟显示器驱动没有装上").0.unwrap();
+        assert_eq!(note, "对方电脑没法熄屏（虚拟显示器驱动没有装上），已改用隐私屏：对方的显示器盖住了");
         // From cover to dark, and the person at the host turning it off.
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().starts_with("已熄屏"));
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().starts_with("已熄屏"));
         assert_eq!(p.reapply(), Some(PRIVACY_MODE_DISPLAYS_OFF));
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_OFF);
         p.toggle(PRIVACY_MODE_COVER);
-        assert!(p.on_state(PRIVACY_OFF_AT_HOST).0.unwrap().contains("快捷键"));
+        assert!(p.on_state(PRIVACY_OFF_AT_HOST, "").0.unwrap().contains("快捷键"));
         assert_eq!(p.reapply(), None);
         assert_eq!(p.toggle(PRIVACY_MODE_COVER).0, PRIVACY_MODE_COVER);
     }
@@ -416,33 +421,33 @@ mod tests {
         let (own, wide, uhd, uhd_2x) = (SUPER_SCREENS[0].1, SUPER_SCREENS[2].1, SUPER_SCREENS[3].1, SUPER_SCREENS[4].1);
         let mut p = Privacy::default();
         assert_eq!(p.super_screen(wide).0, PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().contains("超级屏已开启"));
         assert_eq!((p.reapply(), p.screen), (Some(PRIVACY_MODE_DISPLAYS_OFF), Some(wide)));
         // Another size while it is on; the same one again turns it off.
         assert_eq!(p.super_screen(own).0, PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().contains("超级屏已开启"));
         // (The same pixels as HiDPI are another size, too.)
         for size in [uhd, uhd_2x] {
             assert_eq!(p.super_screen(size).0, PRIVACY_MODE_DISPLAYS_OFF);
-            assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
+            assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().contains("超级屏已开启"));
             assert_eq!(p.screen, Some(size));
         }
         assert_eq!(p.super_screen(uhd_2x).0, PRIVACY_MODE_OFF);
-        assert!(p.on_state(PRIVACY_OFF).0.unwrap().contains("已恢复"));
+        assert!(p.on_state(PRIVACY_OFF, "").0.unwrap().contains("已恢复"));
         assert_eq!(p.screen, None);
         // From 熄屏 to 超级屏 this viewer's size: not the same (a Mac's 熄屏 leaves the windows).
         p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
-        p.on_state(PRIVACY_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF, "");
         assert_eq!(p.super_screen(own).0, PRIVACY_MODE_DISPLAYS_OFF);
-        p.on_state(PRIVACY_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF, "");
         // 熄屏 picked while it is on ends it too; 熄屏 itself has no size.
         p.super_screen(wide);
-        p.on_state(PRIVACY_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF, "");
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_OFF);
-        p.on_state(PRIVACY_OFF);
+        p.on_state(PRIVACY_OFF, "");
         // A host without a virtual monitor covers its displays instead.
         p.super_screen(wide);
-        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("开不了超级屏"));
+        assert!(p.on_state(PRIVACY_ON, "").0.unwrap().contains("开不了超级屏"));
         assert_eq!((p.reapply(), p.screen), (Some(PRIVACY_MODE_COVER), None));
     }
 

@@ -27,6 +27,12 @@ enum Msg {
     End(Ending),
 }
 
+/// What went wrong, for the viewer's note (the sentences for when a session ends don't fit in it).
+fn reason(e: &anyhow::Error) -> String {
+    let parts: Vec<String> = e.chain().filter(|c| !c.is::<crate::ForViewer>()).map(|c| c.to_string()).collect();
+    if parts.is_empty() { e.to_string() } else { parts.join("：") }
+}
+
 #[derive(Default)]
 struct State {
     adapter: Option<Box<dyn Privacy>>,
@@ -93,8 +99,8 @@ impl PrivacyCtl {
                     // either this sees the ending, or end() sees this busy and leaves it to us.
                     let state = if me.ending.load(SeqCst) { None } else { me.apply(req) };
                     me.busy.store(false, SeqCst);
-                    if let (Some(state), Some(l)) = (state, me.link.upgrade()) {
-                        l.send(T_PRIVACY, &[state]);
+                    if let (Some((state, why)), Some(l)) = (state, me.link.upgrade()) {
+                        l.send(T_PRIVACY, &[&[state], why.as_bytes()].concat());
                     }
                 }
             });
@@ -108,8 +114,14 @@ impl PrivacyCtl {
         }
     }
 
-    /// The state to tell the viewer (None: the session has ended).
-    fn apply(self: &Arc<Self>, (req, screen): Req) -> Option<u8> {
+    /// The state to tell the viewer (None: the session has ended), and why the displays aren't dark
+    /// if they should be.
+    fn apply(self: &Arc<Self>, req: Req) -> Option<(u8, String)> {
+        let mut why = String::new();
+        self.apply_or(req, &mut why).map(|state| (state, why))
+    }
+
+    fn apply_or(self: &Arc<Self>, (req, screen): Req, why: &mut String) -> Option<u8> {
         let mut st = self.state.lock().unwrap();
         if st.ended {
             return None;
@@ -166,6 +178,7 @@ impl PrivacyCtl {
             Err(e) => {
                 // The cover only (the viewer says it fell back).
                 log(format!("displays off unavailable: {e:#}"));
+                *why = reason(&e);
                 Some(PRIVACY_ON)
             }
         }
@@ -348,6 +361,25 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), ["cover going up", "cover", "uncover", "let go"]);
     }
 
+    #[test]
+    fn says_why_the_displays_stay_on() {
+        struct Cover;
+        impl Privacy for Cover {
+            fn cover(&mut self, _: Option<Vec<u8>>, _: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
+                Ok("test".into())
+            }
+            fn uncover(&mut self) {}
+            fn set_image(&mut self, _: Option<Vec<u8>>) {}
+            fn displays_off(&mut self, _: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
+                Err(anyhow::Error::new(crate::ForViewer("对方电脑出错了".into())).context("拒绝访问").context("启用虚拟显示器"))
+            }
+            fn displays_on(&mut self) {}
+        }
+        let p = PrivacyCtl::new(Some(Box::new(Cover)), &link());
+        assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, None)), Some((PRIVACY_ON, "启用虚拟显示器：拒绝访问".into())));
+        assert_eq!(p.apply((PRIVACY_MODE_COVER, None)), Some((PRIVACY_ON, String::new())));
+    }
+
     /// Where 熄屏 gathers the windows on a virtual display itself (Windows), 超级屏 of the viewer's
     /// own size is the same thing and changes nothing; elsewhere (Mac) it is another.
     #[test]
@@ -376,7 +408,7 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let p = PrivacyCtl::new(Some(Box::new(Dark { gathers, seen: seen.clone() })), &link());
             for screen in [None, Some(OWN_SCREEN), Some(wide)] {
-                assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, screen)), Some(PRIVACY_DISPLAYS_OFF));
+                assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, screen)), Some((PRIVACY_DISPLAYS_OFF, String::new())));
             }
             assert_eq!(*seen.lock().unwrap(), want);
         }

@@ -539,12 +539,12 @@ where
                             on_event(EV_CLIPBOARD_FILES, c.id, 0, 0, 0, 0, clip_json(&c).to_string().as_bytes())
                         }
                         // a = the state, data = what to tell the user (may be empty).
-                        Event::Privacy(state) => {
-                            let (note, resend) = privacy.lock().unwrap().on_state(state);
+                        Event::Privacy(state, why) => {
+                            let (note, resend) = privacy.lock().unwrap().on_state(state, &why);
                             if let Some(mode) = resend {
                                 input.privacy(mode, None);
                             }
-                            on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, note.unwrap_or("").as_bytes())
+                            on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, note.unwrap_or_default().as_bytes())
                         }
                         Event::Bye(code) => bye = Some(code),
                         Event::HostError { retry, text } => {

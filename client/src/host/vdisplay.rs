@@ -267,36 +267,81 @@ fn set_vddpath(path: Option<&Path>) -> Result<()> {
     }
 }
 
-/// HKLM\Software\uulan\VddInf: the driver package's name in the driver store (oemNN.inf), for
-/// uninstall.
-fn remember_inf(name: Option<&str>) {
+/// HKLM\Software\uulan: the driver package's name in the driver store (oemNN.inf), for uninstall.
+const VDD_INF: &str = "VddInf";
+/// There too: why the driver could not be installed, for 本机 and the viewer.
+const VDD_ERROR: &str = "VddError";
+
+fn remember(name: &str, text: Option<&str>) {
     unsafe {
         let mut key = HKEY::default();
         if RegCreateKeyExW(HKEY_LOCAL_MACHINE, windows::core::w!(r"Software\uulan"), 0, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, None, &mut key, None).is_err() {
             return;
         }
-        let vname = windows::core::w!("VddInf");
-        let _ = match name {
-            Some(n) => {
-                let v = wide(n);
-                RegSetValueExW(key, vname, 0, REG_SZ, Some(std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2)))
+        let name = wide(name);
+        let name = PCWSTR(name.as_ptr());
+        let _ = match text {
+            Some(t) => {
+                let v = wide(t);
+                RegSetValueExW(key, name, 0, REG_SZ, Some(std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2)))
             }
-            None => RegDeleteValueW(key, vname),
+            None => RegDeleteValueW(key, name),
         };
         let _ = RegCloseKey(key);
     }
 }
 
-fn remembered_inf() -> Option<String> {
+fn remembered(name: &str) -> Option<String> {
     unsafe {
         let mut key = HKEY::default();
         RegOpenKeyExW(HKEY_LOCAL_MACHINE, windows::core::w!(r"Software\uulan"), 0, KEY_READ, &mut key).ok().ok()?;
-        let mut buf = [0u16; 260];
+        let mut buf = [0u16; 1024];
         let mut len = (buf.len() * 2) as u32;
-        let r = RegQueryValueExW(key, windows::core::w!("VddInf"), None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut len));
+        let name = wide(name);
+        let r = RegQueryValueExW(key, PCWSTR(name.as_ptr()), None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut len));
         let _ = RegCloseKey(key);
         r.ok().ok()?;
         Some(String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)])).filter(|s| !s.is_empty())
+    }
+}
+
+/// How `install` went.
+pub fn remember_install(r: &Result<()>) {
+    let why = r.as_ref().err().map(|e| format!("{e:#}").chars().take(300).collect::<String>());
+    remember(VDD_ERROR, why.as_deref());
+}
+
+/// Why there is no device to show a monitor with.
+fn missing(found: &Found) -> Option<String> {
+    if found.foreign {
+        return Some("电脑上已经有别的程序装的 Virtual Display Driver，uulan 不去动它；要用的话先卸载那一个，再重新安装".into());
+    }
+    if found.ours.is_some() {
+        return None;
+    }
+    Some(match remembered(VDD_ERROR) {
+        _ if super::service::state().is_none() => "没有装 uulan 系统服务，虚拟显示器驱动随它一起装".into(),
+        Some(e) => format!("虚拟显示器驱动没有装上：{e}"),
+        None => "虚拟显示器驱动没有装上".into(),
+    })
+}
+
+/// Device Manager's code for what is wrong with our device, if anything (disabled is how it should be).
+unsafe fn problem_code(d: &SP_DEVINFO_DATA) -> Option<u32> {
+    let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
+    let known = CM_Get_DevNode_Status(&mut status, &mut problem, d.DevInst, 0) == CR_SUCCESS;
+    (known && status.0 & DN_HAS_PROBLEM.0 != 0 && problem != CM_PROB_DISABLED).then_some(problem.0)
+}
+
+/// Why 熄屏, 超级屏 and sessions without a monitor won't work on this PC, as far as can be told
+/// without trying (also without administrator rights).
+pub fn problem() -> Option<String> {
+    unsafe {
+        let (_set, found) = find().ok()?;
+        missing(&found).or_else(|| {
+            let code = problem_code(found.ours.as_ref()?)?;
+            Some(format!("虚拟显示器驱动有问题（设备管理器里的代码 {code}）"))
+        })
     }
 }
 
@@ -338,7 +383,7 @@ pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
         SetupCopyOEMInfW(PCWSTR(inf_w.as_ptr()), PCWSTR::null(), SPOST_PATH, SP_COPY_STYLE(0), Some(&mut oem), None, Some(&mut comp))
             .context("把虚拟显示器驱动放进驱动库（没有信任它的发布者？）")?;
         if !comp.is_null() {
-            remember_inf(Some(&comp.to_string().unwrap_or_default()));
+            remember(VDD_INF, Some(&comp.to_string().unwrap_or_default()));
         }
         let (set, found) = find()?;
         let created = found.ours.is_none();
@@ -402,12 +447,13 @@ pub fn uninstall(previous: Option<&Path>) {
         }
         let foreign = find().map(|(_, f)| f.foreign).unwrap_or(true);
         if !foreign {
-            if let Some(inf) = remembered_inf() {
+            if let Some(inf) = remembered(VDD_INF) {
                 let _ = SetupUninstallOEMInfW(PCWSTR(wide(&inf).as_ptr()), 0, None);
             }
         }
     }
-    remember_inf(None);
+    remember(VDD_INF, None);
+    remember(VDD_ERROR, None);
     if read_vddpath().is_some_and(|p| same_dir(&p, &dir()) || previous.is_some_and(|o| same_dir(&p, o))) {
         let _ = set_vddpath(None);
     }
@@ -525,10 +571,11 @@ pub fn acquire(spec: Spec) -> Result<Hold> {
     st.gen += 1;
     unsafe {
         let (set, found) = find()?;
-        if found.foreign {
-            bail!("这台电脑装的 Virtual Display Driver 是别的程序的");
+        if let Some(why) = missing(&found) {
+            let fix = !found.foreign && super::service::state().is_some();
+            bail!("{why}{}", if fix { "；在那台电脑的 uulan「本机」页点「重新安装」" } else { "" });
         }
-        let d = found.ours.ok_or_else(|| anyhow!("没有装虚拟显示器驱动（用安装程序安装系统服务时会装上）"))?;
+        let d = found.ours.ok_or_else(|| anyhow!("虚拟显示器驱动没有装上"))?;
         let on = enabled(&d);
         if on && (st.users > 0 || st.shown == Some(spec)) {
             st.users += 1;
@@ -551,8 +598,9 @@ pub fn acquire(spec: Spec) -> Result<Hold> {
             break m;
         }
         if Instant::now() >= end {
+            let code = unsafe { find().ok().and_then(|(_set, f)| problem_code(f.ours.as_ref()?)) };
             hold.release_now();
-            bail!("虚拟显示器 10 秒内没有出现");
+            bail!("虚拟显示器 10 秒内没有出现{}", code.map_or(String::new(), |c| format!("，设备管理器里的代码 {c}")));
         }
         std::thread::sleep(Duration::from_millis(200));
     };

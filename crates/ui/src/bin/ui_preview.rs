@@ -233,6 +233,26 @@ fn main() {
     let warned = cx.update(|cx| state.read(cx).host_warning().is_some());
     assert!(warned, "no host warning without the system service");
 
+    // With the service, but its virtual monitor's driver could not be installed.
+    WINDOWS_NO_MONITOR.store(true, std::sync::atomic::Ordering::Relaxed);
+    for (appearance, mode) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
+        cx.update(|cx| uulan_ui::theme_apply(appearance, cx));
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.cfg.ui.appearance = appearance;
+                s.page = Page::Host;
+                s.refresh_permissions();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        let img = cx.capture_screenshot(handle).expect("offscreen rendering");
+        let path = format!("{out}/ui-host-no-monitor-{mode}.png");
+        img.save(&path).expect("save png");
+        println!("{path}");
+    }
+
     // Regression: "打开 uulan" from the tray / menu bar after the window was closed (or
     // when started with --background) used to build the window inside an AppState update and
     // panic ("cannot read AppState while it is already being updated").
@@ -249,6 +269,8 @@ fn main() {
 struct FakeHost;
 /// The fake host is a Windows one without the system service, not run as administrator.
 static WINDOWS_NO_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A Windows one with the system service, but without the virtual monitor's driver.
+static WINDOWS_NO_MONITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl uulan_ui::HostBackend for FakeHost {
     fn start(&self, _: u16, _: &str, _: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
         Ok(())
@@ -257,12 +279,34 @@ impl uulan_ui::HostBackend for FakeHost {
     fn disconnect(&self) {}
     fn set_password(&self, _: &str) {}
     fn permissions(&self) -> Vec<uulan_ui::Permission> {
+        if WINDOWS_NO_MONITOR.load(std::sync::atomic::Ordering::Relaxed) {
+            return vec![
+                uulan_ui::Permission {
+                    name: "锁屏和 UAC 弹窗（系统服务）",
+                    granted: true,
+                    required: false,
+                    hint: "".into(),
+                    action: "安装服务",
+                    done: "已安装",
+                    warning: None,
+                },
+                uulan_ui::Permission {
+                    name: "熄屏、超级屏和没接显示器时（虚拟显示器）",
+                    granted: false,
+                    required: false,
+                    hint: "用不了：电脑上已经有别的程序装的 Virtual Display Driver，uulan 不去动它；要用的话先卸载那一个，再重新安装".into(),
+                    action: "重新安装",
+                    done: "已安装",
+                    warning: None,
+                },
+            ];
+        }
         if WINDOWS_NO_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
             return vec![uulan_ui::Permission {
                 name: "锁屏和 UAC 弹窗（系统服务）",
                 granted: false,
                 required: false,
-                hint: "未安装：管理员窗口在前台时对方操作不了；锁屏、登录界面和 UAC 授权弹窗出现时，对方看不到也操作不了",
+                hint: "未安装：管理员窗口在前台时对方操作不了；锁屏、登录界面和 UAC 授权弹窗出现时，对方看不到也操作不了".into(),
                 action: "安装服务",
                 done: "已安装",
                 warning: Some(uulan_ui::PermissionWarning {
@@ -279,7 +323,7 @@ impl uulan_ui::HostBackend for FakeHost {
                 name: "屏幕录制",
                 granted: true,
                 required: true,
-                hint: "未允许：对方看不到这台 Mac 的画面",
+                hint: "未允许：对方看不到这台 Mac 的画面".into(),
                 action: "打开系统设置",
                 done: "已允许",
                 warning: None,
@@ -288,7 +332,7 @@ impl uulan_ui::HostBackend for FakeHost {
                 name: "辅助功能",
                 granted: false,
                 required: true,
-                hint: "未允许：对方的键盘和鼠标操作无效",
+                hint: "未允许：对方的键盘和鼠标操作无效".into(),
                 action: "打开系统设置",
                 done: "已允许",
                 warning: None,

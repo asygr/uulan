@@ -28,7 +28,7 @@ final class SuperScreen {
             Real(id: $0, master: CGDisplayMirrorsDisplay($0), origin: CGDisplayBounds($0).origin, mode: CGDisplayCopyDisplayMode($0))
         }
         guard !reals.isEmpty else { throw HostError.capture("no real display to gather windows from") }
-        guard let made = VirtualScreen.make(spec) else { throw HostError.capture("the virtual display could not be made") }
+        guard let made = VirtualScreen.make(spec) else { throw HostError.capture("macOS 没有建出这块虚拟显示器") }
         screen = made
         id = made.id
         let (virt, all) = (made.id, reals)
@@ -41,7 +41,7 @@ final class SuperScreen {
         }
         guard gathered else {
             end()
-            throw HostError.capture("the displays could not mirror the virtual one (\(st.rawValue))")
+            throw HostError.capture("实体显示器没法镜像虚拟显示器（\(st.rawValue)）")
         }
         log("super screen: \(made.spec) on display \(virt), mirrored by \(reals.map { "\($0.id)" }.joined(separator: ", "))")
     }

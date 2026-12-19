@@ -195,7 +195,7 @@ impl Privacy for FakePrivacy {
     }
     fn set_image(&mut self, _: Option<Vec<u8>>) {}
     fn displays_off(&mut self, _: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
-        anyhow::bail!("not here")
+        anyhow::bail!("没有虚拟显示器")
     }
     fn displays_on(&mut self) {}
 }
@@ -293,17 +293,18 @@ fn viewer_and_engine_over_loopback() {
     client.input.set_visible(false);
     wait_for("hidden rate", || seen.lock().unwrap().rates.iter().any(|r| r.0 == HIDDEN_FPS));
 
-    // Privacy screen: cover up, then down.
-    client.input.privacy(PRIVACY_MODE_COVER, None);
-    let mut states = Vec::new();
-    let t = Instant::now();
-    while states.len() < 1 && t.elapsed() < Duration::from_secs(5) {
-        if let Ok(Event::Privacy(p)) = client.events.recv_timeout(Duration::from_millis(100)) {
-            states.push(p);
+    // Privacy screen: cover up, dark displays (which this host has not: it says why), then down.
+    for (mode, why) in [(PRIVACY_MODE_COVER, ""), (PRIVACY_MODE_DISPLAYS_OFF, "没有虚拟显示器")] {
+        client.input.privacy(mode, None);
+        let mut answer = None;
+        let t = Instant::now();
+        while answer.is_none() && t.elapsed() < Duration::from_secs(5) {
+            if let Ok(Event::Privacy(state, why)) = client.events.recv_timeout(Duration::from_millis(100)) {
+                answer = Some((state, why));
+            }
         }
+        assert_eq!(answer, Some((PRIVACY_ON, why.to_string())));
     }
-    assert_eq!(states, [PRIVACY_ON]);
-    client.input.privacy(PRIVACY_MODE_DISPLAYS_OFF, None);
     client.input.privacy(PRIVACY_MODE_OFF, None);
     wait_for("cover down", || seen.lock().unwrap().privacy.contains(&"uncover"));
 

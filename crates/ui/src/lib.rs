@@ -73,7 +73,7 @@ pub struct Permission {
     /// Windows' system service is optional (only for the lock screen and UAC prompts).
     pub required: bool,
     /// Shown while not granted: what doesn't work without it.
-    pub hint: &'static str,
+    pub hint: std::borrow::Cow<'static, str>,
     /// The button that fixes it ("打开系统设置").
     pub action: &'static str,
     /// Shown once granted ("已允许").

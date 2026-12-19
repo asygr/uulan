@@ -94,8 +94,8 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                         eprintln!("stream targets rev={revision} reason={reason} fps={fps} kbps={kbps}");
                     }
                 }
-                Event::Privacy(s) => {
-                    eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host)")
+                Event::Privacy(s, why) => {
+                    eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host) {why}")
                 }
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
                 Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),

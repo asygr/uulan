@@ -345,8 +345,10 @@ pub fn install() -> Result<()> {
         // The virtual monitor for when this PC has none (vdisplay.rs): not having it is no reason
         // to fail the service.
         let old_vdd = previous.as_deref().and_then(Path::parent).map(|d| d.join("vdd"));
-        if let Err(e) = super::vdisplay::install(&me.parent().unwrap().join("vdd"), old_vdd.as_deref()) {
-            crate::setup::log_line(true, &format!("虚拟显示器没有装上（没有显示器时就连不上）：{e:#}"));
+        let vdd = super::vdisplay::install(&me.parent().unwrap().join("vdd"), old_vdd.as_deref());
+        super::vdisplay::remember_install(&vdd);
+        if let Err(e) = vdd {
+            crate::setup::log_line(true, &format!("虚拟显示器没有装上（熄屏、超级屏用不了，没有显示器时连不上）：{e:#}"));
         }
         StartServiceW(svc.0, None).context("无法启动服务")?;
         if !wait_for(&svc, SERVICE_RUNNING, Duration::from_secs(10)) {

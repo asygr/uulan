@@ -970,15 +970,15 @@ impl Ui {
                         self.clear_notice();
                     }
                 }
-                Event::Privacy(state) => {
+                Event::Privacy(state, why) => {
                     let mut p = self.privacy.get();
-                    let (note, resend) = p.on_state(state);
+                    let (note, resend) = p.on_state(state, &why);
                     self.privacy.set(p);
                     if let (Some(mode), Some(i)) = (resend, self.input()) {
                         i.privacy(mode, p.screen);
                     }
                     if let Some(n) = note {
-                        self.set_notice(n);
+                        self.set_notice(&n);
                     }
                 }
                 Event::Notice(text) => self.set_notice(&text),

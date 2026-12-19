@@ -128,8 +128,9 @@ pub enum Event {
     },
     /// The host is about to close the session on purpose (BYE_* reason).
     Bye(u8),
-    /// Privacy screen state on the host (PRIVACY_*).
-    Privacy(u8),
+    /// Privacy screen state on the host (PRIVACY_*), and why it is the cover when the displays were
+    /// to go dark (may be empty).
+    Privacy(u8, String),
     /// The host shows its lock screen / a UAC prompt and can't capture it (T_SECURE_DESKTOP).
     SecureDesktop(bool),
     /// Windows drops the viewer's input on the host: the window in front (this exe) runs as
@@ -1257,7 +1258,7 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             }
             _ => None,
         },
-        T_PRIVACY => Some(Event::Privacy(r.u8()?)),
+        T_PRIVACY => Some(Event::Privacy(r.u8()?, String::from_utf8_lossy(r.rest()).into_owned())),
         T_SECURE_DESKTOP => Some(Event::SecureDesktop(r.u8()? != 0)),
         T_INPUT_BLOCKED => Some(Event::InputBlocked(match r.u8()? {
             0 => None,

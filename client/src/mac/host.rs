@@ -583,7 +583,7 @@ impl Privacy for MacPrivacy {
         if unsafe { ls_hs_privacy_dark(self.0, true) } {
             Ok(())
         } else {
-            anyhow::bail!("the displays did not go dark")
+            anyhow::bail!("显示器没有变黑")
         }
     }
 

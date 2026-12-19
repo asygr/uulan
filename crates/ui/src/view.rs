@@ -1235,7 +1235,7 @@ impl MainView {
                         }))
                         .into_any_element()
                 };
-                let desc = (!p.granted).then(|| SharedString::from(p.hint));
+                let desc = (!p.granted).then(|| SharedString::from(p.hint.to_string()));
                 g = g.child(setting_row(p.name, desc, state, i == 0 && !needs_perm && warning.is_none(), &theme));
             }
             #[cfg(target_os = "macos")]
