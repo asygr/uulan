@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Publishes or updates the rolling `nightly` GitHub pre-release for one build channel
 # (`desktop`, `android`, or `ios`), leaving the other channels' assets and table rows intact.
+# Assets of the channel that are not among the given ones are removed.
 #
 # Usage:
 #   tools/publish-nightly.sh <desktop|android|ios> <asset1> [asset2 ...]
@@ -80,7 +81,8 @@ if [[ $# -eq 0 ]]; then
 fi
 
 case $channel in
-  desktop|android|ios) ;;
+  desktop) own='uulan-(macos|windows)-' ;;
+  android|ios) own="uulan-$channel-" ;;
   *) echo "error: unknown channel '$channel' (expected desktop, android, or ios)" >&2; exit 1 ;;
 esac
 
@@ -153,6 +155,19 @@ done
 if [[ $uploaded -ne 1 ]]; then
   echo "error: failed to upload nightly assets for $channel" >&2
   exit 1
+fi
+
+# What this channel published before and no longer does (the desktop's portable exe and Mac zip):
+# an upload alone would leave it there for good, at its old build.
+if names=$(gh release view nightly --repo "$repo" --json assets --jq '.assets[].name'); then
+  while IFS= read -r name; do
+    [[ $name =~ ^$own ]] || continue
+    printf '%s\n' "${staged_names[@]}" | grep -Fxq -- "$name" && continue
+    echo "removing $name: no longer published"
+    gh release delete-asset nightly "$name" --repo "$repo" --yes || echo "warning: can't remove $name" >&2
+  done <<<"$names"
+else
+  echo "warning: can't list the nightly assets, old ones stay" >&2
 fi
 
 # Update only this channel's row in the release body, retrying if another workflow updated
