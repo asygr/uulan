@@ -55,11 +55,16 @@ pub fn window_size(native: (u32, u32), base: (u32, u32), viewport: Option<(u32, 
     (w.min(base.0), h.min(base.1))
 }
 
-/// The controller's bitrate is for the full session size; a smaller stream needs less
-/// (sqrt: smaller pictures get more bits per pixel, so text stays crisp).
+/// The controller's bitrate is for the full session size; a smaller stream needs less: by its
+/// pixels down to 2560×1440, below that by the square root (smaller pictures get more bits per
+/// pixel, so text stays crisp), at least half of what 2560×1440 gets. So a window of some size takes
+/// the same whether the display behind it is 2K or 4K.
 pub fn effective_kbps(kbps: u32, base: (u32, u32), cur: (u32, u32)) -> u32 {
-    let ratio = (cur.0 as f64 * cur.1 as f64) / (base.0 as f64 * base.1 as f64).max(1.0);
-    ((kbps as f64 * ratio.sqrt().clamp(0.5, 1.0)) as u32).max(2_000)
+    let area = |s: (u32, u32)| (s.0 as f64 * s.1 as f64).max(1.0);
+    let (base, cur) = (area(base), area(cur));
+    let knee = base.min(2560.0 * 1440.0);
+    let ratio = (cur.min(knee) / knee).sqrt().max(0.5) * cur.clamp(knee, base) / base;
+    ((kbps as f64 * ratio) as u32).max(2_000)
 }
 
 /// The kbps for a minimized viewer: the frame rate drops to HIDDEN_FPS and the bitrate with it.
@@ -194,6 +199,15 @@ mod tests {
         assert!(w * h <= 1920 * 1080 && w.abs_diff(h * 16 / 10) <= 2, "{w}x{h}");
         assert_eq!(effective_kbps(100_000, (2560, 1440), (1280, 720)), 50_000);
         assert_eq!(hidden_kbps(60_000, 60), 10_000);
+        // 超清 120 fps: a window of one size takes the same on a 2K and on a 4K display.
+        let (qhd, uhd) = (((2560, 1440), 66_355), ((3840, 2160), 149_299));
+        for (window, mbps) in [((2560, 1440), 66), ((1920, 1080), 49), ((1600, 900), 41), ((1280, 720), 33), ((640, 360), 33)] {
+            for (base, kbps) in [qhd, uhd] {
+                assert_eq!(effective_kbps(kbps, base, window) / 1000, mbps, "{window:?} of {base:?}");
+            }
+        }
+        assert_eq!(effective_kbps(149_299, (3840, 2160), (3840, 2160)), 149_299);
+        assert_eq!(effective_kbps(149_299, (3840, 2160), (3200, 1800)) / 1000, 103);
     }
 
     #[test]
