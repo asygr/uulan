@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uulan_core::files::{self, ClipFiles, Dir};
-use uulan_core::proto::{self, DisplayInfo};
+use uulan_core::proto::{self, DisplayInfo, ScrollKind};
 use uulan_core::work::Work;
 use uulan_host_core::regions::pace::{Admission, Motion, Pacer, Refine, Refiner};
 use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
@@ -462,8 +462,8 @@ impl Input for MacInput {
     fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool) {
         unsafe { ls_hs_button(self.0, button, down, x, y, at_current) };
     }
-    fn scroll(&self, dx: i16, dy: i16, precise: bool) {
-        unsafe { ls_hs_scroll(self.0, dx, dy, precise) };
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        unsafe { ls_hs_scroll(self.0, dx, dy, kind.precise()) };
     }
     fn mouse_move(&self, x: u16, y: u16) {
         unsafe { ls_hs_move(self.0, x, y) };

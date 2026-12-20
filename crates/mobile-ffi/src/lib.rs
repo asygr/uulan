@@ -29,7 +29,7 @@ use uulan_core::config::{self, Config, Settings};
 use uulan_core::discovery;
 use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, Transfers};
 use uulan_core::net::{self, AudioQueue, Closer, Event, Frame, FrameSinkSlot, InputSender, Params, SessionInfo, Stats};
-use uulan_core::proto::DEFAULT_PORT;
+use uulan_core::proto::{ScrollKind, DEFAULT_PORT};
 use uulan_core::session_ui;
 
 pub(crate) const EV_CURSOR_SHAPE: u32 = 1;
@@ -671,9 +671,9 @@ pub unsafe extern "C" fn uulan_net_mouse_button(h: *const NetSession, button: u8
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn uulan_net_scroll(h: *const NetSession, dx: i16, dy: i16, precise: bool) {
+pub unsafe extern "C" fn uulan_net_scroll(h: *const NetSession, dx: i16, dy: i16, flags: u8) {
     if !h.is_null() {
-        (*h).input.scroll(dx, dy, precise);
+        (*h).input.scroll(dx, dy, ScrollKind::from_flags(flags));
     }
 }
 

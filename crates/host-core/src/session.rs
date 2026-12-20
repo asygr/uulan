@@ -452,11 +452,12 @@ impl Session {
                 if let (Some(dx), Some(dy), Some(i)) = (r.u16(), r.u16(), input()) {
                     // Viewers before the flag: a wheel sends whole notches (120), a trackpad or a
                     // finger drag anything in between.
-                    let precise = match r.u8() {
-                        Some(f) => f & SCROLL_F_PRECISE != 0,
-                        None => dx as i16 % 120 != 0 || dy as i16 % 120 != 0,
+                    let kind = match r.u8() {
+                        Some(f) => ScrollKind::from_flags(f),
+                        None if dx as i16 % 120 != 0 || dy as i16 % 120 != 0 => ScrollKind::Fingers,
+                        None => ScrollKind::Wheel,
                     };
-                    i.scroll(dx as i16, dy as i16, precise);
+                    i.scroll(dx as i16, dy as i16, kind);
                 }
             }
             T_RELEASE_ALL => {
@@ -1394,9 +1395,9 @@ impl Input for Watched {
         self.input.button(button, down, x, y, at_current);
     }
 
-    fn scroll(&self, dx: i16, dy: i16, precise: bool) {
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
         self.motion.scrolled(dx, dy, now_us());
-        self.input.scroll(dx, dy, precise);
+        self.input.scroll(dx, dy, kind);
     }
 
     fn mouse_move(&self, x: u16, y: u16) {

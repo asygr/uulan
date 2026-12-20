@@ -26,6 +26,7 @@ use crate::{
     NetSession,
 };
 use uulan_core::files::ClipFiles;
+use uulan_core::proto::ScrollKind;
 use uulan_core::session_ui;
 
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
@@ -459,7 +460,8 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netScroll(
     let keep = session(handle);
     let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
     if !ptr.is_null() {
-        (*ptr).input.scroll(dx as i16, dy as i16, precise != 0);
+        let kind = if precise != 0 { ScrollKind::Fingers } else { ScrollKind::Wheel };
+        (*ptr).input.scroll(dx as i16, dy as i16, kind);
     }
 }
 

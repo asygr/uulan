@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use crate::config::Settings;
 use crate::net::{Client, Closer, Event, InputSender, SessionInfo, Stats};
 use crate::session::{bye_message, SessionCtl, SessionRequest};
+use uulan_core::proto::ScrollKind;
 use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
@@ -598,6 +599,15 @@ impl Drop for Handle {
             }
             let _ = self.cleanup();
         }
+    }
+}
+
+/// A precision touchpad, or a wheel some tool smooths, sends anything but whole notches.
+fn scroll_kind(delta: i16) -> ScrollKind {
+    if delta % 120 != 0 {
+        ScrollKind::Fingers
+    } else {
+        ScrollKind::Wheel
     }
 }
 
@@ -2356,7 +2366,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if ui.cursor_inside() {
                 if let Some(i) = ui.input() {
                     let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    i.scroll(0, d, d % 120 != 0);
+                    i.scroll(0, d, scroll_kind(d));
                 }
             }
             LRESULT(0)
@@ -2365,7 +2375,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if ui.cursor_inside() {
                 if let Some(i) = ui.input() {
                     let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    i.scroll(d, 0, d % 120 != 0);
+                    i.scroll(d, 0, scroll_kind(d));
                 }
             }
             LRESULT(0)

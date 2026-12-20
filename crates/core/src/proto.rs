@@ -22,6 +22,42 @@ pub const T_SCROLL: u8 = 0x05;
 /// Continuous scrolling (trackpad, touch, a wheel already smoothed on the viewer): the host
 /// passes it on as it is instead of letting a smoothing tool there (Mos) smooth it again.
 pub const SCROLL_F_PRECISE: u8 = 1 << 0;
+/// With PRECISE: the fingers have left the trackpad, this is what it coasts on with.
+pub const SCROLL_F_COASTING: u8 = 1 << 1;
+
+/// What a scroll comes from ([`T_SCROLL`]'s flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollKind {
+    /// A mouse wheel: whole notches.
+    Wheel,
+    /// Fingers on a trackpad or a touch screen, or a wheel already smoothed on the viewer.
+    Fingers,
+    /// The trackpad coasting on after the fingers.
+    Coasting,
+}
+
+impl ScrollKind {
+    pub fn flags(self) -> u8 {
+        match self {
+            ScrollKind::Wheel => 0,
+            ScrollKind::Fingers => SCROLL_F_PRECISE,
+            ScrollKind::Coasting => SCROLL_F_PRECISE | SCROLL_F_COASTING,
+        }
+    }
+
+    pub fn from_flags(f: u8) -> Self {
+        match (f & SCROLL_F_PRECISE != 0, f & SCROLL_F_COASTING != 0) {
+            (false, _) => ScrollKind::Wheel,
+            (true, false) => ScrollKind::Fingers,
+            (true, true) => ScrollKind::Coasting,
+        }
+    }
+
+    /// Continuous scrolling, not wheel notches.
+    pub fn precise(self) -> bool {
+        self != ScrollKind::Wheel
+    }
+}
 pub const T_REQUEST_KEYFRAME: u8 = 0x06;
 pub const T_CURSOR_SHAPE: u8 = 0x07;
 pub const T_CURSOR_SET: u8 = 0x08;

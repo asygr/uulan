@@ -260,8 +260,8 @@ impl Input for WinInput {
     fn button(&self, b: u8, down: bool, x: u16, y: u16, at_current: bool) {
         self.0.button(b, down, x, y, at_current);
     }
-    fn scroll(&self, dx: i16, dy: i16, _precise: bool) {
-        self.0.scroll(dx, dy);
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        self.0.scroll(dx, dy, kind);
     }
     fn mouse_move(&self, x: u16, y: u16) {
         self.0.mouse_move(x, y);

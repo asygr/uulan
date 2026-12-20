@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use uulan_core::files::{Browse, FileLink};
-use uulan_core::proto::DisplayInfo;
+use uulan_core::proto::{DisplayInfo, ScrollKind};
 
 pub use crate::session::{FrameOut, SessionLink};
 
@@ -214,9 +214,8 @@ pub trait Input: Send + Sync {
     fn key(&self, scancode: u16, down: bool, repeat: bool);
     /// `at_current`: press where the pointer is (x, y ignored).
     fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool);
-    /// 1/120 notch units. `precise`: continuous scrolling from a trackpad or touch screen (or a
-    /// wheel the viewer already smoothed), not wheel notches.
-    fn scroll(&self, dx: i16, dy: i16, precise: bool);
+    /// 1/120 notch units.
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind);
     /// Stream pixels.
     fn mouse_move(&self, x: u16, y: u16);
     fn mouse_rel(&self, dx: i16, dy: i16);

@@ -13,6 +13,7 @@
 //! - [`stream`]: stream size from the display, the request, the viewer's window.
 //! - [`session`]: one viewer: dispatch, the 500 ms control loop, privacy screen, clipboard, files.
 //! - [`server`]: listening, discovery, one session at a time.
+//! - [`wheel`]: whole wheel notches out of trackpad steps, for programs that count them.
 //! - [`telemetry_log`]: the JSONL log of every interval and change (for tuning and the self-test).
 
 pub mod adapt;
@@ -28,6 +29,7 @@ pub mod stream;
 pub mod telemetry;
 pub mod telemetry_log;
 pub mod udp;
+pub mod wheel;
 
 pub use platform::*;
 pub use server::{Options, Server, Status};

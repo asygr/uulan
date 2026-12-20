@@ -19,6 +19,9 @@ public enum P {
     public static let key: UInt8 = 0x03
     public static let mouseButton: UInt8 = 0x04
     public static let scroll: UInt8 = 0x05
+    /// Scroll flags: continuous (trackpad, touch); and coasting on after the fingers.
+    public static let scrollPrecise: UInt8 = 1 << 0
+    public static let scrollCoasting: UInt8 = 1 << 1
     public static let requestKeyframe: UInt8 = 0x06
     public static let cursorShape: UInt8 = 0x07
     public static let cursorSet: UInt8 = 0x08

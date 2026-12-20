@@ -246,7 +246,7 @@ public struct UulanViewerFFI {
     public var mouseMove: (_ handle: OpaquePointer, _ x: UInt16, _ y: UInt16) -> Void
     public var mouseRelative: (_ handle: OpaquePointer, _ dx: Int32, _ dy: Int32) -> Void
     public var mouseButton: (_ handle: OpaquePointer, _ button: UInt8, _ down: Bool, _ x: UInt16, _ y: UInt16, _ atCurrent: Bool) -> Void
-    public var scroll: (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16, _ precise: Bool) -> Void
+    public var scroll: (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16, _ flags: UInt8) -> Void
     public var releaseAll: (_ handle: OpaquePointer) -> Void
     public var clipboard: (_ handle: OpaquePointer, _ text: String) -> Void
     public var clipboardFiles: (_ handle: OpaquePointer, _ clipJson: String) -> Void
@@ -292,7 +292,7 @@ public struct UulanViewerFFI {
         mouseMove: @escaping (_ handle: OpaquePointer, _ x: UInt16, _ y: UInt16) -> Void,
         mouseRelative: @escaping (_ handle: OpaquePointer, _ dx: Int32, _ dy: Int32) -> Void,
         mouseButton: @escaping (_ handle: OpaquePointer, _ button: UInt8, _ down: Bool, _ x: UInt16, _ y: UInt16, _ atCurrent: Bool) -> Void,
-        scroll: @escaping (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16, _ precise: Bool) -> Void,
+        scroll: @escaping (_ handle: OpaquePointer, _ dx: Int16, _ dy: Int16, _ flags: UInt8) -> Void,
         releaseAll: @escaping (_ handle: OpaquePointer) -> Void,
         clipboard: @escaping (_ handle: OpaquePointer, _ text: String) -> Void,
         clipboardFiles: @escaping (_ handle: OpaquePointer, _ clipJson: String) -> Void,
@@ -380,7 +380,7 @@ public struct UulanViewerFFI {
             mouseMove: { h, x, y in uulan_net_mouse_move(h, x, y) },
             mouseRelative: { h, dx, dy in uulan_net_mouse_relative(h, dx, dy) },
             mouseButton: { h, b, down, x, y, atCurrent in uulan_net_mouse_button(h, b, down, x, y, atCurrent) },
-            scroll: { h, dx, dy, precise in uulan_net_scroll(h, dx, dy, precise) },
+            scroll: { h, dx, dy, flags in uulan_net_scroll(h, dx, dy, flags) },
             releaseAll: { h in uulan_net_release_all(h) },
             clipboard: { h, text in uulan_net_clipboard(h, text) },
             clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },
@@ -733,7 +733,10 @@ public final class ViewerSession {
 
     /// 1/120 notch units; dy > 0 scrolls up, dx > 0 scrolls right. `precise`: continuous
     /// scrolling (trackpad, touch), which the host passes on without smoothing it again.
-    public func scroll(dx: Int16, dy: Int16, precise: Bool) { ffi.scroll(h, dx, dy, precise) }
+    /// `coasting`: what a trackpad goes on with after the fingers have left it.
+    public func scroll(dx: Int16, dy: Int16, precise: Bool, coasting: Bool = false) {
+        ffi.scroll(h, dx, dy, precise ? (coasting ? P.scrollPrecise | P.scrollCoasting : P.scrollPrecise) : 0)
+    }
 
     public func releaseAll() { ffi.releaseAll(h) }
 
