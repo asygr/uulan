@@ -255,11 +255,11 @@ mod tests {
         assert!(kbps <= a.ctrl.starved_kbps(), "{kbps}");
     }
 
-    /// A 4K session on a link that carries it easily, but loses the tails of big pictures from 30 s
+    /// A session on a link that carries it easily, but loses the tails of big pictures from 30 s
     /// for 12 s (which turns the pacing down to 100 Mbit/s) and then for a second every `again` s:
     /// seconds at a lower resolution.
-    fn over_bursty_link(ask: u32, fps: u32, again: u64) -> usize {
-        let mut a = Adaptation::new(AdaptiveController::new(3840, 2160, fps, fps, ask, 0), PaceController::default(), true);
+    fn over_bursty_link((w, h): (u32, u32), ask: u32, fps: u32, again: u64) -> usize {
+        let mut a = Adaptation::new(AdaptiveController::new(w, h, fps, fps, ask, 0), PaceController::default(), true);
         let mut rng = 0x2545_F491_4F6C_DD1Du64;
         let mut rand = move || {
             rng ^= rng << 13;
@@ -308,10 +308,11 @@ mod tests {
 
     #[test]
     fn slow_pacing_on_a_clean_link_keeps_the_resolution() {
-        // "Ultra" at 60 and 120 fps, 15 minutes (before: 30 to 250 s of them at 0.75 or 0.5).
-        for (ask, fps) in [(74_649, 60), (149_299, 120)] {
+        // "Ultra" at 60 and 120 fps, and 1080p90 at 80 Mbit/s, 15 minutes (before: 30 to 250 s of
+        // them at 0.75 or 0.5).
+        for (size, ask, fps) in [((3840, 2160), 74_649, 60), ((3840, 2160), 149_299, 120), ((1920, 1080), 80_000, 90)] {
             for again in [20, 40, 10_000] {
-                assert_eq!(over_bursty_link(ask, fps, again), 0, "{ask} kbit/s at {fps} fps, again every {again} s");
+                assert_eq!(over_bursty_link(size, ask, fps, again), 0, "{size:?}, {ask} kbit/s at {fps} fps, again every {again} s");
             }
         }
     }
