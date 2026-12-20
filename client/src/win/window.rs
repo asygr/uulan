@@ -2292,6 +2292,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(i) = ui.input() {
                     i.set_visible(!minimized);
                 }
+                // A size from right before it was minimized, or a connection since, went unreported.
+                SetTimer(hwnd, 3, 400, None);
             }
             if !minimized {
                 ui.layout();
