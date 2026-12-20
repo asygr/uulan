@@ -252,6 +252,9 @@ pub const U_HEARTBEAT: u8 = 0x16;
 pub const U_MOUSE_REL: u8 = 0x17;
 pub const U_AUDIO: u8 = 0x18;
 pub const U_TELEMETRY: u8 = 0x19;
+/// Client -> host: the sequence numbers (u32 each) of sound packets that didn't arrive. Older hosts
+/// ignore it.
+pub const U_AUDIO_NACK: u8 = 0x1A;
 
 // LAN discovery (UDP, control port + 2)
 pub const D_REQUEST: u8 = 0x30;

@@ -123,7 +123,8 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | 0x15 Pong | H→C | 协商 `F_TELEMETRY` 时为 24 字节：`u64 client_us, u64 host_recv_us, u64 host_send_us`（收包后立即记 `host_recv_us`，非阻塞 `sendto` 前记 `host_send_us`）；否则向后兼容 16 字节：`u64 client_us, u64 host_us` |
 | 0x16 Heartbeat | H→C | u32 last_frame_id：每帧最后一个分片发出后立刻发一次（表示这一帧已全部发出），静止时约每 20ms 再发一次 |
 | 0x17 MouseRelative | C→H | u32 seq, i16 dx, i16 dy（游戏模式的原始鼠标位移，不按 seq 丢弃） |
-| 0x18 Audio | H→C | u32 seq, u64 capture_us, u32 sample_rate, u8 channels, u16 frames, 之后是 s16le 交错 PCM；目前固定 48 kHz 立体声，每包 240 帧（5 ms） |
+| 0x18 Audio | H→C | u32 seq, u64 capture_us, u32 sample_rate, u8 channels, u16 frames, 之后是 s16le 交错 PCM；目前固定 48 kHz 立体声，每包最多 256 帧（5.3 ms） |
+| 0x1A AudioNack | C→H | 没收到的声音包的 seq，每个 u32，到包尾为止。被控端留着最近 100 包，收到就再发一次；旧被控端忽略它 |
 | 0x19 Telemetry | C→H | 协商 `F_TELEMETRY` 时每 500ms 发送：schema 2 为 112 字节小端（schema 1 为 104 字节，被控端两种都接受）：见下表 |
 
 ### UDP `0x19` Telemetry 载荷（schema 2：112 字节小端）

@@ -134,7 +134,9 @@ public enum P {
     public static let maxMessage = 1 << 20
 
     public static let audioRate = 48_000
-    public static let audioChunkFrames = 240   // 5 ms
+    /// Most frames of sound in a packet (5.3 ms): a small-MTU path takes it, and it is half of what
+    /// Core Audio hands over at a time.
+    public static let audioChunkFrames = 256
 }
 
 public struct Writer {

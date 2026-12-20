@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+pub mod audio;
 pub mod clip_watch;
 pub mod config;
 pub mod keymap;

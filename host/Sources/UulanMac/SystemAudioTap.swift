@@ -84,7 +84,8 @@ private final class AudioRelay {
     private final class Block {
         var samples = [Float](repeating: 0, count: maxFrames * 2)
     }
-    private static let capacity = 4
+    /// 85 ms at the usual 512 frames a callback: what doesn't fit while the queue is held up is lost.
+    private static let capacity = 8
     private let blocks = (0..<capacity).map { _ in Block() }
     private let available = DispatchSemaphore(value: capacity)
     private var next = 0

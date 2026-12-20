@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 const VIDEO_HEADER: usize = 24;
 const HISTORY: usize = 32;
+/// Sound packets kept for the viewer to ask for again: about half a second.
+const SOUND_HISTORY: usize = 100;
 pub const DEFAULT_PACE_MBPS: u64 = 750;
 /// The Mac encoders hold new captures while more than this waits to be sent ([`Udp::backlog_us`];
 /// `VideoEncoder.backlogLimitUs` in Swift): a slow link gets the freshest capture once it drains.
@@ -58,10 +60,19 @@ struct VideoJob {
 #[derive(Default)]
 struct Queues {
     nacks: Vec<(u32, Vec<u16>, u32)>,
-    audio: Vec<(Vec<u8>, u32)>,
+    /// Packets with their sequence number, for this session.
+    audio: Vec<(u32, Vec<u8>, u32)>,
+    audio_nacks: Vec<(u32, u32)>,
     video: VecDeque<VideoJob>,
     gen: u64,
     wake: bool,
+}
+
+impl Queues {
+    /// Something to send before video.
+    fn has_high(&self) -> bool {
+        !self.nacks.is_empty() || !self.audio.is_empty() || !self.audio_nacks.is_empty()
+    }
 }
 
 /// Cumulative counters (for logs and tests).
@@ -274,6 +285,7 @@ impl Udp {
         let mut q = self.q.lock().unwrap();
         q.nacks.clear();
         q.audio.clear();
+        q.audio_nacks.clear();
         q.video.clear();
         q.gen += 1;
         q.wake = true;
@@ -308,7 +320,7 @@ impl Udp {
         self.cv.notify_one();
     }
 
-    /// Interleaved s16 PCM, sent ahead of video. Not retransmitted.
+    /// Interleaved s16 PCM, sent ahead of video, and again when the viewer asks (U_AUDIO_NACK).
     pub fn send_audio(&self, pcm: &[i16], channels: u8, rate: u32, capture_us: u64, token: u32) {
         if channels == 0 || token == 0 {
             return;
@@ -325,7 +337,7 @@ impl Udp {
             w.i16(v);
         }
         let mut q = self.q.lock().unwrap();
-        q.audio.push((w.0, token));
+        q.audio.push((seq, w.0, token));
         q.wake = true;
         self.cv.notify_one();
     }
@@ -408,6 +420,14 @@ impl Udp {
                 }
                 let mut q = self.q.lock().unwrap();
                 q.nacks.push((fid, idx, cur));
+                q.wake = true;
+                self.cv.notify_one();
+            }
+            U_AUDIO_NACK => {
+                let mut q = self.q.lock().unwrap();
+                while let Some(seq) = r.u32() {
+                    q.audio_nacks.push((seq, cur));
+                }
                 q.wake = true;
                 self.cv.notify_one();
             }
@@ -507,6 +527,8 @@ struct Sender {
     gen: u64,
     history: HashMap<u32, Rc<Entry>>,
     order: VecDeque<u32>,
+    /// The last sound packets, with their sequence numbers.
+    sound: VecDeque<(u32, Vec<u8>)>,
     last_frame_id: u32,
     last_send: Option<Instant>,
     pace_next: Option<Instant>,
@@ -521,6 +543,7 @@ impl Sender {
             gen: 0,
             history: HashMap::new(),
             order: VecDeque::new(),
+            sound: VecDeque::new(),
             last_frame_id: 0,
             last_send: None,
             pace_next: None,
@@ -539,11 +562,12 @@ impl Sender {
                     self.gen = q.gen;
                     self.history.clear();
                     self.order.clear();
+                    self.sound.clear();
                     self.last_frame_id = 0;
                     self.last_send = None;
                     self.pace_next = None;
                 }
-                has_high = !q.nacks.is_empty() || !q.audio.is_empty();
+                has_high = q.has_high();
                 if !has_high {
                     video = q.video.pop_front();
                 }
@@ -629,17 +653,26 @@ impl Sender {
     }
 
     fn drain_high(&mut self) {
-        let (nacks, audio) = {
+        let (nacks, audio, audio_nacks) = {
             let mut q = self.udp.q.lock().unwrap();
-            (std::mem::take(&mut q.nacks), std::mem::take(&mut q.audio))
+            (std::mem::take(&mut q.nacks), std::mem::take(&mut q.audio), std::mem::take(&mut q.audio_nacks))
         };
         let (Some(to), cur) = self.udp.target() else { return };
         if cur == 0 {
             return;
         }
-        for (pkt, tok) in &audio {
-            if *tok == cur {
+        for (seq, tok) in audio_nacks {
+            if let Some((_, pkt)) = self.sound.iter().find(|(s, _)| *s == seq && tok == cur) {
                 self.udp.send_raw(pkt, to);
+            }
+        }
+        for (seq, pkt, tok) in audio {
+            if tok == cur {
+                self.udp.send_raw(&pkt, to);
+                if self.sound.len() == SOUND_HISTORY {
+                    self.sound.pop_front();
+                }
+                self.sound.push_back((seq, pkt));
             }
         }
         let mut retrans = 0u64;
@@ -741,7 +774,7 @@ impl Sender {
                 if (i + 1) % 4 == 0 && i + 1 < count {
                     let has_high = {
                         let q = self.udp.q.lock().unwrap();
-                        !q.nacks.is_empty() || !q.audio.is_empty()
+                        q.has_high()
                     };
                     if has_high {
                         self.drain_high();
@@ -791,11 +824,9 @@ impl Sender {
 mod tests {
     use super::*;
 
-    /// A viewer on a full link asks for the same fragment again and again before the first copy
-    /// can have arrived: one copy per round trip.
-    #[test]
-    fn a_fragment_is_resent_once_per_round_trip() {
-        const TOKEN: u32 = 7;
+    const TOKEN: u32 = 7;
+
+    fn session() -> (Arc<Udp>, UdpSocket) {
         let udp = Udp::bind(0).unwrap();
         udp.start();
         let handlers = Handlers {
@@ -807,11 +838,58 @@ mod tests {
         udp.begin_session(TOKEN, Ipv4Addr::LOCALHOST, true, handlers);
         let viewer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         viewer.connect(("127.0.0.1", udp.port)).unwrap();
-        let send = |ty: u8, body: &[u8]| {
-            let mut w = Writer::with_capacity(8 + body.len());
-            w.udp_header(ty, 0, TOKEN);
-            viewer.send(&[&w.0[..], body].concat()).unwrap();
+        (udp, viewer)
+    }
+
+    fn send(viewer: &UdpSocket, ty: u8, body: &[u8]) {
+        let mut w = Writer::with_capacity(8 + body.len());
+        w.udp_header(ty, 0, TOKEN);
+        viewer.send(&[&w.0[..], body].concat()).unwrap();
+    }
+
+    fn hello(udp: &Udp, viewer: &UdpSocket) {
+        send(viewer, U_HELLO, &[]);
+        let t = Instant::now();
+        while udp.target().0.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "no hello");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn lost_sound_is_sent_again() {
+        let (udp, viewer) = session();
+        hello(&udp, &viewer);
+        viewer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let next = || {
+            let mut buf = [0u8; 2048];
+            loop {
+                let n = viewer.recv(&mut buf).expect("sound");
+                if buf[2] == U_AUDIO {
+                    return (u32::from_le_bytes(buf[8..12].try_into().unwrap()), buf[..n].to_vec());
+                }
+            }
         };
+        let sent: Vec<_> = (0..120i16)
+            .map(|i| {
+                udp.send_audio(&[i; 512], 2, 48_000, i as u64, TOKEN);
+                next()
+            })
+            .collect();
+        assert_eq!(sent.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), (1..=120).collect::<Vec<_>>());
+        // Too old, recent, never sent, the last one.
+        let ask: Vec<u8> = [1u32, 100, 500, 120].iter().flat_map(|s| s.to_le_bytes()).collect();
+        send(&viewer, U_AUDIO_NACK, &ask);
+        assert_eq!([next(), next()], [sent[99].clone(), sent[119].clone()]);
+        udp.close();
+    }
+
+    /// A viewer on a full link asks for the same fragment again and again before the first copy
+    /// can have arrived: one copy per round trip.
+    #[test]
+    fn a_fragment_is_resent_once_per_round_trip() {
+        let (udp, viewer) = session();
+        let send = |ty: u8, body: &[u8]| send(&viewer, ty, body);
         // Copies of the video packet that arrive within `ms`.
         let copies = |ms: u64| {
             let (end, mut n, mut buf) = (Instant::now() + Duration::from_millis(ms), 0, [0u8; 2048]);
@@ -832,12 +910,7 @@ mod tests {
             send(U_TELEMETRY, &b);
         };
 
-        send(U_HELLO, &[]);
-        let t = Instant::now();
-        while udp.target().0.is_none() {
-            assert!(t.elapsed() < Duration::from_secs(5), "no hello");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        hello(&udp, &viewer);
         udp.send_frame(vec![1; 500], VIDEO_F_KEY, now_us(), 0, 1, TOKEN);
         assert_eq!(copies(100), 1);
 

@@ -51,6 +51,18 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut keyframe_at: Vec<u64> = std::env::var("UULAN_TEST_KEYFRAME_AT")
         .map(|v| v.split(',').rev().filter_map(|s| s.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // Takes the sound like a player: 10 ms every 10 ms, as long as the session lasts.
+    let audio = std::sync::Arc::downgrade(&client.audio);
+    std::thread::spawn(move || {
+        let mut sink = [0i16; 960];
+        let mut due = Instant::now();
+        while let Some(audio) = audio.upgrade() {
+            audio.pop(&mut sink, 30);
+            drop(audio);
+            due += Duration::from_millis(10);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+    });
     let mut ended = None;
     loop {
         if o.seconds.is_some_and(|s| start.elapsed() >= Duration::from_secs(s)) {
@@ -261,18 +273,13 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 break;
             }
         }
-        // Drain audio like a player would (keeps the queue bounded and counts packets).
-        let mut sink = [0i16; 960];
-        while client.audio.queued_ms() > 20 {
-            client.audio.pop(&mut sink, 0);
-        }
         if last_print.elapsed() >= Duration::from_secs(1) {
             let dt = last_print.elapsed().as_secs_f64();
             last_print = Instant::now();
             let s = client.stats.take();
             let ap = client.audio.packets.load(Relaxed);
             let line = format!(
-                "{:5.1} fps  {:6.1} Mbit/s  采集→收齐 {:5.2} ms (max {:5.2})  rtt {:4.2} ms  重传 {} 丢帧 {} 关键帧请求 {}  音频包 {}/s 丢 {}",
+                "{:5.1} fps  {:6.1} Mbit/s  采集→收齐 {:5.2} ms (max {:5.2})  rtt {:4.2} ms  重传 {} 丢帧 {} 关键帧请求 {}  音频包 {}/s 丢 {} 断 {} 存 {} ms",
                 s.frames as f64 / dt,
                 s.bytes as f64 * 8.0 / dt / 1e6,
                 s.net_avg_ms,
@@ -283,6 +290,8 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 s.keyframe_requests,
                 ap - audio_last,
                 client.audio.lost.load(Relaxed),
+                client.audio.dropouts.load(Relaxed),
+                client.audio.queued_ms(),
             );
             audio_last = ap;
             match ctl {
