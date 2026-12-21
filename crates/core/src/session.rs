@@ -299,6 +299,8 @@ pub struct SessionEnd {
     pub display_id: u32,
     /// Host name reported by the host, if we got that far.
     pub host_name: Option<String>,
+    /// The host's device id (HelloAck; "" from a host older than it), if we got that far.
+    pub host_id: Option<String>,
     /// Display list reported by the host.
     pub displays: Vec<crate::proto::DisplayInfo>,
     /// OS_MAC / OS_WINDOWS reported by the host.

@@ -250,6 +250,8 @@ fn viewer_and_engine_over_loopback() {
     let client = net::connect("127.0.0.1", server.port(), &params("pw")).unwrap();
     assert_eq!((client.info.width, client.info.height), NATIVE);
     assert_eq!(client.info.host_os, OS_MAC);
+    // Known by its device id, not the address it has today.
+    assert_eq!(client.info.host_id, uulan_core::device::id());
     assert_eq!(client.info.caps, CAP_PRIVACY_COVER | CAP_SMALL_PACKETS | CAP_STREAM_RESIZE);
     assert!(client.info.telemetry && client.info.clipboard);
     client.signal_video_ready();
@@ -359,6 +361,8 @@ fn region_updates_and_full_chroma_are_agreed_on_together() {
             let full = chroma_444 && (granted || hevc);
             let i = &client.info;
             assert_eq!((i.hevc, i.regions, i.dual_atlas, i.chroma_444), (hevc, granted, granted, full), "{caps} {regions}");
+            // The device id comes after the stream trailer, with it or without.
+            assert_eq!(i.host_id, uulan_core::device::id());
         }
     }
 }

@@ -587,6 +587,7 @@ impl MacSession {
         }
 
         end.host_name = Some(host_name.clone());
+        end.host_id = Some(v["host_id"].as_str().unwrap_or("").to_string());
         end.host_os = Some(host_os);
         end.display_id = display_id;
         end.displays = displays.clone();
@@ -1009,6 +1010,7 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         settings: req.settings.clone(),
         display_id: req.display_id,
         host_name: None,
+        host_id: None,
         displays: Vec::new(),
         host_os: None,
         error: None,

@@ -77,6 +77,8 @@ pub struct SessionInfo {
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
     pub host_name: String,
+    /// The host's `device::id()` (HelloAck trailer; "": a host older than it).
+    pub host_id: String,
     /// OS_MAC / OS_WINDOWS (HelloAck trailer).
     pub host_os: u8,
     /// CAP_* bits (HelloAck trailer after the OS; `legacy_caps` for older hosts).
@@ -948,6 +950,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             display_id: 0,
             displays: Vec::new(),
             host_name: String::new(),
+            host_id: String::new(),
             host_os: OS_MAC,
             caps: 0,
             regions: false,
@@ -969,6 +972,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.host_os = r.u8().unwrap_or(OS_MAC);
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
             let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
+            info.host_id = r.str8().unwrap_or_default();
             use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
             let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
             info.regions = stream & needed == needed;

@@ -122,7 +122,8 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     println!("no uulan hosts found");
                 }
                 for f in found {
-                    println!("{}:{}  {}  (v{})", f.addr, f.port, f.name, f.version);
+                    let id = if f.id.is_empty() { "no device id" } else { f.id.as_str() };
+                    println!("{}:{}  {}  (v{}, {id})", f.addr, f.port, f.name, f.version);
                     for d in f.displays {
                         println!("    display {}  {}×{}{}  {}", d.id, d.width, d.height, if d.main { " main" } else { "" }, d.name);
                     }

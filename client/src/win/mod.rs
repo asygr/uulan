@@ -700,6 +700,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         settings: req.settings.clone(),
         display_id: req.display_id,
         host_name: None,
+        host_id: None,
         displays: Vec::new(),
         host_os: None,
         error: None,
@@ -733,6 +734,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         client.info.width, client.info.height, client.info.fps, client.info.bitrate_kbps, client.info.hevc, client.info.telemetry
     ));
     end.host_name = Some(client.info.host_name.clone());
+    end.host_id = Some(client.info.host_id.clone());
     end.displays = client.info.displays.clone();
     end.host_os = Some(client.info.host_os);
     end.display_id = client.info.display_id;

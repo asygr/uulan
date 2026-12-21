@@ -166,6 +166,8 @@ public struct ViewerInfo: Equatable, Sendable {
     public var displayId: UInt32 = 0
     public var displays: [RemoteDisplay] = []
     public var hostName = ""
+    /// The host's device id ("" from a host older than it).
+    public var hostId = ""
     public var hostOS: UInt8 = P.osMac
     /// What the host can do (CAP_* bits in crates/core/src/proto.rs; older hosts: by OS).
     public var caps: UInt32 = 0
@@ -637,6 +639,7 @@ public final class ViewerSession {
                           name: d["name"] as? String ?? "")
         }
         info.hostName = o["host_name"] as? String ?? ""
+        info.hostId = o["host_id"] as? String ?? ""
         info.hostOS = UInt8(truncatingIfNeeded: int("host_os"))
         info.caps = UInt32(truncatingIfNeeded: int("caps"))
         info.peerIP = o["peer_ip"] as? String ?? ""
