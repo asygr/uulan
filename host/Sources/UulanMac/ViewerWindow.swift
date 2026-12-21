@@ -1010,7 +1010,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         let off = !closed && NSApp.isActive && window.isKeyWindow
         guard off != systemKeysOff else { return }
         systemKeysOff = off
-        SystemHotkeys.set(enabled: !off)
+        SystemHotkeys.set(owner: ObjectIdentifier(self), off: off)
         // The permission may have been given since (System Settings had the focus meanwhile).
         if off { installKeyTap() }
     }
@@ -1444,7 +1444,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     deinit {
         unlockMouse()
         removeKeyTap()
-        if systemKeysOff { SystemHotkeys.set(enabled: true) }
+        if systemKeysOff { SystemHotkeys.set(owner: ObjectIdentifier(self), off: false) }
     }
 }
 
@@ -1462,6 +1462,27 @@ enum SystemHotkeys {
         else { return nil }
         return (unsafeBitCast(conn, to: MainConnection.self), unsafeBitCast(set, to: SetMode.self))
     }()
+
+    private static let lock = NSLock()
+    private static var holders: Set<ObjectIdentifier> = []
+
+    /// Tracks which viewer windows want global hot keys suppressed so closing or resigning one
+    /// viewer doesn't re-enable them while another viewer window is already key.
+    static func set(owner: ObjectIdentifier, off: Bool) {
+        let shouldEnable: Bool
+        lock.lock()
+        let wasOff = !holders.isEmpty
+        if off {
+            holders.insert(owner)
+        } else {
+            holders.remove(owner)
+        }
+        let nowOff = !holders.isEmpty
+        lock.unlock()
+        guard nowOff != wasOff else { return }
+        shouldEnable = !nowOff
+        set(enabled: shouldEnable)
+    }
 
     static func set(enabled: Bool) {
         guard let (conn, set) = calls else { return }

@@ -27,9 +27,12 @@ pub enum Msg {
     Found(Vec<Found>),
     Scanning(bool),
     Hevc(bool),
-    /// The running session changed (connected / status line).
+    /// A running session changed (connected / status line).
     Wake,
-    SessionDone(SessionEnd),
+    /// A running session saved settings mid-session (`id`, `before`, `after`).
+    SettingsSaved(u64, uulan_core::config::Settings, uulan_core::config::Settings),
+    /// A session ended (its `Running::id`).
+    SessionDone(u64, SessionEnd),
     HostStatus(Option<String>),
     Tray(TrayCmd),
     /// Connect (Windows: `uulan <host>` started while the app was already running).
@@ -80,17 +83,28 @@ pub enum TrayCmd {
     Quit,
 }
 
+/// One viewer session: several can run at once, each to another device.
 pub struct Running {
+    /// Tells it apart from the others (`Msg::SessionDone`).
+    pub id: u64,
     pub ctl: SessionCtl,
     pub addr: String,
     pub port: u16,
+    /// What to call it: the device's name when known, else its address.
+    pub name: String,
     pub password: String,
     pub remember: bool,
+    /// The settings it started with: what it changed is kept when it ends (`Settings::apply_changes`).
+    pub started: uulan_core::config::Settings,
 }
 
 impl Running {
     pub fn connected(&self) -> bool {
         self.ctl.connected.load(Relaxed)
+    }
+
+    pub fn is(&self, addr: &str, port: u16) -> bool {
+        self.addr == addr && self.port == port
     }
 }
 
@@ -99,9 +113,13 @@ pub struct Message {
     pub text: String,
 }
 
-/// LAN discovery on a background thread, paused while a session runs.
+/// LAN discovery on a background thread; less often while sessions run (the list still shows
+/// who is there, to connect to another device).
 struct Scanner {
+    /// Not at all (the UI preview).
     paused: Arc<AtomicBool>,
+    /// Sessions are running: every 15 s instead of every 4.
+    slow: Arc<AtomicBool>,
     kick: Arc<AtomicBool>,
     /// Recently used hosts, probed by unicast too: a broadcast reply can be dropped by a
     /// firewall (e.g. a network marked Public on Windows) while a direct request/reply passes.
@@ -110,8 +128,8 @@ struct Scanner {
 
 impl Scanner {
     fn spawn(port: u16, tx: mpsc::UnboundedSender<Msg>) -> Scanner {
-        let s = Scanner { paused: Arc::default(), kick: Arc::default(), saved: Arc::default() };
-        let (paused, kick, saved) = (s.paused.clone(), s.kick.clone(), s.saved.clone());
+        let s = Scanner { paused: Arc::default(), slow: Arc::default(), kick: Arc::default(), saved: Arc::default() };
+        let (paused, slow, kick, saved) = (s.paused.clone(), s.slow.clone(), s.kick.clone(), s.saved.clone());
         let _ = std::thread::Builder::new().name("discovery".into()).spawn(move || loop {
             if !paused.load(Relaxed) {
                 let _ = tx.unbounded_send(Msg::Scanning(true));
@@ -133,7 +151,7 @@ impl Scanner {
                 }
                 let _ = tx.unbounded_send(Msg::Scanning(false));
             }
-            for _ in 0..40 {
+            for _ in 0..if slow.load(Relaxed) { 150 } else { 40 } {
                 if kick.swap(false, Relaxed) {
                     break;
                 }
@@ -152,7 +170,11 @@ pub struct AppState {
     pub scanning: bool,
     scanner: Scanner,
     pub hevc: Option<bool>,
-    pub running: Option<Running>,
+    /// Viewer sessions, oldest first.
+    pub running: Vec<Running>,
+    next_session: u64,
+    /// How many of them were connected when last counted (`Msg::Wake`).
+    connected_seen: usize,
     pub message: Option<Message>,
     /// Display picked for the next connection (0 = the host's main display).
     pub display_id: u32,
@@ -272,7 +294,9 @@ impl AppState {
             scanning: true,
             scanner,
             hevc: None,
-            running: None,
+            running: Vec::new(),
+            next_session: 1,
+            connected_seen: 0,
             message: None,
             display_id: 0,
             remember: true,
@@ -294,7 +318,7 @@ impl AppState {
     /// For the UI preview: a state that never touches the network.
     pub fn new_offline(platform: Platform, cfg: Config, found: Vec<Found>, cx: &mut Context<Self>) -> Self {
         let (tx, rx_task) = Self::message_pump(cx);
-        let scanner = Scanner { paused: Arc::new(AtomicBool::new(true)), kick: Arc::default(), saved: Arc::default() };
+        let scanner = Scanner { paused: Arc::new(AtomicBool::new(true)), slow: Arc::default(), kick: Arc::default(), saved: Arc::default() };
         AppState {
             platform,
             cfg,
@@ -303,7 +327,9 @@ impl AppState {
             scanning: false,
             scanner,
             hevc: Some(true),
-            running: None,
+            running: Vec::new(),
+            next_session: 1,
+            connected_seen: 0,
             message: None,
             display_id: 0,
             remember: true,
@@ -349,15 +375,29 @@ impl AppState {
             Msg::Scanning(b) => self.scanning = b,
             Msg::Hevc(b) => self.hevc = Some(b),
             Msg::Wake => {
-                if self.running.as_ref().is_some_and(|r| r.connected()) {
+                // One more connected: the main window may step aside (hide_during_session).
+                let connected = self.running.iter().filter(|r| r.connected()).count();
+                if connected > self.connected_seen {
                     self.session_epoch += 1;
                 }
+                self.connected_seen = connected;
             }
-            Msg::SessionDone(end) => self.finish(end),
+            Msg::SettingsSaved(id, before, after) => {
+                self.cfg.settings.apply_changes(&before, &after);
+                if let Some(r) = self.running.iter_mut().find(|r| r.id == id) {
+                    r.started.apply_changes(&before, &after);
+                }
+            }
+            Msg::SessionDone(id, end) => self.finish(id, end),
             Msg::HostStatus(p) => self.host_peer = p,
             Msg::Tray(c) => self.tray(c, cx),
-            Msg::Connect(req) if self.running.is_none() => self.start_session(req, true, cx),
-            Msg::Connect(req) => self.set_message(true, format!("已经有一个会话在进行，没有连接 {}", req.addr)),
+            Msg::Connect(req) => match self.session_for(&req.addr, req.port) {
+                Some(r) => {
+                    let text = format!("已经在控制 {}", r.name);
+                    self.set_message(false, text);
+                }
+                None => self.start_session(req, true, cx),
+            },
             Msg::UpdateChecked(r) => {
                 let u = &mut self.update;
                 u.checking = false;
@@ -408,9 +448,7 @@ impl AppState {
             }
             TrayCmd::CopyHostInfo => cx.write_to_clipboard(ClipboardItem::new_string(self.host_info_text())),
             TrayCmd::Disconnect => {
-                if let Some(r) = &self.running {
-                    r.ctl.stop.store(true, Relaxed);
-                }
+                self.stop_all();
                 if self.host_peer.is_some() {
                     if let Some(h) = &self.platform.host {
                         h.disconnect();
@@ -510,9 +548,7 @@ impl AppState {
     }
 
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        if let Some(r) = &self.running {
-            r.ctl.stop.store(true, Relaxed);
-        }
+        self.stop_all();
         if self.host_on {
             if let Some(h) = &self.platform.host {
                 h.stop();
@@ -597,13 +633,13 @@ impl AppState {
 
     /// Connect button.
     pub fn connect(&mut self, target: &str, password: &str, cx: &mut Context<Self>) {
-        if self.running.is_some() {
-            return;
-        }
         let Some((addr, port)) = parse_target(target) else {
             self.set_message(true, "请输入被控端的 IP 地址，或在上方选择设备");
             return;
         };
+        if self.session_for(&addr, port).is_some() {
+            return;
+        }
         if password.is_empty() {
             self.set_message(true, "请输入密码（被控端的「本机」页或菜单栏 / 托盘图标里可以看到）");
             return;
@@ -630,14 +666,26 @@ impl AppState {
     fn start_session(&mut self, req: SessionRequest, remember: bool, cx: &mut Context<Self>) {
         let tx = self.tx.clone();
         let wake = self.tx.clone();
+        let saved_tx = self.tx.clone();
+        let id = self.next_session;
+        self.next_session += 1;
         let ctl = SessionCtl {
             notify: Some(Arc::new(move || {
                 let _ = wake.unbounded_send(Msg::Wake);
             })),
+            settings_saved: Some(Arc::new(move |before, after| {
+                let _ = saved_tx.unbounded_send(Msg::SettingsSaved(id, before.clone(), after.clone()));
+            })),
             ..Default::default()
         };
         let (c2, run) = (ctl.clone(), self.platform.run_session.clone());
-        let (addr, port, password) = (req.addr.clone(), req.port, req.password.clone());
+        let (addr, port, password, started) = (req.addr.clone(), req.port, req.password.clone(), req.settings.clone());
+        let name = self
+            .found_for(&addr, port)
+            .map(|f| f.name.clone())
+            .or_else(|| self.cfg.host(&addr, port).map(|h| h.name.clone()))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| target_string(&addr, port));
         let loopback = self.loop_check(&req.addr);
         let spawned = std::thread::Builder::new().name("session".into()).spawn(move || {
             let end = match loopback.refuse(&req.addr, req.port) {
@@ -651,14 +699,14 @@ impl AppState {
                 },
                 None => run(req, c2),
             };
-            let _ = tx.unbounded_send(Msg::SessionDone(end));
+            let _ = tx.unbounded_send(Msg::SessionDone(id, end));
         });
         match spawned {
             Ok(_) => {
                 self.cfg.save();
-                self.scanner.paused.store(true, Relaxed);
+                self.scanner.slow.store(true, Relaxed);
                 self.message = None;
-                self.running = Some(Running { ctl, addr, port, password, remember });
+                self.running.push(Running { id, ctl, addr, port, name, password, remember, started });
             }
             Err(e) => self.set_message(true, format!("无法启动会话线程：{e}")),
         }
@@ -688,23 +736,38 @@ impl AppState {
         LoopCheck { peer, peer_name, same_name }
     }
 
-    pub fn stop_session(&mut self) {
-        if let Some(r) = &self.running {
+    /// The session to this device, if one runs.
+    pub fn session_for(&self, addr: &str, port: u16) -> Option<&Running> {
+        self.running.iter().find(|r| r.is(addr, port))
+    }
+
+    /// Ends the session to this device.
+    pub fn stop_session(&mut self, addr: &str, port: u16) {
+        if let Some(r) = self.session_for(addr, port) {
             r.ctl.stop.store(true, Relaxed);
         }
     }
 
-    /// Notifies a running session (if any) that the saved privacy-screen picture changed.
+    /// Ends every session.
+    pub fn stop_all(&mut self) {
+        for r in &self.running {
+            r.ctl.stop.store(true, Relaxed);
+        }
+    }
+
+    /// Notifies the running sessions that the saved privacy-screen picture changed.
     pub fn notify_privacy_image_changed(&self) {
-        if let Some(r) = &self.running {
+        for r in &self.running {
             r.ctl.privacy_image_rev.fetch_add(1, Relaxed);
             r.ctl.notify();
         }
     }
 
-    fn finish(&mut self, end: SessionEnd) {
-        let Some(r) = self.running.take() else { return };
-        self.cfg.settings = end.settings;
+    fn finish(&mut self, id: u64, end: SessionEnd) {
+        let Some(i) = self.running.iter().position(|r| r.id == id) else { return };
+        let r = self.running.remove(i);
+        // Only what this one changed: the others and the main window may have changed more.
+        self.cfg.settings.apply_changes(&r.started, &end.settings);
         if let Some(name) = end.host_name {
             self.cfg.remember(SavedHost {
                 addr: r.addr.clone(),
@@ -715,16 +778,22 @@ impl AppState {
                 last_used: unix_now(),
                 os: end.host_os,
             });
-            self.display_id = end.display_id;
+            if self.running.is_empty() {
+                self.display_id = end.display_id;
+            }
             *self.scanner.saved.lock().unwrap() = self.cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
         }
         self.cfg.save();
+        let others = !self.running.is_empty();
         self.message = Some(match end.error {
+            Some(e) if others => Message { error: true, text: format!("{}：{e}", r.name) },
             Some(e) => Message { error: true, text: e },
+            None if others => Message { error: false, text: format!("和 {} 的会话已结束", r.name) },
             None => Message { error: false, text: "会话已结束".into() },
         });
+        self.connected_seen = self.running.iter().filter(|r| r.connected()).count();
         self.session_epoch += 1;
-        self.scanner.paused.store(false, Relaxed);
+        self.scanner.slow.store(others, Relaxed);
         self.scanner.kick.store(true, Relaxed);
     }
 

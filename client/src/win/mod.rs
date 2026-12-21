@@ -56,15 +56,51 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, PostMessageW, MB_ICONERROR, MB_OK, WM_APP};
 
-/// now_us() at the top of the last render loop iteration (stall watchdog).
-static HB_RENDER: AtomicU64 = AtomicU64::new(0);
-/// now_us() when wndproc last processed WM_APP_PING (non-blocking UI liveness).
-pub(crate) static HB_UI: AtomicU64 = AtomicU64::new(0);
+/// Viewer sessions running now (each has its own window and threads; client.log is started
+/// afresh by the first).
+static OPEN_SESSIONS: AtomicU32 = AtomicU32::new(0);
 
-/// Thread IDs captured for lock-free VEH crash reporting.
+/// Thread IDs captured for lock-free VEH crash reporting across concurrent sessions.
+const MAX_TRACKED_TIDS: usize = 16;
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_TID: AtomicU32 = AtomicU32::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
-static SESSION_TID: AtomicU32 = AtomicU32::new(0);
-static RENDER_TID: AtomicU32 = AtomicU32::new(0);
+static SESSION_TIDS: [AtomicU32; MAX_TRACKED_TIDS] = [ZERO_TID; MAX_TRACKED_TIDS];
+static RENDER_TIDS: [AtomicU32; MAX_TRACKED_TIDS] = [ZERO_TID; MAX_TRACKED_TIDS];
+
+struct TidGuard {
+    table: &'static [AtomicU32; MAX_TRACKED_TIDS],
+    slot: Option<usize>,
+}
+
+impl TidGuard {
+    fn register(table: &'static [AtomicU32; MAX_TRACKED_TIDS], tid: u32) -> Self {
+        let mut slot = None;
+        for (i, entry) in table.iter().enumerate() {
+            if entry.compare_exchange(0, tid, Relaxed, Relaxed).is_ok() {
+                slot = Some(i);
+                break;
+            }
+        }
+        TidGuard { table, slot }
+    }
+}
+
+impl Drop for TidGuard {
+    fn drop(&mut self) {
+        if let Some(i) = self.slot {
+            self.table[i].store(0, Relaxed);
+        }
+    }
+}
+
+fn tid_listed(table: &[AtomicU32; MAX_TRACKED_TIDS], tid: u32) -> bool {
+    tid != 0 && table.iter().any(|entry| entry.load(Relaxed) == tid)
+}
+
+fn tid_first(table: &[AtomicU32; MAX_TRACKED_TIDS]) -> u32 {
+    table.iter().map(|entry| entry.load(Relaxed)).find(|&t| t != 0).unwrap_or(0)
+}
 
 /// Pre-opened raw HANDLE to `%APPDATA%\uulan\crash.log` (0 = unavailable).
 static CRASH_LOG_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -288,16 +324,18 @@ unsafe extern "system" fn veh_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 
     let tid = GetCurrentThreadId();
     let main_tid = MAIN_TID.load(Relaxed);
-    let sess_tid = SESSION_TID.load(Relaxed);
-    let rend_tid = RENDER_TID.load(Relaxed);
+    let is_session = tid_listed(&SESSION_TIDS, tid);
+    let is_render = tid_listed(&RENDER_TIDS, tid);
+    let sess_tid = if is_session { tid } else { tid_first(&SESSION_TIDS) };
+    let rend_tid = if is_render { tid } else { tid_first(&RENDER_TIDS) };
     out.push_str("tid=");
     out.push_u32(tid);
     out.push_str(" (");
-    out.push_str(if tid == sess_tid && sess_tid != 0 {
+    out.push_str(if is_session {
         "session"
     } else if tid == main_tid && main_tid != 0 {
         "main"
-    } else if tid == rend_tid && rend_tid != 0 {
+    } else if is_render {
         "render"
     } else {
         "other"
@@ -440,8 +478,8 @@ fn watchdog(shared: &Shared, hwnd: isize) {
         let now = now_us();
         let age = |hb: u64| if hb == 0 { 0 } else { now.saturating_sub(hb) };
         let udp = age(crate::net::HB_UDP.load(Relaxed));
-        let render = age(HB_RENDER.load(Relaxed));
-        let ui = age(HB_UI.load(Relaxed));
+        let render = age(shared.hb_render.load(Relaxed));
+        let ui = age(shared.hb_ui.load(Relaxed));
         let bad = overshoot > LIMIT || udp > LIMIT || render > LIMIT || ui > LIMIT;
         let line = |tag: &str| {
             format!(
@@ -484,8 +522,9 @@ fn log_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("uulan").join("client.log"))
 }
 
-pub(crate) fn log_reset() {
-    open_crash_log();
+/// Opens client.log and crash.log for a session under the log lock so simultaneous session
+/// starts never race to truncate each other's logs. Returns the count of already-running sessions.
+fn log_session_open() -> u32 {
     VEH_REGISTERED.get_or_init(|| unsafe {
         let _ = AddVectoredExceptionHandler(1, Some(veh_handler));
     });
@@ -497,15 +536,22 @@ pub(crate) fn log_reset() {
         }));
     });
     let state = CLIENT_LOG.get_or_init(|| Mutex::new(LogState { start: Instant::now(), file: None }));
-    if let Ok(mut g) = state.lock() {
-        g.start = Instant::now();
-        g.file = log_path().and_then(|p| {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            OpenOptions::new().create(true).write(true).truncate(true).open(p).ok()
-        });
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    let others = OPEN_SESSIONS.fetch_add(1, Relaxed);
+    if others > 0 && g.file.is_some() {
+        return others;
     }
+    if others == 0 || CRASH_LOG_HANDLE.load(Acquire) == 0 {
+        open_crash_log();
+    }
+    g.start = Instant::now();
+    g.file = log_path().and_then(|p| {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        OpenOptions::new().create(true).write(true).truncate(true).open(p).ok()
+    });
+    others
 }
 
 pub(crate) fn log_crumb(msg: &str) {
@@ -647,6 +693,10 @@ pub struct Shared {
     /// Result of opening the file connection: (generation, link or error).
     pub files_link: Mutex<Option<(u32, Result<crate::files::FileLink, String>)>>,
     pub file_events: Mutex<VecDeque<crate::files::FileEvent>>,
+    /// now_us() at the top of the last render loop iteration (stall watchdog).
+    pub hb_render: AtomicU64,
+    /// now_us() when wndproc last processed WM_APP_PING (non-blocking UI liveness).
+    pub hb_ui: AtomicU64,
 }
 
 impl Shared {
@@ -694,7 +744,17 @@ pub(super) fn connect(addr: &str, port: u16, params: &crate::net::Params) -> Res
 
 /// Connects, then runs the viewer window until the user disconnects.
 pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
-    log_reset();
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            OPEN_SESSIONS.fetch_sub(1, Relaxed);
+        }
+    }
+    let others = log_session_open();
+    let _open = Open;
+    if others > 0 {
+        log_crumb(&format!("another session starts ({} running): {}:{}", others, req.addr, req.port));
+    }
     let _notify = NotifyOnDrop(&ctl);
     let mut end = SessionEnd {
         settings: req.settings.clone(),
@@ -779,11 +839,7 @@ fn decoder_error(e: anyhow::Error, hevc: bool) -> anyhow::Error {
 }
 
 fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<window::Outcome> {
-    unsafe {
-        SESSION_TID.store(GetCurrentThreadId(), Relaxed);
-    }
-    HB_RENDER.store(0, Relaxed);
-    HB_UI.store(0, Relaxed);
+    let _session_tid = TidGuard::register(&SESSION_TIDS, unsafe { GetCurrentThreadId() });
     let _timer = TimerPeriodGuard::new();
     let shared = Arc::new(Shared {
         client_size: AtomicU64::new(0),
@@ -799,6 +855,8 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
         connected: Mutex::new(None),
         files_link: Mutex::new(None),
         file_events: Mutex::new(VecDeque::new()),
+        hb_render: AtomicU64::new(0),
+        hb_ui: AtomicU64::new(0),
     });
     let (stream_tx, stream_rx) = channel::<Stream>();
     log_crumb("window_create_start");
@@ -916,9 +974,7 @@ fn open_decoder(
 }
 
 fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receiver<Stream>, hwnd: isize) -> Result<()> {
-    unsafe {
-        RENDER_TID.store(GetCurrentThreadId(), Relaxed);
-    }
+    let _render_tid = TidGuard::register(&RENDER_TIDS, unsafe { GetCurrentThreadId() });
     // Declare COM/MF guards first so `last`, `cur`, and `renderer` drop BEFORE MFShutdown/CoUninitialize
     // on both normal exit and early `?` error returns.
     let _com = ComGuard::init();
@@ -937,7 +993,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
     let mut first_present_logged = false;
 
     while !shared.quit.load(Relaxed) {
-        HB_RENDER.store(now_us(), Relaxed);
+        shared.hb_render.store(now_us(), Relaxed);
         // A newer connection replaces the current stream (and its decoder).
         while let Ok(s) = streams.try_recv() {
             drop(cur.take());

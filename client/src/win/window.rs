@@ -30,7 +30,7 @@ use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -534,6 +535,9 @@ impl Handle {
             super::log_crumb("show_window_ok");
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), self.hinst, 0)?;
             ui.hook.set(hook);
+            if ACTIVE_HOOKS.fetch_add(1, Relaxed) == 0 {
+                Ui::resync_mods();
+            }
             super::log_crumb("kb_hook_ok");
         }
         Ok(())
@@ -549,11 +553,13 @@ impl Handle {
             if !ui.hook.get().is_invalid() {
                 let _ = UnhookWindowsHookEx(ui.hook.get());
                 ui.hook.set(HHOOK::default());
+                ACTIVE_HOOKS.fetch_sub(1, Relaxed);
             }
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
             }
-            let _ = ClipCursor(None);
+            raw_mouse_leave(self.hwnd);
+            clip_release(self.hwnd);
             let _ = DeleteObject(ui.font.get());
             let _ = DeleteObject(ui.glyph_font.get());
             let _ = DeleteObject(ui.cap_font.get());
@@ -574,7 +580,9 @@ impl Handle {
     }
 
     pub fn message_loop(mut self) -> Outcome {
-        super::HB_UI.store(crate::net::now_us(), Relaxed);
+        if let Some(ui) = ui() {
+            ui.shared.hb_ui.store(crate::net::now_us(), Relaxed);
+        }
         unsafe {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -1516,9 +1524,7 @@ impl Ui {
             i.release_all();
         }
         if self.game.get() {
-            unsafe {
-                let _ = ClipCursor(None);
-            }
+            clip_release(self.hwnd);
         }
     }
 
@@ -1526,9 +1532,10 @@ impl Ui {
 
     fn clip(&self) {
         unsafe {
-            if !self.game.get() || GetForegroundWindow() != self.hwnd || IsIconic(self.hwnd).as_bool() {
+            if !self.game.get() || self.menu_open.get() || GetForegroundWindow() != self.hwnd || IsIconic(self.hwnd).as_bool() {
                 return;
             }
+            raw_mouse_enter(self.hwnd);
             let mut rc = RECT::default();
             let _ = GetClientRect(self.video_wnd, &mut rc);
             let mut tl = POINT { x: rc.left, y: rc.top };
@@ -1536,26 +1543,19 @@ impl Ui {
             let _ = ClientToScreen(self.video_wnd, &mut tl);
             let _ = ClientToScreen(self.video_wnd, &mut br);
             let r = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-            let _ = ClipCursor(Some(&r));
+            clip_acquire(self.hwnd, &r);
         }
     }
 
     fn toggle_game(&self) {
         let on = !self.game.get();
         self.game.set(on);
-        unsafe {
-            let rid = RAWINPUTDEVICE {
-                usUsagePage: 1, // generic desktop
-                usUsage: 2,     // mouse
-                dwFlags: if on { RAWINPUTDEVICE_FLAGS(0) } else { RIDEV_REMOVE },
-                hwndTarget: if on { self.hwnd } else { HWND::default() },
-            };
-            let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
-            if on {
-                self.clip();
-            } else {
-                let _ = ClipCursor(None);
-            }
+        if on {
+            raw_mouse_enter(self.hwnd);
+            self.clip();
+        } else {
+            raw_mouse_leave(self.hwnd);
+            clip_release(self.hwnd);
         }
         // The local cursor is hidden in game mode, so the Mac draws it into the video.
         if !self.req.borrow().settings.cursor_in_video {
@@ -1570,7 +1570,7 @@ impl Ui {
     }
 
     fn on_raw_input(&self, l: LPARAM) {
-        if !self.game.get() || self.menu_open.get() {
+        if !self.game.get() || self.menu_open.get() || unsafe { GetForegroundWindow() != self.hwnd } {
             return;
         }
         unsafe {
@@ -1948,6 +1948,17 @@ impl Ui {
         HOOK_MODS.store(m, Relaxed);
     }
 
+    fn same_process_window(hwnd: HWND) -> bool {
+        if hwnd.is_invalid() {
+            return false;
+        }
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid == GetCurrentProcessId()
+        }
+    }
+
     /// Returns true when the key was consumed (forwarded or used as hotkey).
     fn on_key(&self, k: &KBDLLHOOKSTRUCT) -> bool {
         let up = k.flags.0 & LLKHF_UP.0 != 0;
@@ -2017,6 +2028,83 @@ impl Ui {
             i.key(sc, !up);
         }
         true
+    }
+}
+
+/// Process-wide Raw Input mouse registration (usage page 1, usage 2) shared across game-mode
+/// windows. Only the active owner holds the OS registration; leaving hands it off to another live
+/// game-mode window instead of revoking it for the whole process.
+struct RawMouseState {
+    owner: isize,
+    /// Active game-mode HWNDs (most recently activated / entered last).
+    active: Vec<isize>,
+}
+
+static RAW_MOUSE: Mutex<RawMouseState> = Mutex::new(RawMouseState { owner: 0, active: Vec::new() });
+static CLIP_OWNER: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_HOOKS: AtomicU32 = AtomicU32::new(0);
+
+fn raw_mouse_reg(target: HWND, enable: bool) -> bool {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 1, // generic desktop
+        usUsage: 2,     // mouse
+        dwFlags: if enable { RAWINPUTDEVICE_FLAGS(0) } else { RIDEV_REMOVE },
+        hwndTarget: if enable { target } else { HWND::default() },
+    };
+    unsafe { RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
+}
+
+fn raw_mouse_enter(hwnd: HWND) {
+    let h = hwnd.0 as isize;
+    if h == 0 {
+        return;
+    }
+    let mut st = RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.owner == h && st.active.last() == Some(&h) {
+        return;
+    }
+    st.active.retain(|&x| x != h);
+    st.active.push(h);
+    if st.owner != h && raw_mouse_reg(hwnd, true) {
+        st.owner = h;
+    }
+}
+
+fn raw_mouse_leave(hwnd: HWND) {
+    let h = hwnd.0 as isize;
+    if h == 0 {
+        return;
+    }
+    let mut st = RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    st.active.retain(|&x| x != h);
+    if st.owner != h {
+        return;
+    }
+    while let Some(&other) = st.active.last() {
+        let target = HWND(other as *mut _);
+        if unsafe { IsWindow(target).as_bool() } && raw_mouse_reg(target, true) {
+            st.owner = other;
+            return;
+        }
+        st.active.pop();
+    }
+    let _ = raw_mouse_reg(HWND::default(), false);
+    st.owner = 0;
+}
+
+fn clip_acquire(hwnd: HWND, r: &RECT) {
+    unsafe {
+        if ClipCursor(Some(r)).is_ok() {
+            CLIP_OWNER.store(hwnd.0 as isize, Relaxed);
+        }
+    }
+}
+
+fn clip_release(hwnd: HWND) {
+    if CLIP_OWNER.compare_exchange(hwnd.0 as isize, 0, Relaxed, Relaxed).is_ok() {
+        unsafe {
+            let _ = ClipCursor(None);
+        }
     }
 }
 
@@ -2281,6 +2369,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             ui.active.set(active);
             ui.invalidate_title();
             if active {
+                ui.clip();
                 ui.sync_local_files_if_needed();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2391,7 +2480,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_SETFOCUS => {
-            Ui::resync_mods();
+            // Another window of this process (e.g. a sibling session) shares the active
+            // WH_KEYBOARD_LL hook and may have swallowed keys that GetAsyncKeyState cannot see.
+            if ACTIVE_HOOKS.load(Relaxed) == 0 || !Ui::same_process_window(HWND(wparam.0 as *mut _)) {
+                Ui::resync_mods();
+            }
             ui.clip();
             ui.sync_local_files_if_needed();
             LRESULT(0)
@@ -2485,7 +2578,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_PING => {
-            super::HB_UI.store(crate::net::now_us(), Relaxed);
+            ui.shared.hb_ui.store(crate::net::now_us(), Relaxed);
             LRESULT(0)
         }
         WM_APP_FILES => {
@@ -2532,6 +2625,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             ui.shared.quit.store(true, Relaxed);
+            raw_mouse_leave(hwnd);
+            clip_release(hwnd);
             // Remembered for this host's next session (the window still exists here).
             let fs = ui.saved.take();
             ui.place.capture(hwnd, fs.as_ref().map(|(_, wp)| wp));

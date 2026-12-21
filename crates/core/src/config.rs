@@ -214,6 +214,31 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// What a session changed (from `before`, its settings when it started, to `after`) applied
+    /// to these: with several sessions open, one that ends keeps what the others and the main
+    /// window changed meanwhile. Window places are kept per host.
+    pub fn apply_changes(&mut self, before: &Settings, after: &Settings) {
+        use serde_json::{to_value, Value};
+        let (Ok(Value::Object(b)), Ok(Value::Object(a)), Ok(Value::Object(mut mine))) =
+            (to_value(before), to_value(after), to_value(&*self))
+        else {
+            return;
+        };
+        for (k, v) in a {
+            if k != "window_places" && b.get(&k) != Some(&v) {
+                mine.insert(k, v);
+            }
+        }
+        let places = std::mem::take(&mut self.window_places);
+        if let Ok(s) = serde_json::from_value::<Settings>(Value::Object(mine)) {
+            *self = s;
+        }
+        self.window_places = places;
+        for p in after.window_places.iter().rev().filter(|p| !before.window_places.contains(p)) {
+            crate::placement::remember(&mut self.window_places, p.clone());
+        }
+    }
+
     pub fn bitrate_kbps(&self, size: (u32, u32)) -> u32 {
         if self.quality == Quality::Custom {
             return self.custom_mbps.clamp(2, 400) * 1000;
@@ -548,6 +573,8 @@ pub fn new_password() -> String {
     format!("{:06}", h.finish() % 1_000_000)
 }
 
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
 impl Config {
     /// Whether a config file was ever saved here (false on a fresh install: time to migrate).
     pub fn exists() -> bool {
@@ -555,6 +582,10 @@ impl Config {
     }
 
     pub fn load() -> Config {
+        Self::load_unlocked()
+    }
+
+    fn load_unlocked() -> Config {
         path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -562,12 +593,26 @@ impl Config {
     }
 
     pub fn save(&self) {
+        let _g = CONFIG_LOCK.lock().unwrap();
+        self.save_unlocked();
+    }
+
+    fn save_unlocked(&self) {
         if let Some(p) = path() {
             if let Ok(b) = serde_json::to_vec_pretty(self) {
                 // Write-then-rename: a crash mid-write must not wipe saved hosts and passwords.
                 let _ = write_atomic(&p, &b);
             }
         }
+    }
+
+    /// Loads `config.json`, applies `f`, and writes it back under a process-wide lock so
+    /// concurrent session threads don't lose each other's updates.
+    pub fn update(f: impl FnOnce(&mut Config)) {
+        let _g = CONFIG_LOCK.lock().unwrap();
+        let mut cfg = Self::load_unlocked();
+        f(&mut cfg);
+        cfg.save_unlocked();
     }
 
     pub fn host(&self, addr: &str, port: u16) -> Option<&SavedHost> {
@@ -599,6 +644,48 @@ mod tests {
         assert_eq!(check_password(&"x".repeat(33)), Err("密码最多 32 个字符"));
         assert!(check_password("ab\tcd").is_err());
         assert!(check_password(&new_password()).is_ok());
+    }
+
+    #[test]
+    fn a_session_that_ends_keeps_what_others_changed() {
+        use crate::placement::WindowPlace;
+        let place = |host: &str, left: i32| WindowPlace { host: host.into(), rect: crate::placement::Rect::new(left, 0, 800, 600), ..Default::default() };
+        let mut now = Settings { window_places: vec![place("b:47800", 0)], ..Settings::default() };
+        let before = Settings::default();
+        // Meanwhile the main window turned audio off and another session went to 60 fps.
+        now.audio = false;
+        now.fps = 60;
+        // This session turned on the stats and the toolbar off, and remembers its window.
+        let after = Settings { show_stats: !before.show_stats, show_toolbar: false, window_places: vec![place("a:47800", 10)], ..before.clone() };
+        now.apply_changes(&before, &after);
+        assert!(!now.audio && now.fps == 60);
+        assert_eq!((now.show_stats, now.show_toolbar), (!before.show_stats, false));
+        assert_eq!(now.window_places.iter().map(|p| p.host.as_str()).collect::<Vec<_>>(), ["a:47800", "b:47800"]);
+        // Nothing changed: nothing applied.
+        let same = now.clone();
+        now.apply_changes(&before, &before);
+        assert_eq!(serde_json::to_value(&now).unwrap(), serde_json::to_value(&same).unwrap());
+    }
+
+    #[test]
+    fn saved_mid_session_changes_do_not_revert_newer_changes_on_close() {
+        let initial = Settings { fps: 60, audio: true, ..Settings::default() };
+        let mut disk = initial.clone();
+        // Session A and B both start from initial settings.
+        let mut a_base = initial.clone();
+        let mut b_base = initial.clone();
+        // Session A changes fps to 120 and saves it right away (advancing a_base).
+        let a_now = Settings { fps: 120, ..a_base.clone() };
+        disk.apply_changes(&a_base, &a_now);
+        a_base.apply_changes(&a_base.clone(), &a_now);
+        // Session B later changes fps to 30 and saves it right away (advancing b_base).
+        let b_now = Settings { fps: 30, ..b_base.clone() };
+        disk.apply_changes(&b_base, &b_now);
+        b_base.apply_changes(&b_base.clone(), &b_now);
+        // B closes first, then A closes: A must not revert fps from 30 back to 120.
+        disk.apply_changes(&b_base, &b_now);
+        disk.apply_changes(&a_base, &a_now);
+        assert_eq!(disk.fps, 30);
     }
 
     #[test]
