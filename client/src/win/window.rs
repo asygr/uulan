@@ -154,6 +154,8 @@ struct Ui {
     streams: Sender<Stream>,
     /// Current settings (changed from the menu).
     req: RefCell<SessionRequest>,
+    /// The settings as last reported to the launcher (`report_settings`).
+    reported: RefCell<Settings>,
     /// Last request that connected, to fall back to.
     good: RefCell<SessionRequest>,
     conn: RefCell<Option<Conn>>,
@@ -444,6 +446,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             shared: cfg.shared,
             streams: cfg.streams,
             good: RefCell::new(req.clone()),
+            reported: RefCell::new(req.settings.clone()),
             req: RefCell::new(req),
             conn: RefCell::new(None),
             gen: Cell::new(1),
@@ -906,6 +909,7 @@ impl Ui {
                     s.clipboard = g.clipboard;
                     s.cursor_in_video = g.cursor_in_video;
                 }
+                self.report_settings();
                 self.reverting.set(true);
                 self.start_connect(2);
             }
@@ -1649,6 +1653,7 @@ impl Ui {
             }
         }
         self.req.borrow_mut().settings.fullscreen = self.fullscreen();
+        self.report_settings();
         unsafe {
             // Shown again by update_bar, on top.
             let _ = ShowWindow(self.edge, SW_HIDE);
@@ -1822,6 +1827,14 @@ impl Ui {
         }
     }
 
+    /// Tells the launcher what changed in the settings since the last report, so a session that
+    /// ends later doesn't put them back over newer changes made elsewhere.
+    fn report_settings(&self) {
+        let now = self.req.borrow().settings.clone();
+        let before = self.reported.replace(now.clone());
+        self.ctl.notify_settings_saved(&before, &now);
+    }
+
     fn run_cmd(&self, cmd: Cmd) {
         let conn_info = self.conn.borrow().as_ref().map(|c| (c.info.host_os, c.info.displays.clone()));
         let mut reconnect = false;
@@ -1855,6 +1868,7 @@ impl Ui {
                 }
             }
         }
+        self.report_settings();
         match cmd {
             Cmd::Fullscreen => self.toggle_fullscreen(),
             Cmd::Game => self.toggle_game(),

@@ -535,15 +535,15 @@ public func ls_viewer_close(_ id: UInt64) {
     }
 }
 
-/// Sends a viewer command for the given id, or for the frontmost viewer when id is 0.
 /// The viewer window the app menu's 远程 commands act on: the key one, else the main one, else
-/// any (0: none open). Any thread.
+/// the frontmost (0: none open). Any thread.
 @_cdecl("ls_viewer_active")
 public func ls_viewer_active() -> UInt64 {
     let read = { resolveViewer(0)?.viewerId ?? 0 }
     return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
 }
 
+/// Sends a viewer command for the given id, or for the frontmost viewer when id is 0.
 @_cdecl("ls_viewer_command")
 public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
     let c = String(cString: cmd)
