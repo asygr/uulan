@@ -1240,6 +1240,7 @@ impl Ui {
         self.focus_lost();
         let picked = shell::pick_image(self.hwnd, "选择隐私屏图片");
         self.menu_open.set(false);
+        self.clip(); // the window got the focus back while the dialog still counted as open
         let Some(p) = picked else { return };
         // Shrinking a large picture takes a moment: off the UI thread. The window's timer sends
         // it to the host once the revision moves.
@@ -1268,6 +1269,7 @@ impl Ui {
             shell::pick_files(self.hwnd, "选择要发送到对方电脑的文件")
         };
         self.menu_open.set(false);
+        self.clip(); // the window got the focus back while the dialog still counted as open
         if !paths.is_empty() {
             self.file_job(FileJob::Send(paths));
         }
