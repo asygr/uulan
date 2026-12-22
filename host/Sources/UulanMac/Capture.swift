@@ -108,6 +108,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The cover stays transparent until every window is excluded. A whole-display
     /// stream cannot exclude windows, so switch sources before acknowledging the cover.
+    /// Before `start`: for that.
     func setExcludedWindows(_ ids: [CGWindowID], done: @escaping (Bool) -> Void) {
         configQueue.async {
             self.filterRevision &+= 1
@@ -116,13 +117,14 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func setFilter(_ ids: [CGWindowID], revision: UInt64, attempt: Int, done: @escaping (Bool) -> Void) {
-        guard revision == filterRevision, let cfg = streamConfig else { done(false); return }
-        if ids == excludedIDs { done(true); return }
-        if paused {
-            excludedIDs = ids   // `resume` leaves them out
+        guard revision == filterRevision else { done(false); return }
+        if paused || displayID == 0 {
+            excludedIDs = ids   // `resume`, or `start`, leaves them out
             done(true)
             return
         }
+        guard let cfg = streamConfig else { done(false); return }
+        if ids == excludedIDs { done(true); return }
         guard let content = try? Self.shareableContent(),
               let display = content.displays.first(where: { $0.displayID == displayID }) else {
             if ids.isEmpty { excludedIDs = [] }
@@ -165,8 +167,18 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
     }
 
+    /// Of `content`, the windows left out. Nil while they are not all listed (one just put up may take
+    /// a moment).
+    private func excludedWindows(in content: SCShareableContent) -> [SCWindow]? {
+        let windows = content.windows.filter { excludedIDs.contains($0.windowID) }
+        return windows.count == excludedIDs.count ? windows : nil
+    }
+
     func start(display: SCDisplay, width: Int, height: Int, fps: Int, showCursor: Bool, audio: Bool = false, chroma444: Bool = false) throws {
-        try configQueue.sync {
+        let deadline = Date().addingTimeInterval(5)
+        while try !configQueue.sync(execute: { () -> Bool in
+            // (A cover is up already. In between, its windows for a new layout can be announced.)
+            guard let windows = excludedIDs.isEmpty ? [] : excludedWindows(in: try Self.shareableContent()) else { return false }
             displayID = display.displayID
             activeFps = max(10, fps)
             let hz = displayRefreshRate(displayID)
@@ -189,14 +201,18 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             var cfg = configuration(chroma444 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
                                               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
             do {
-                try startSources(display: display, windows: [], cfg: cfg)
+                try startSources(display: display, windows: windows, cfg: cfg)
             } catch where chroma444 {
                 log("capture: 444v failed (\(error)), falling back to 32BGRA")
                 cfg = configuration(kCVPixelFormatType_32BGRA)
-                try startSources(display: display, windows: [], cfg: cfg)
+                try startSources(display: display, windows: windows, cfg: cfg)
             }
             pixelFormat = cfg.pixelFormat
             streamConfig = cfg
+            return true
+        }) {
+            guard Date() < deadline else { throw HostError.capture("the privacy windows are not listed") }
+            Thread.sleep(forTimeInterval: 0.1)
         }
     }
 
@@ -221,9 +237,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             let started = try configQueue.sync { () -> Bool in
                 guard let cfg = streamConfig else { throw HostError.capture("stopped meanwhile") }
                 guard let content = try? Self.shareableContent(),
-                      let found = content.displays.first(where: { $0.displayID == display }) else { return false }
-                let windows = content.windows.filter { excludedIDs.contains($0.windowID) }
-                guard windows.count == excludedIDs.count else { return false }
+                      let found = content.displays.first(where: { $0.displayID == display }),
+                      let windows = excludedWindows(in: content) else { return false }
                 displayID = display
                 activeFps = max(10, fps)
                 preferDisplayStream = displayRefreshRate(display) > 60 && activeFps > 60 &&

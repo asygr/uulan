@@ -65,20 +65,31 @@ final class PrivacyScreen {
     func reveal() {
         guard isShown else { return }
         for w in windows { w.alphaValue = 1 }
-        if hidePointer && !pointerHidden {
+        updatePointer()
+    }
+
+    /// Up already, and another session goes on with it (`hidePointer`: as for `prepare`).
+    func goOn(hidePointer: Bool) {
+        self.hidePointer = hidePointer
+        updatePointer()
+    }
+
+    private func updatePointer() {
+        guard hidePointer != pointerHidden else { return }
+        if hidePointer {
             pointerHidden = PointerHider.hide()
             if !pointerHidden { log("privacy screen: couldn't hide the mouse pointer here") }
+        } else {
+            PointerHider.show()
+            pointerHidden = false
         }
     }
 
     func hide() {
         setDark(false)
         hidePointer = false
+        updatePointer()
         eatenP = false
-        if pointerHidden {
-            PointerHider.show()
-            pointerHidden = false
-        }
         removeHotkey()
         if let o = screenObserver { NotificationCenter.default.removeObserver(o) }
         screenObserver = nil

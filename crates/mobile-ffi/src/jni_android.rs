@@ -362,6 +362,12 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netClose(_env:
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netLeave<'a>(mut env: JNIEnv<'a>, _class: JClass, handle: jlong) -> jni::sys::jstring {
+    let resume = session(handle).map_or(String::new(), |s| crate::net_leave_impl(&s));
+    new_jstring(&mut env, &resume)
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netFree(_env: JNIEnv, _class: JClass, handle: jlong) {
     // The session goes once no call into it is still running (each holds an Arc).
     drop(unregister(handle));

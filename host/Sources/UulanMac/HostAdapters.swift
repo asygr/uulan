@@ -61,6 +61,26 @@ private func session(_ id: UInt64) -> HostSessionAdapter? {
     return sessions[id]
 }
 
+/// Between two sessions of a viewer that connects again: what stays on this Mac beside the cover
+/// and the dark displays (PrivacyScreen keeps those). Rust says when it has waited long enough.
+private struct KeptPrivacy {
+    let superScreen: SuperScreen?
+    let home: CFUUID?
+    /// The display the session was for, and all of them (before 超级屏).
+    let display: DisplayInfo
+    let displays: [DisplayInfo]
+    let awake = DisplayAwake(label: "the viewer is connecting again")
+}
+
+/// Under `sessionsLock`.
+private var keptPrivacy: KeptPrivacy?
+
+private func takeKept() -> KeptPrivacy? {
+    sessionsLock.lock(); defer { sessionsLock.unlock() }
+    defer { keptPrivacy = nil }
+    return keptPrivacy
+}
+
 /// One viewer's session on this Mac: the display, and the adapters the engine asked for.
 final class HostSessionAdapter {
     /// Where the picture comes from, as the engine's `Place`.
@@ -76,9 +96,11 @@ final class HostSessionAdapter {
     let id: UInt64
     let token: UInt32
     let peer: String
-    /// The display the session started on (it can go, and 超级屏 streams another meanwhile).
-    let displayID: CGDirectDisplayID
-    let displayName: String
+    /// The display the session started for (it can go, and 超级屏 streams another meanwhile), and
+    /// all there were then.
+    let display: DisplayInfo
+    let displays: [DisplayInfo]
+    private var displayID: CGDirectDisplayID { display.id }
     /// The display the session is for, by what macOS knows it by: plugged in anew it can have
     /// another id. Nil for one that started without a real display.
     private let home: CFUUID?
@@ -136,22 +158,23 @@ final class HostSessionAdapter {
 
     private static let macPasteLimit: UInt64 = 1 << 30
 
-    init(id: UInt64, token: UInt32, peer: String, display: DisplayInfo, viewerScreen: (Int, Int, Int)?, viewerFps: Int,
-         standIn: VirtualScreen.Spec) {
+    /// `superScreen`: 超级屏 is on already, the session before left it.
+    init(id: UInt64, token: UInt32, peer: String, display: DisplayInfo, displays: [DisplayInfo], home: CFUUID?,
+         superScreen: SuperScreen?, viewerScreen: (Int, Int, Int)?, viewerFps: Int, standIn: VirtualScreen.Spec) {
         self.id = id
         self.token = token
         self.peer = peer
-        self.displayID = display.id
-        self.displayName = display.name
-        // (A virtual one it is for only when testing: that one stays.)
-        home = VirtualScreen.spec(of: display.id) == nil || VirtualScreen.forced ? Self.uuid(display.id) : nil
+        self.display = display
+        self.displays = displays
+        self.home = home
+        self.superScreen = superScreen
         self.viewerScreen = viewerScreen
         self.viewerFps = viewerFps
         self.standIn = standIn
         clockOffset = Clock.nowUs() &- uulan_hs_now_us()
     }
 
-    private static func uuid(_ display: CGDirectDisplayID) -> CFUUID? {
+    static func uuid(_ display: CGDirectDisplayID) -> CFUUID? {
         CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue()
     }
 
@@ -226,13 +249,16 @@ final class HostSessionAdapter {
     /// Capture at the session size (`base`), encode at the stream size; for 4:2:0 the sink
     /// area-averages the picture down (crisp, ~+4 ms), otherwise WindowServer scales it.
     func startVideo(hevc: Bool, chroma444 want444: Bool, cursorInVideo: Bool, audio: Bool, regions: UInt32) throws -> [String: Any] {
+        lock.lock()
+        let wanted = superScreen?.id ?? displayID
+        lock.unlock()
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
-        for _ in 0..<15 where !displays.contains(where: { $0.displayID == displayID }) {
+        for _ in 0..<15 where !displays.contains(where: { $0.displayID == wanted }) {
             Thread.sleep(forTimeInterval: 0.2)
             displays = try ScreenCapture.shareableDisplays()
         }
-        guard let display = displays.first(where: { $0.displayID == displayID }) ?? displays.first else {
+        guard let display = displays.first(where: { $0.displayID == wanted }) ?? displays.first else {
             throw HostError.capture("no displays (ScreenCaptureKit lists none)")
         }
         let id = self.id
@@ -284,6 +310,7 @@ final class HostSessionAdapter {
                 }
             }
         }
+        goOnCovered(cap, hidePointer: !cursorInVideo)
         do {
             try cap.start(display: display, width: baseW, height: baseH, fps: fps, showCursor: cursorInVideo,
                           audio: audio, chroma444: actual444)
@@ -336,7 +363,7 @@ final class HostSessionAdapter {
         return [
             "native": [pw, ph], "base": [baseW, baseH], "size": [w, h],
             "hevc": hevc, "chroma_444": actual444, "regions": regionsOn,
-            "encoder": "VideoToolbox \(codec)", "adapter": displayName,
+            "encoder": "VideoToolbox \(codec)", "adapter": self.display.name,
         ]
     }
 
@@ -837,7 +864,6 @@ final class HostSessionAdapter {
         let cap = capture, hidePointer = !cursorInVideo
         lock.unlock()
         guard let cap else { return "no capture to leave the windows out of" }
-        let id = self.id
         let sem = DispatchSemaphore(value: 0)
         let result = ResultBox<String?>("timed out putting the windows up")
         let gaveUp = ResultBox(false)
@@ -853,20 +879,8 @@ final class HostSessionAdapter {
         }
         onMain {
             let ps = PrivacyScreen.shared
-            ps.onLayoutChange = { ids in
-                cap.setExcludedWindows(ids) { ok in
-                    DispatchQueue.main.async {
-                        if ok {
-                            ps.reveal()
-                        } else {
-                            // The new windows would show in the stream: take the cover down.
-                            log("privacy screen: could not leave the new windows out of the capture")
-                            uulan_hs_privacy_hotkey(id)
-                        }
-                    }
-                }
-            }
-            ps.onHotkey = { uulan_hs_privacy_hotkey(id) }
+            Self.leaveNewWindowsOut(of: cap)
+            ps.onHotkey = { uulan_hs_privacy_hotkey() }
             cap.setExcludedWindows(ps.prepare(hidePointer: hidePointer, imageData: image)) { ok in
                 DispatchQueue.main.async {
                     if ok {
@@ -889,7 +903,25 @@ final class HostSessionAdapter {
         return result.get()
     }
 
-    private static func hideCover(_ cap: ScreenCapture?) {
+    /// The cover's windows for a new layout are seen once `cap` leaves them out. Main thread.
+    private static func leaveNewWindowsOut(of cap: ScreenCapture) {
+        let ps = PrivacyScreen.shared
+        ps.onLayoutChange = { ids in
+            cap.setExcludedWindows(ids) { ok in
+                DispatchQueue.main.async {
+                    if ok {
+                        ps.reveal()
+                    } else {
+                        // The new windows would show in the stream: take the cover down.
+                        log("privacy screen: could not leave the new windows out of the capture")
+                        uulan_hs_privacy_hotkey()
+                    }
+                }
+            }
+        }
+    }
+
+    fileprivate static func hideCover(_ cap: ScreenCapture?) {
         let ps = PrivacyScreen.shared
         ps.hide()
         ps.onLayoutChange = nil
@@ -900,6 +932,33 @@ final class HostSessionAdapter {
     func uncover() {
         lock.lock(); let cap = capture; lock.unlock()
         onMain { Self.hideCover(cap) }
+    }
+
+    /// The session ends, but its viewer is connecting again: the cover, the dark displays and 超级屏
+    /// stay as they are for the next one (`ls_hs_open`). Nil: there is no cover.
+    fileprivate func leavePrivacy() -> KeptPrivacy? {
+        let covered = onMainWait(3, false) { () -> Bool in
+            let ps = PrivacyScreen.shared
+            guard ps.isShown else { return false }
+            // (Nothing is captured meanwhile.)
+            ps.onLayoutChange = { _ in ps.reveal() }
+            return true
+        }
+        guard covered else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        defer { superScreen = nil }
+        return KeptPrivacy(superScreen: superScreen, home: home, display: display, displays: displays)
+    }
+
+    /// If the session before left its cover up: left out of `cap`, which is about to start.
+    private func goOnCovered(_ cap: ScreenCapture, hidePointer: Bool) {
+        onMainWait(3, ()) {
+            let ps = PrivacyScreen.shared
+            guard ps.isShown else { return }
+            Self.leaveNewWindowsOut(of: cap)
+            ps.goOn(hidePointer: hidePointer)
+            cap.setExcludedWindows(ps.windowIDs) { _ in }
+        }
     }
 
     func setPrivacyImage(_ image: Data?) {
@@ -929,7 +988,7 @@ final class HostSessionAdapter {
         let spec = VirtualScreen.spec(screen: size.0 > 0 && size.1 > 0 ? size : viewerScreen, reqW: 0, reqH: 0, fps: viewerFps)
         pauseVideo(cap)
         do {
-            let s = try SuperScreen(spec)
+            let s = try SuperScreen(spec, size: size)
             lock.lock()
             let late = stopped
             if !late { superScreen = s }
@@ -980,23 +1039,27 @@ final class HostSessionAdapter {
 
 /// The displays: JSON [{id, w, h, main, name}] (main first).
 @_cdecl("ls_hs_displays")
-public func ls_hs_displays() -> UnsafeMutablePointer<CChar>? {
-    let list: [[String: Any]] = DisplayInfo.all().map {
-        ["id": Int($0.id), "w": $0.pixelWidth, "h": $0.pixelHeight, "main": $0.isMain, "name": $0.name]
-    }
-    return jsonCString(any: list)
+public func ls_hs_displays() -> UnsafeMutablePointer<CChar>? { jsonCString(any: jsonList(DisplayInfo.all())) }
+
+private func jsonList(_ displays: [DisplayInfo]) -> [[String: Any]] {
+    displays.map { ["id": Int($0.id), "w": $0.pixelWidth, "h": $0.pixelHeight, "main": $0.isMain, "name": $0.name] }
 }
 
 /// A viewer's session: wakes the display it wants (or makes a virtual one if this Mac has none)
-/// and picks it. JSON {display_id, name} or {error, status} (free with ls_free).
+/// and picks it. `goOn`: with what `ls_hs_privacy_keep` kept. JSON {display_id, displays} (as
+/// ls_hs_displays) or {error, status} (free with ls_free).
 @_cdecl("ls_hs_open")
 public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: UnsafePointer<CChar>?, _ displayId: UInt32,
-                       _ reqW: UInt32, _ reqH: UInt32, _ fps: UInt32, _ sw: UInt16, _ sh: UInt16, _ sc: UInt16)
+                       _ reqW: UInt32, _ reqH: UInt32, _ fps: UInt32, _ sw: UInt16, _ sh: UInt16, _ sc: UInt16,
+                       _ goOn: Bool)
     -> UnsafeMutablePointer<CChar>? {
     let peerStr = peer.map { String(cString: $0) } ?? "?"
+    let kept = goOn ? takeKept() : nil
+    var gathered = kept?.superScreen
     // A display asleep on idle can't be captured: wake it, as a key press at the Mac would.
-    if DisplayWake.sleeping(displayId) {
-        if let waited = DisplayWake.wake(displayId) {
+    let first = gathered?.id ?? displayId
+    if DisplayWake.sleeping(first) {
+        if let waited = DisplayWake.wake(first) {
             log(String(format: "display was asleep: woke it in %.0f ms", waited * 1000))
         } else {
             log("display was asleep and did not wake within 5 s")
@@ -1006,6 +1069,26 @@ public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: Unsaf
     // virtual one the size of the viewer's screen, not macOS's 1080p 60 Hz placeholder.
     let screen: (Int, Int, Int)? = sw > 0 && sh > 0 ? (Int(sw), Int(sh), Int(sc)) : nil
     let standIn = VirtualScreen.spec(screen: screen, reqW: Int(reqW), reqH: Int(reqH), fps: Int(fps))
+    let open = { (display: DisplayInfo, displays: [DisplayInfo], home: CFUUID?, virtual: Bool) -> UnsafeMutablePointer<CChar>? in
+        let s = HostSessionAdapter(id: id, token: token, peer: peerStr, display: display, displays: displays, home: home,
+                                   superScreen: gathered, viewerScreen: screen, viewerFps: Int(fps), standIn: standIn)
+        s.begin(fd: fd, holdsVirtual: virtual)
+        sessionsLock.lock(); sessions[id] = s; sessionsLock.unlock()
+        kept?.awake.release()
+        return jsonCString(["display_id": Int(display.id), "displays": jsonList(displays)])
+    }
+    if let s = gathered, let kept {
+        let spec = VirtualScreen.spec(screen: s.size.0 > 0 ? s.size : screen, reqW: 0, reqH: 0, fps: Int(fps))
+        if s.spec == spec && s.keep() {
+            // For after it, the viewer may have picked another display.
+            let other = kept.displays.first { $0.id == displayId && CGDisplayIsOnline($0.id) != 0 }
+            return open(other ?? kept.display, kept.displays, other.map { HostSessionAdapter.uuid($0.id) } ?? kept.home, false)
+        }
+        log("super screen: its display is gone, or another size is wanted now")
+        gathered = nil
+        s.end()
+        onMainWait(3, ()) { PrivacyScreen.shared.setDark(false) }
+    }
     var virtualId: CGDirectDisplayID?
     if VirtualScreen.realDisplays().isEmpty || VirtualScreen.forced {
         virtualId = VirtualScreen.acquire(standIn)
@@ -1018,14 +1101,13 @@ public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: Unsaf
         ?? displays.first { $0.id == displayId } ?? displays.first { $0.isMain } ?? displays.first
     guard let chosen else {
         if virtualId != nil { VirtualScreen.release() }
+        if kept != nil { onMain { HostSessionAdapter.hideCover(nil) } }
         log("failed to start: no display (online \(DisplayWake.onlineDisplays().count))")
         return jsonCString(["error": ViewerReason.noDisplay, "status": 3])
     }
-    let s = HostSessionAdapter(id: id, token: token, peer: peerStr, display: chosen, viewerScreen: screen,
-                               viewerFps: Int(fps), standIn: standIn)
-    s.begin(fd: fd, holdsVirtual: virtualId != nil)
-    sessionsLock.lock(); sessions[id] = s; sessionsLock.unlock()
-    return jsonCString(["display_id": Int(chosen.id), "name": chosen.name])
+    // (It is for a virtual one only when testing: that one stays.)
+    let real = VirtualScreen.spec(of: chosen.id) == nil || VirtualScreen.forced
+    return open(chosen, displays, real ? HostSessionAdapter.uuid(chosen.id) : nil, virtualId != nil)
 }
 
 /// Which displays are there and where the picture comes from: bit 0 the session is there, 1 the
@@ -1204,6 +1286,31 @@ public func ls_hs_privacy_uncover(_ id: UInt64) { session(id)?.uncover() }
 @_cdecl("ls_hs_privacy_image")
 public func ls_hs_privacy_image(_ id: UInt64, _ img: UnsafePointer<UInt8>?, _ len: Int) {
     session(id)?.setPrivacyImage(img.flatMap { len > 0 ? Data(bytes: $0, count: len) : nil })
+}
+
+/// What the session took over (`ls_hs_open`): bit 0 the cover is up, 1 the displays are dark.
+@_cdecl("ls_hs_privacy_on")
+public func ls_hs_privacy_on() -> UInt32 {
+    onMainWait(3, 0) { (PrivacyScreen.shared.isShown ? 1 : 0) | (PrivacyScreen.shared.isDark ? 2 : 0) }
+}
+
+/// The session is about to end and its viewer about to come back: what is on stays on for the next
+/// one. False: nothing is.
+@_cdecl("ls_hs_privacy_keep")
+public func ls_hs_privacy_keep(_ id: UInt64) -> Bool {
+    guard let kept = session(id)?.leavePrivacy() else { return false }
+    sessionsLock.lock(); keptPrivacy = kept; sessionsLock.unlock()
+    return true
+}
+
+/// The viewer didn't come back, or wants none of it: everything as it was. (Nothing to do once
+/// ls_hs_open took it over.)
+@_cdecl("ls_hs_privacy_drop")
+public func ls_hs_privacy_drop() {
+    guard let kept = takeKept() else { return }
+    kept.superScreen?.end()
+    onMain { HostSessionAdapter.hideCover(nil) }
+    kept.awake.release()
 }
 
 /// 熄屏: whether the displays are dark now (off: true once they are back).

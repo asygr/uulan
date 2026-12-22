@@ -108,6 +108,12 @@ object UulanNative {
 
     @JvmStatic external fun netClose(handle: Long)
 
+    /**
+     * Closes it to connect again right away: the host's privacy screen stays as it is meanwhile.
+     * Returns `resume` for that netConnect's parameters.
+     */
+    @JvmStatic external fun netLeave(handle: Long): String
+
     @JvmStatic external fun netFree(handle: Long)
 
     @JvmStatic external fun netKey(handle: Long, scancode: Int, down: Boolean)

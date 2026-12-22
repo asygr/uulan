@@ -78,8 +78,10 @@ pub trait Host: Send + Sync + 'static {
         None
     }
     /// Prepares displays for a viewer (wakes monitors, makes a virtual one if there is none) and
-    /// picks one. `link` reaches the viewer for the whole session.
-    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal>;
+    /// picks one. `link` reaches the viewer for the whole session. The session before is over.
+    /// `kept`: what `Privacy::keep` left of it, for this one to go on with as it is (`Privacy::on`);
+    /// what of it is no use any more is put back here.
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal>;
     /// The viewer's words for an error (`when`: e.g. "开始推流时").
     fn explain(&self, e: &anyhow::Error, when: &str) -> String {
         match e.downcast_ref::<ForViewer>().or_else(|| e.chain().find_map(|c| c.downcast_ref::<ForViewer>())) {
@@ -94,11 +96,6 @@ pub trait HostSession: Send + Sync {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// The display streamed: id and name.
     fn display(&self) -> (u32, String);
-    /// A new viewer wants `req`, and this session must end before displays are set up for it
-    /// (its screens are dark, or it holds a virtual display of another size).
-    fn blocks_display_setup(&self, _req: &DisplayRequest) -> bool {
-        false
-    }
     /// Which displays are there and which one the picture comes from: asked about once a second, so
     /// it must be cheap. None: this platform doesn't follow them.
     fn look(&self) -> Option<Seen> {
@@ -136,9 +133,14 @@ pub trait HostSession: Send + Sync {
     fn may_wait_here(&self) -> bool {
         true
     }
-    /// The session is over: let go of displays, virtual displays, keep-awake.
+    /// The session is over: let go of displays, virtual displays, keep-awake (not of what
+    /// `Privacy::keep` gave away).
     fn stop(&self);
 }
+
+/// The privacy screen between two sessions of a viewer that connects again: the cover up, the
+/// displays dark, as they are. Dropping it (on any thread) puts everything back.
+pub type Kept = Box<dyn Any + Send>;
 
 /// How to open the video pipeline.
 pub struct VideoSpec {
@@ -297,6 +299,15 @@ pub trait Privacy: Send {
     }
     /// Displays back (and the stream on the display it started on).
     fn displays_on(&mut self);
+    /// The session ends, but its viewer is coming back: gives away what is on for `Host::open` to
+    /// take over. None: it can't stay (then `displays_on` and `uncover` follow).
+    fn keep(&mut self) -> Option<Kept> {
+        None
+    }
+    /// What this session took over (`Host::open`): whether the cover is up, and the displays dark.
+    fn on(&self) -> (bool, bool) {
+        (false, false)
+    }
 }
 
 /// Files and folders on the host, for the file connection.

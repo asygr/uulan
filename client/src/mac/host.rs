@@ -18,8 +18,8 @@ use uulan_core::work::Work;
 use uulan_host_core::regions::pace::{Admission, Motion, Pacer, Refine, Refiner};
 use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
 use uulan_host_core::{
-    self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Place, Privacy, Refusal,
-    Seen, Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
+    self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, Kept, LinkSource, Place, Privacy,
+    Refusal, Seen, Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
 };
 
 extern "C" {
@@ -31,7 +31,7 @@ swift! {
     fn ls_computer_name() -> *mut c_char;
     fn ls_request_permissions();
     fn ls_hs_displays() -> *mut c_char;
-    fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16) -> *mut c_char;
+    fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16, go_on: bool) -> *mut c_char;
     fn ls_hs_close(id: u64);
     fn ls_hs_look(id: u64) -> u32;
     fn ls_hs_go_to(id: u64, place: u32) -> *mut c_char;
@@ -72,6 +72,9 @@ swift! {
     fn ls_hs_privacy_uncover(id: u64);
     fn ls_hs_privacy_image(id: u64, img: *const u8, len: usize);
     fn ls_hs_privacy_dark(id: u64, on: bool) -> bool;
+    fn ls_hs_privacy_on() -> u32;
+    fn ls_hs_privacy_keep(id: u64) -> bool;
+    fn ls_hs_privacy_drop();
     fn ls_hs_super_screen(id: u64, w: u16, h: u16, scale: u16) -> *mut c_char;
     fn ls_hs_super_screen_keep(id: u64) -> bool;
     fn ls_hs_super_screen_off(id: u64, stream: bool);
@@ -90,7 +93,6 @@ struct Ctx {
     plan: Mutex<Option<Plan>>,
     /// Waiting for the first frame of a resize.
     announce: Mutex<Option<Box<dyn FnOnce(u32, bool) + Send>>>,
-    hotkey: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Region updates (uulan_hs_region_*), once granted.
     regions: Mutex<Option<Regions>>,
     /// When the region encoder thread does what. Locked after `regions` if both are.
@@ -129,6 +131,8 @@ struct Plan {
 }
 
 static CTXS: LazyLock<Mutex<HashMap<u64, Arc<Ctx>>>> = LazyLock::new(Default::default);
+/// Called for ⌃⌥P while the cover is up, which can be longer than a session (`MacKept`).
+static HOTKEY: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn ctx(id: u64) -> Option<Arc<Ctx>> {
@@ -173,8 +177,11 @@ fn swift_error(v: &Value) -> Option<anyhow::Error> {
 }
 
 fn displays() -> Vec<DisplayInfo> {
-    json_of(unsafe { ls_hs_displays() })
-        .as_array()
+    display_list(&json_of(unsafe { ls_hs_displays() }))
+}
+
+fn display_list(v: &Value) -> Vec<DisplayInfo> {
+    v.as_array()
         .map(|a| {
             a.iter()
                 .map(|d| DisplayInfo {
@@ -222,7 +229,7 @@ impl Host for MacPlatform {
         Some(Arc::new(MacFiles))
     }
 
-    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let ctx = Arc::new(Ctx {
             link: link.clone(),
@@ -231,7 +238,6 @@ impl Host for MacPlatform {
             audio: Mutex::new(None),
             plan: Mutex::new(None),
             announce: Mutex::new(None),
-            hotkey: Mutex::new(None),
             regions: Mutex::new(None),
             pace: Mutex::default(),
         });
@@ -239,16 +245,13 @@ impl Host for MacPlatform {
         let peer = cstr(&link.peer().map(|p| p.ip().to_string()).unwrap_or_default());
         let (sw, sh, sc) = req.screen.unwrap_or((0, 0, 0));
         let v = json_of(unsafe {
-            ls_hs_open(id, link.token(), link.raw_fd(), peer.as_ptr(), req.display_id, req.req.0, req.req.1, req.fps, sw, sh, sc)
+            ls_hs_open(id, link.token(), link.raw_fd(), peer.as_ptr(), req.display_id, req.req.0, req.req.1, req.fps, sw, sh, sc, kept.is_some())
         });
         if let Some(why) = v["error"].as_str() {
             CTXS.lock().unwrap().remove(&id);
             return Err(Refusal { status: v["status"].as_u64().unwrap_or(3) as u8, why: why.to_string() });
         }
-        Ok(Box::new(MacSession {
-            id,
-            display: (v["display_id"].as_u64().unwrap_or(0) as u32, v["name"].as_str().unwrap_or("").to_string()),
-        }))
+        Ok(Box::new(MacSession { id, display: v["display_id"].as_u64().unwrap_or(0) as u32, displays: display_list(&v["displays"]) }))
     }
 }
 
@@ -278,16 +281,17 @@ fn pick_codec(spec: &VideoSpec, mac: u32) -> (bool, u32) {
 
 struct MacSession {
     id: u64,
-    display: (u32, String),
+    display: u32,
+    displays: Vec<DisplayInfo>,
 }
 
 impl HostSession for MacSession {
     fn displays(&self) -> Vec<DisplayInfo> {
-        displays()
+        self.displays.clone()
     }
 
     fn display(&self) -> (u32, String) {
-        self.display.clone()
+        (self.display, self.displays.iter().find(|d| d.id == self.display).map(|d| d.name.clone()).unwrap_or_default())
     }
 
     fn look(&self) -> Option<Seen> {
@@ -575,11 +579,18 @@ impl Clipboard for MacClipboard {
 
 struct MacPrivacy(u64);
 
+/// What Swift keeps on this Mac for a viewer that connects again (KeptPrivacy).
+struct MacKept;
+
+impl Drop for MacKept {
+    fn drop(&mut self) {
+        unsafe { ls_hs_privacy_drop() };
+    }
+}
+
 impl Privacy for MacPrivacy {
     fn cover(&mut self, image: Option<Vec<u8>>, on_hotkey: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
-        if let Some(c) = ctx(self.0) {
-            *c.hotkey.lock().unwrap() = Some(Arc::from(on_hotkey));
-        }
+        *HOTKEY.lock().unwrap() = Some(Arc::from(on_hotkey));
         let img = image.unwrap_or_default();
         // Blocks until the windows are up and left out of the capture.
         let v = json_of(unsafe { ls_hs_privacy_cover(self.0, img.as_ptr(), img.len()) });
@@ -591,9 +602,6 @@ impl Privacy for MacPrivacy {
 
     fn uncover(&mut self) {
         unsafe { ls_hs_privacy_uncover(self.0) };
-        if let Some(c) = ctx(self.0) {
-            c.hotkey.lock().unwrap().take();
-        }
     }
 
     fn set_image(&mut self, image: Option<Vec<u8>>) {
@@ -629,6 +637,15 @@ impl Privacy for MacPrivacy {
             ls_hs_super_screen_off(self.0, goes_on);
             ls_hs_privacy_dark(self.0, false);
         }
+    }
+
+    fn keep(&mut self) -> Option<Kept> {
+        unsafe { ls_hs_privacy_keep(self.0) }.then(|| Box::new(MacKept) as Kept)
+    }
+
+    fn on(&self) -> (bool, bool) {
+        let bits = unsafe { ls_hs_privacy_on() };
+        (bits & 1 != 0, bits & 2 != 0)
     }
 }
 
@@ -1255,8 +1272,8 @@ pub extern "C" fn uulan_hs_copied_clear(id: u64) {
 
 /// ⌃⌥P typed at this Mac.
 #[no_mangle]
-pub extern "C" fn uulan_hs_privacy_hotkey(id: u64) {
-    let f = ctx(id).and_then(|c| c.hotkey.lock().unwrap().clone());
+pub extern "C" fn uulan_hs_privacy_hotkey() {
+    let f = HOTKEY.lock().unwrap().clone();
     if let Some(f) = f {
         f();
     }

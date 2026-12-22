@@ -2,7 +2,7 @@
 //! Used with --headless, and as the session behind the launcher on non-Windows systems.
 
 use crate::net::{now_us, Client, Event};
-use crate::session::SessionCtl;
+use crate::session::{Privacy, SessionCtl};
 #[cfg(not(windows))]
 use crate::session::{SessionEnd, SessionRequest};
 use anyhow::Result;
@@ -16,8 +16,8 @@ pub struct HeadlessOptions {
     pub seconds: Option<u64>,
 }
 
-/// Returns Some(reason) if the host went away.
-fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Result<Option<String>> {
+/// Returns Some(reason) if the host went away. `privacy`: what is on at the host.
+fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>, privacy: &mut Privacy) -> Result<Option<String>> {
     let mut dump = match &o.dump {
         Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),
         None => None,
@@ -107,6 +107,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                     }
                 }
                 Event::Privacy(s, why) => {
+                    privacy.state = s;
                     eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host) {why}")
                 }
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
@@ -166,6 +167,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
             let screen = super_screens.pop().unwrap();
             eprintln!("[{:.1} s] super screen: {screen:?}", started.elapsed().as_secs_f64());
             let mode = if screen.is_some() { crate::proto::PRIVACY_MODE_DISPLAYS_OFF } else { crate::proto::PRIVACY_MODE_OFF };
+            privacy.screen = screen;
             client.input.privacy(mode, screen);
         }
         // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in
@@ -247,6 +249,9 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                     client.stats.pending_size.store(0, Relaxed);
                     regions.size = ((ps >> 48) as u32, (ps >> 32) as u32 & 0xFFFF);
                 }
+                if total_frames == 0 && ctl.is_none() {
+                    eprintln!("first picture after {} ms", started.elapsed().as_millis());
+                }
                 total_frames += 1;
                 keyframes += f.key as u64;
                 if let Some(c) = f.capture_us {
@@ -315,8 +320,27 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     Ok(ended)
 }
 
-pub fn run(client: Client, o: &HeadlessOptions) -> Result<()> {
-    if let Some(why) = receive(&client, o, None)? {
+/// `connect` makes another connection (true: the host's privacy screen is on).
+pub fn run(mut client: Client, o: &HeadlessOptions, connect: impl Fn(bool) -> Result<Client>) -> Result<()> {
+    // Test hook: UULAN_TEST_RECONNECT=SECONDS[,SECONDS…]: after that long each, closes the connection to
+    // make the next one, as new settings do. The other hooks start over then, and --seconds.
+    let again = std::env::var("UULAN_TEST_RECONNECT").unwrap_or_default();
+    let mut privacy = Privacy::default();
+    for seconds in again.split(',').filter_map(|s| s.trim().parse().ok()) {
+        if let Some(why) = receive(&client, &HeadlessOptions { dump: None, seconds: Some(seconds) }, None, &mut privacy)? {
+            eprintln!("{why}");
+            return Ok(());
+        }
+        let t = Instant::now();
+        client.closer.coming_back();
+        client = connect(privacy.reapply().is_some())?;
+        client.signal_video_ready();
+        eprintln!("connected again in {} ms", t.elapsed().as_millis());
+        if let Some(mode) = privacy.reapply() {
+            client.input.privacy(mode, privacy.screen);
+        }
+    }
+    if let Some(why) = receive(&client, o, None, &mut privacy)? {
         eprintln!("{why}");
     }
     Ok(())
@@ -361,7 +385,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     ctl.connected.store(true, Relaxed);
     *ctl.host_os.lock().unwrap() = Some(client.info.host_os);
     ctl.notify();
-    match receive(&client, &HeadlessOptions { dump: None, seconds: None }, Some(&ctl)) {
+    match receive(&client, &HeadlessOptions { dump: None, seconds: None }, Some(&ctl), &mut Privacy::default()) {
         Ok(Some(why)) => end.error = Some(format!("连接已断开：{why}")),
         Ok(None) => {}
         Err(e) => end.error = Some(format!("{e:#}")),

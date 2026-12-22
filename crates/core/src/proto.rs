@@ -63,7 +63,7 @@ pub const T_CURSOR_SHAPE: u8 = 0x07;
 pub const T_CURSOR_SET: u8 = 0x08;
 pub const T_RELEASE_ALL: u8 = 0x09;
 pub const T_CLIPBOARD: u8 = 0x0A;
-/// Host -> client before closing: u8 reason.
+/// Host -> client before closing: u8 reason (BYE_*). Client -> host: only BYE_COMING_BACK.
 pub const T_BYE: u8 = 0x0B;
 /// Host -> client: adaptive stream targets (12 B LE).
 pub const T_STREAM_TARGETS: u8 = 0x0C;
@@ -119,6 +119,14 @@ pub const T_CHROMA: u8 = 0x26;
 pub const T_SMALL_PACKETS: u8 = 0x27;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
+/// The viewer closes this connection only to make the next one (new settings): its privacy screen
+/// stays as it is until then. Older hosts ignore it.
+pub const BYE_COMING_BACK: u8 = 3;
+
+/// In the Hello's stream trailer beside `regions::CAP_*`, never in the answer: the viewer had the
+/// privacy screen on when its last session here ended and asks for it again: the host goes on with it
+/// as it is, instead of showing the displays in between.
+pub const HELLO_RESUME_PRIVACY: u32 = 1 << 11;
 
 /// The Hello's codec byte. PREFER_HEVC: H.264 would do, but HEVC is welcome where the host's encoder
 /// is as fast with it ("automatic"); hosts from before it take it for H.264, as they were asked then.

@@ -95,8 +95,9 @@ char *uulan_mobile_build_params(const char *settings_json, const char *password,
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, swap_ctrl_cmd, viewport_w, viewport_h,
-/// screen_w, screen_h, screen_scale} (screen_*: this device's screen in pixels and its scale in
-/// percent; a host with no display of its own makes a virtual one that size).
+/// screen_w, screen_h, screen_scale, resume} (screen_*: this device's screen in pixels and its scale
+/// in percent; a host with no display of its own makes a virtual one that size. resume: from
+/// uulan_net_leave).
 /// NULL on failure, reason in *err (free with uulan_free_string).
 UulanNet *uulan_net_connect(const char *params, char **err);
 
@@ -112,6 +113,9 @@ void uulan_net_start(const UulanNet *h, void *ctx, uulan_frame_cb on_frame, uula
 
 /// Ends the session (no UULAN_EV_CLOSED follows). The handle stays valid until uulan_net_free.
 void uulan_net_close(const UulanNet *h);
+/// The same, to connect again right away: the host's privacy screen stays as it is meanwhile. Returns
+/// `resume` for that connection's `params` (free with uulan_free_string).
+char *uulan_net_leave(const UulanNet *h);
 void uulan_net_free(UulanNet *h);
 
 void uulan_net_key(const UulanNet *h, uint16_t scancode, bool down);

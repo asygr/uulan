@@ -23,9 +23,14 @@ final class SuperScreen {
     /// Plugged in while it is on, as told in the log.
     private var late: [CGDirectDisplayID] = []
     let id: CGDirectDisplayID
+    let spec: VirtualScreen.Spec
+    /// The size picked for it: pixels, scale % (0 × 0: the viewer's screen).
+    let size: (Int, Int, Int)
 
     /// Blocks until the windows' new home is the only display (about a second).
-    init(_ spec: VirtualScreen.Spec) throws {
+    init(_ spec: VirtualScreen.Spec, size: (Int, Int, Int)) throws {
+        self.spec = spec
+        self.size = size
         reals = VirtualScreen.realOnlineDisplays().map(Self.asItIs)
         guard !reals.isEmpty else { throw HostError.capture("no real display to gather windows from") }
         guard let made = VirtualScreen.make(spec) else { throw HostError.capture("macOS 没有建出这块虚拟显示器") }

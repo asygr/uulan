@@ -418,8 +418,8 @@ struct MacSession {
     saved_settings: Settings,
     /// Back to this session's own event loop (file connection results and events).
     tx: mpsc::Sender<Value>,
-    /// The host's privacy screen (re-applied after an in-place reconnect). The answers' notes and
-    /// the fallback for older hosts come from mobile-ffi's own copy.
+    /// The host's privacy screen. The answers' notes, the fallback for older hosts and what an in-place
+    /// reconnect goes on with come from mobile-ffi's own copy.
     privacy: crate::session::Privacy,
     /// Where and with which token the file connection goes (from "connected" / "reconnected").
     file_target: Option<(SocketAddr, u32)>,
@@ -597,10 +597,6 @@ impl MacSession {
         if self.file_clip_bidir {
             self.ensure_file_link();
         }
-        if let Some(mode) = self.privacy.reapply() {
-            self.viewer_cmd(&privacy_cmd(mode, self.privacy.screen)); // the host turned it off with the old session
-        }
-
         self.req.display_id = display_id;
         if let Some(d) = displays.iter().find(|d| d.id == display_id) {
             self.req.native = Some((d.width as u32, d.height as u32));

@@ -5,6 +5,7 @@
 
 use super::capture::{Capture, SecureDesktop};
 use super::clipboard::{self, Clipboard};
+use super::display_off::Dark;
 use super::displays::{self, Display, Target};
 use super::encoder::{EncStats, Encoded, Encoder, Output};
 use super::input::Injector;
@@ -13,6 +14,7 @@ use super::{log, reason};
 use crate::files::{Browse, ClipFiles};
 use crate::net::now_us;
 use crate::proto::*;
+use crate::session::Screen;
 use anyhow::{anyhow, bail, Result};
 use std::any::Any;
 use std::path::{Path, PathBuf};
@@ -54,12 +56,51 @@ impl Host for WinHost {
         reason::for_viewer(e, when)
     }
 
-    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
         let want = Spec::new(req.screen, req.req, req.fps);
         // Monitors that idle turned off come back on, and stay on while the session runs
         // (power.rs): one in deep standby may have dropped off the desktop, leaving nothing.
         let awake = super::power::Awake::hold();
         super::power::wake_monitors();
+        let WinKept { dark, overlay, .. } = kept.and_then(|k| k.downcast().ok()).map_or_else(WinKept::default, |k| *k);
+        let start = match dark.and_then(|d| d.go_on(want, req.display_id)) {
+            Some(s) => s,
+            None => Start::new(want, req.display_id)?,
+        };
+        let l = link.clone();
+        let input = Arc::new(Injector::new(start.on.rect, Box::new(move |app: Option<&str>| l.input_blocked(app))));
+        Ok(Box::new(WinSession {
+            stream: Arc::new(Stream {
+                input,
+                video: Mutex::new(None),
+                want,
+                asked: req.display_id,
+                all: start.all,
+                home: start.home,
+                on: Mutex::new(start.on),
+                stand_in: Mutex::new(start.stand_in),
+                refused: Mutex::new(Vec::new()),
+            }),
+            link,
+            kept: Mutex::new((start.dark, overlay)),
+            awake: Mutex::new(awake),
+            pointer: Mutex::new(Some(super::mouse::Pointer::hold())),
+        }))
+    }
+}
+
+/// What a session starts with.
+struct Start {
+    all: Vec<Display>,
+    home: Option<Display>,
+    on: Display,
+    stand_in: Option<Hold>,
+    dark: Option<(Dark, Option<Screen>)>,
+}
+
+impl Start {
+    /// The monitor the viewer asked for, or a virtual one if there is none.
+    fn new(want: Spec, asked: u32) -> Result<Start, Refusal> {
         let a_real_one = |all: &[Display]| all.iter().any(|d| !d.virt && !d.gone);
         let mut all = displays::all();
         if !a_real_one(&all) {
@@ -74,45 +115,63 @@ impl Host for WinHost {
         // No monitor of its own (off and dropped off, or unplugged): a virtual one the size of
         // the viewer's screen (vdisplay.rs), unless another program keeps one for that.
         let none = !a_real_one(&all) && (all.iter().all(|d| !d.virt) || !super::vdisplay::other_is_on());
-        let mut stand_in = None;
         if none || super::vdisplay::forced() {
             match virtual_one(want) {
-                Ok((h, d)) => {
-                    all = displays::all();
-                    stand_in = Some((h, d));
+                Ok((hold, on)) => {
+                    // It only stands in for a monitor to come, unless it is what's tested.
+                    let home = super::vdisplay::forced().then(|| on.clone());
+                    return Ok(Start { all: displays::all(), home, on, stand_in: Some(hold), dark: None });
                 }
                 Err(e) => log(format!("no monitor, and no virtual one: {e:#}")),
             }
         }
-        let (stand_in, chosen) = match stand_in {
-            Some((h, d)) => (Some(h), Some(d)),
-            None => (None, displays::choose(&all, req.display_id)),
-        };
-        let Some(display) = chosen else {
+        let Some(on) = displays::choose(&all, asked) else {
             log("no display to capture");
             return Err(Refusal { status: 3, why: reason::NO_DISPLAY.into() });
         };
-        let l = link.clone();
-        let input = Arc::new(Injector::new(display.rect, Box::new(move |app: Option<&str>| l.input_blocked(app))));
-        Ok(Box::new(WinSession {
-            all,
-            stream: Arc::new(Stream {
-                input,
-                video: Mutex::new(None),
-                want,
-                asked: req.display_id,
-                // The virtual one only stands in for a monitor to come, unless it is what's tested.
-                home: (stand_in.is_none() || super::vdisplay::forced()).then(|| display.clone()),
-                on: Mutex::new(display.clone()),
-                stand_in: Mutex::new(stand_in),
-                refused: Mutex::new(Vec::new()),
-            }),
-            link,
-            first: display,
-            awake: Mutex::new(awake),
-            pointer: Mutex::new(Some(super::mouse::Pointer::hold())),
-        }))
+        Ok(Start { all, home: Some(on.clone()), on, stand_in: None, dark: None })
     }
+}
+
+/// The privacy screen between two sessions (`Privacy::keep`). Dropped: the monitors come back on
+/// first, then the cover goes.
+#[derive(Default)]
+struct WinKept {
+    dark: Option<KeptDark>,
+    overlay: Option<super::privacy::Overlay>,
+    /// Keeps the monitors and the PC on meanwhile.
+    _awake: Option<super::power::Awake>,
+}
+
+/// 熄屏 between two sessions.
+struct KeptDark {
+    dark: Dark,
+    /// The size picked for it (超级屏); None: the viewer's screen.
+    screen: Option<Screen>,
+    /// `Stream`'s, for after it.
+    stand_in: Option<Hold>,
+    all: Vec<Display>,
+    home: Option<Display>,
+}
+
+impl KeptDark {
+    /// The next session streams the virtual monitor as it is, if that has the size it wants. Else
+    /// the real ones come back on.
+    fn go_on(self, want: Spec, asked: u32) -> Option<Start> {
+        let on = self.dark.monitor().filter(|_| self.dark.spec == dark_spec(self.screen, want));
+        let Some(on) = on else {
+            log("displays off: the virtual monitor is gone, or another size is wanted now");
+            return None;
+        };
+        // For after it, the viewer may have picked another monitor (of those it knows of).
+        let home = self.home.map(|h| self.all.iter().find(|d| d.id == asked).cloned().unwrap_or(h));
+        Some(Start { all: self.all, home, on, stand_in: self.stand_in, dark: Some((self.dark, self.screen)) })
+    }
+}
+
+/// The virtual monitor for 熄屏: `screen` in size (超级屏), or the viewer's own.
+fn dark_spec(screen: Option<Screen>, want: Spec) -> Spec {
+    screen.map_or(want, |s| Spec::new(Some(s), (0, 0), want.hz))
 }
 
 /// The virtual monitor, `want` in size, in place of real ones that aren't there.
@@ -140,6 +199,8 @@ struct Stream {
     want: Spec,
     /// The monitor's number the viewer asked for.
     asked: u32,
+    /// The monitors when it began (before 熄屏, if that was on already).
+    all: Vec<Display>,
     /// The monitor the session is for. None: there was none, only the virtual one.
     home: Option<Display>,
     /// The one it streams.
@@ -318,10 +379,9 @@ impl Files for WinFiles {
 
 struct WinSession {
     link: Arc<SessionLink>,
-    /// The monitors, and the one to stream, when it began.
-    all: Vec<Display>,
-    first: Display,
     stream: Arc<Stream>,
+    /// What it goes on with of the session before, for `privacy`.
+    kept: Mutex<(Option<(Dark, Option<Screen>)>, Option<super::privacy::Overlay>)>,
     /// Keeps the monitors and the PC on, let go when it stops.
     awake: Mutex<Option<super::power::Awake>>,
     /// Keeps a PC without a mouse showing its pointer, let go when it stops.
@@ -330,15 +390,12 @@ struct WinSession {
 
 impl HostSession for WinSession {
     fn displays(&self) -> Vec<DisplayInfo> {
-        displays::infos(&self.all)
+        displays::infos(&self.stream.all)
     }
 
     fn display(&self) -> (u32, String) {
-        (self.first.id, self.first.name.clone())
-    }
-
-    fn blocks_display_setup(&self, req: &DisplayRequest) -> bool {
-        self.stream.stand_in.lock().unwrap().is_some() && self.stream.want != Spec::new(req.screen, req.req, req.fps)
+        let d = self.stream.home.clone().unwrap_or_else(|| self.stream.on.lock().unwrap().clone());
+        (d.id, d.name)
     }
 
     fn look(&self) -> Option<Seen> {
@@ -371,7 +428,7 @@ impl HostSession for WinSession {
         });
         let (tx, rx) = sync_channel(1);
         {
-            let (ctl, display) = (ctl.clone(), self.first.clone());
+            let (ctl, display) = (ctl.clone(), self.stream.on.lock().unwrap().clone());
             std::thread::Builder::new()
                 .name("host-video".into())
                 .spawn(move || video_main(ctl, display, spec, out, tx))?;
@@ -421,7 +478,8 @@ impl HostSession for WinSession {
     }
 
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
-        Some(Box::new(WinPrivacy { overlay: None, dark: None, stream: self.stream.clone() }))
+        let (dark, overlay) = std::mem::take(&mut *self.kept.lock().unwrap());
+        Some(Box::new(WinPrivacy { overlay, dark, stream: self.stream.clone() }))
     }
 
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
@@ -516,7 +574,8 @@ impl uulan_host_core::Clipboard for WinClipboard {
 /// off, the session moved to a virtual monitor (display_off.rs).
 struct WinPrivacy {
     overlay: Option<super::privacy::Overlay>,
-    dark: Option<super::display_off::Dark>,
+    /// 熄屏, and the size picked for it (超级屏).
+    dark: Option<(Dark, Option<Screen>)>,
     stream: Arc<Stream>,
 }
 
@@ -542,19 +601,15 @@ impl Privacy for WinPrivacy {
         true
     }
 
-    fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> Result<()> {
-        let spec = match screen {
-            Some(s) => Spec::new(Some(s), (0, 0), self.stream.want.hz),
-            None => self.stream.want,
-        };
-        let (d, virt) = super::display_off::Dark::start(spec)?;
-        self.dark = Some(d);
+    fn displays_off(&mut self, screen: Option<Screen>) -> Result<()> {
+        let (d, virt) = Dark::start(dark_spec(screen, self.stream.want))?;
+        self.dark = Some((d, screen));
         // Nothing to see there: the monitors rather come back on.
         self.stream.move_to(virt).inspect_err(|_| self.displays_on())
     }
 
     fn keep_off(&mut self) -> Result<()> {
-        let Some(d) = &mut self.dark else { return Ok(()) };
+        let Some((d, _)) = &mut self.dark else { return Ok(()) };
         super::desktop::follow();
         d.keep()?;
         self.stream.place();
@@ -562,7 +617,7 @@ impl Privacy for WinPrivacy {
     }
 
     fn displays_on(&mut self) {
-        let Some(d) = self.dark.take() else { return };
+        let Some((d, _)) = self.dark.take() else { return };
         let (back, hold) = d.end(self.stream.home.as_ref());
         // No monitor came back: the virtual one stands in for it now.
         if hold.is_some() {
@@ -573,6 +628,23 @@ impl Privacy for WinPrivacy {
         if let Some(d) = back.filter(|_| self.stream.virt().is_none()) {
             self.stream.switch(d);
         }
+    }
+
+    fn keep(&mut self) -> Option<Kept> {
+        let overlay = Some(self.overlay.take()?);
+        let s = &self.stream;
+        let dark = self.dark.take().map(|(dark, screen)| KeptDark {
+            dark,
+            screen,
+            stand_in: s.stand_in.lock().unwrap().take(),
+            all: s.all.clone(),
+            home: s.home.clone(),
+        });
+        Some(Box::new(WinKept { dark, overlay, _awake: super::power::Awake::hold() }))
+    }
+
+    fn on(&self) -> (bool, bool) {
+        (self.overlay.is_some(), self.dark.is_some())
     }
 }
 

@@ -129,7 +129,9 @@ pub struct Dark {
     saved: Option<Layout>,
     /// Plugged in, but not on the desktop when it began: they stay off after it, too.
     off: Vec<Target>,
+    /// The virtual monitor, and what it was asked to be.
     hold: Option<vdisplay::Hold>,
+    pub spec: Spec,
     /// When a monitor that came on by itself went off again, in the last minute.
     again: Vec<Instant>,
     /// Since when they can't be kept off.
@@ -149,7 +151,7 @@ impl Dark {
         super::desktop::follow();
         let hold = vdisplay::acquire(spec)?;
         let target = hold.target;
-        let mut dark = Dark { saved: None, off: displays::left_out(), hold: Some(hold), again: Vec::new(), failing: None };
+        let mut dark = Dark { saved: None, off: displays::left_out(), hold: Some(hold), spec, again: Vec::new(), failing: None };
         let (real, saved) = only(target)?;
         if real > 0 {
             dark.saved = Some(saved);
@@ -159,6 +161,13 @@ impl Dark {
             .ok_or_else(|| anyhow!("实体显示器 5 秒内没有关掉"))?;
         let v = all.into_iter().next().ok_or_else(|| anyhow!("虚拟显示器不见了"))?;
         Ok((dark, v))
+    }
+
+    /// The virtual monitor, if it is still there.
+    pub fn monitor(&self) -> Option<Display> {
+        super::desktop::follow();
+        let target = self.hold.as_ref()?.target;
+        displays::all().into_iter().find(|d| d.target == target && !d.gone)
     }
 
     /// Looked at about once a second: a monitor that came on by itself (plugged in, or woken up)

@@ -762,7 +762,7 @@ pub(super) fn connect(addr: &str, port: u16, params: &crate::net::Params) -> Res
         return Ok(client);
     }
     log_crumb("4:4:4 granted without region updates, this GPU can't decode it: again in 4:2:0");
-    drop(client);
+    client.closer.coming_back();
     crate::net::connect(addr, port, &crate::net::Params { chroma_444: false, ..params.clone() })
 }
 

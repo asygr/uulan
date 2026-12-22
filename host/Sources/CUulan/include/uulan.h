@@ -36,7 +36,7 @@ void uulan_free_string(char *s);
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
 /// screen_scale, regions (ask for region updates), decodes_444 (this viewer decodes HEVC
-/// 4:4:4)}. NULL on failure, reason in *err.
+/// 4:4:4), resume (from uulan_net_leave)}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
 char *uulan_net_info(const UulanNet *h);
@@ -46,6 +46,9 @@ void uulan_net_start(const UulanNet *h, void *ctx, uulan_frame_cb on_frame, uula
                      uulan_release_cb release);
 /// Ends the session (no UULAN_EV_CLOSED follows). The handle stays valid until uulan_net_free.
 void uulan_net_close(const UulanNet *h);
+/// The same, to connect again right away: the host's privacy screen stays as it is meanwhile. Returns
+/// `resume` for that connection's `params` (free with uulan_free_string).
+char *uulan_net_leave(const UulanNet *h);
 void uulan_net_free(UulanNet *h);
 
 void uulan_net_key(const UulanNet *h, uint16_t scancode, bool down);
@@ -290,7 +293,7 @@ void uulan_hs_copied_files(uint64_t id, const char *paths_json);
 void uulan_hs_copied_image(uint64_t id, const uint8_t *png, size_t len);
 void uulan_hs_copied_clear(uint64_t id);
 /// ⌃⌥P typed at this Mac while the privacy screen is up.
-void uulan_hs_privacy_hotkey(uint64_t id);
+void uulan_hs_privacy_hotkey(void);
 
 /// Self-test: the host on `port` (NULL, or the error: free with uulan_free_string), off, the
 /// current viewer disconnected, whether a session is up; files the viewer copies kept for

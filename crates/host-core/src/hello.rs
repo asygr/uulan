@@ -88,6 +88,11 @@ impl Hello {
         self.stream.unwrap_or(0) & uulan_core::regions::CAP_H264_TOO != 0
     }
 
+    /// The viewer is back, and had the privacy screen on: it goes on as it is.
+    pub fn resume_privacy(&self) -> bool {
+        self.stream.unwrap_or(0) & HELLO_RESUME_PRIVACY != 0
+    }
+
     /// For tests and tools: the bytes a viewer sends.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(64);
@@ -252,6 +257,10 @@ mod tests {
             assert_eq!(Hello { flags: 0, ..full }.grant_stream(CAP_HEVC_REGIONS), dual);
             let single = Hello { stream: Some(CAP_REGIONS | CAP_TIERS | CAP_444), ..c };
             assert_eq!(single.grant_stream(CAP_HEVC_REGIONS), CAP_REGIONS | CAP_TIERS | CAP_444);
+            // Back for its privacy screen: nothing the answer grants.
+            let back = Hello { stream: Some(dual | HELLO_RESUME_PRIVACY), ..h.clone() };
+            assert!(back.resume_privacy() && !h.resume_privacy());
+            assert_eq!(back.grant_stream(CAP_HEVC_REGIONS), dual);
         }
         assert_eq!(h.grant_stream(CAP_HEVC_REGIONS), 0);
         let mut old = h.encode();

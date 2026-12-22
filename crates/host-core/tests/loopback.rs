@@ -11,6 +11,8 @@ use uulan_host_core::*;
 
 const NATIVE: (u32, u32) = (2560, 1440);
 
+type Hotkey = Box<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct Seen {
     keys: Vec<(u16, bool)>,
@@ -19,6 +21,7 @@ struct Seen {
     rates: Vec<(u32, u32)>,
     resizes: Vec<(u32, u32)>,
     privacy: Vec<&'static str>,
+    hotkey: Option<Hotkey>,
     texts: Vec<String>,
     stopped: bool,
 }
@@ -54,8 +57,10 @@ impl Host for FakeHost {
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![DisplayInfo { id: 1, width: NATIVE.0 as u16, height: NATIVE.1 as u16, main: true, name: "Fake".into() }]
     }
-    fn open(&self, _req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
-        Ok(Box::new(FakeSession { seen: self.seen.clone(), link, desk: self.desk.clone(), video: Mutex::new(None) }))
+    fn open(&self, _req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
+        self.seen.lock().unwrap().privacy.push("open");
+        let kept = Mutex::new(kept.map(|k| k.downcast::<FakeKept>().unwrap()));
+        Ok(Box::new(FakeSession { seen: self.seen.clone(), link, desk: self.desk.clone(), video: Mutex::new(None), kept }))
     }
 }
 
@@ -64,6 +69,7 @@ struct FakeSession {
     link: Arc<SessionLink>,
     desk: Option<Arc<Desk>>,
     video: Mutex<Option<Arc<FakeVideo>>>,
+    kept: Mutex<Option<Box<FakeKept>>>,
 }
 
 impl HostSession for FakeSession {
@@ -119,7 +125,7 @@ impl HostSession for FakeSession {
         Some(Arc::new(FakeClipboard(self.seen.clone())))
     }
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
-        Some(Box::new(FakePrivacy(self.seen.clone())))
+        Some(Box::new(FakePrivacy { seen: self.seen.clone(), kept: self.kept.lock().unwrap().take() }))
     }
     fn look(&self) -> Option<uulan_host_core::Seen> {
         let desk = self.desk.as_ref()?;
@@ -211,15 +217,36 @@ impl Clipboard for FakeClipboard {
     fn stop(&self) {}
 }
 
-struct FakePrivacy(Arc<Mutex<Seen>>);
+struct FakePrivacy {
+    seen: Arc<Mutex<Seen>>,
+    kept: Option<Box<FakeKept>>,
+}
+
+/// The cover, up between two sessions.
+struct FakeKept(Arc<Mutex<Seen>>);
+
+impl Drop for FakeKept {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().privacy.push("uncover");
+    }
+}
 
 impl Privacy for FakePrivacy {
-    fn cover(&mut self, _: Option<Vec<u8>>, _: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
-        self.0.lock().unwrap().privacy.push("cover");
+    fn cover(&mut self, _: Option<Vec<u8>>, hotkey: Hotkey) -> anyhow::Result<String> {
+        self.kept = Some(Box::new(FakeKept(self.seen.clone())));
+        let mut s = self.seen.lock().unwrap();
+        s.privacy.push("cover");
+        s.hotkey = Some(hotkey);
         Ok("fake".into())
     }
     fn uncover(&mut self) {
-        self.0.lock().unwrap().privacy.push("uncover");
+        self.kept = None;
+    }
+    fn keep(&mut self) -> Option<Kept> {
+        Some(self.kept.take()?)
+    }
+    fn on(&self) -> (bool, bool) {
+        (self.kept.is_some(), false)
     }
     fn set_image(&mut self, _: Option<Vec<u8>>) {}
     fn displays_off(&mut self, _: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
@@ -246,6 +273,7 @@ fn params(password: &str) -> Params {
         viewport: None,
         screen: None,
         regions: false,
+        resume_privacy: false,
     }
 }
 
@@ -390,6 +418,77 @@ fn the_picture_follows_the_displays() {
         wait_for("the viewer to hear", || client.stats.pending_size.load(Relaxed) >> 32 == ((size.0 as u64) << 16 | size.1 as u64));
         let first = client.stats.pending_size.load(Relaxed) as u32;
         wait_for("a frame of it", || client.frames.try_iter().any(|f| f.id >= first));
+    }
+}
+
+/// A viewer that connects again (new settings, a broken network) finds its privacy screen as it
+/// was: the displays don't show in between. Everybody else finds them as they were before it.
+#[test]
+fn the_privacy_screen_waits_for_a_viewer_that_comes_back() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(FakeHost { seen: seen.clone(), ..Default::default() }), opts).unwrap();
+    let connect = |resume_privacy| net::connect("127.0.0.1", server.port(), &Params { resume_privacy, ..params("pw") }).unwrap();
+    let privacy = |c: &net::Client| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            if let Ok(Event::Privacy(state, _)) = c.events.recv_timeout(Duration::from_millis(100)) {
+                return state;
+            }
+        }
+        panic!("the viewer hears nothing of its privacy screen");
+    };
+    // What happened since the last look.
+    let new = || std::mem::take(&mut seen.lock().unwrap().privacy);
+    let covered = |resume| {
+        let c = connect(resume);
+        c.input.privacy(PRIVACY_MODE_COVER, None);
+        assert_eq!(privacy(&c), PRIVACY_ON);
+        c
+    };
+
+    // It says that it is coming back.
+    let c = covered(false);
+    c.closer.coming_back();
+    let c = connect(true);
+    assert_eq!(privacy(&c), PRIVACY_ON, "told without asking");
+    assert_eq!(new(), ["open", "cover", "open"]);
+    // Its old connection was not even closed (a broken network, which only the viewer noticed).
+    let c2 = connect(true);
+    assert_eq!(privacy(&c2), PRIVACY_ON);
+    drop(c);
+    c2.input.privacy(PRIVACY_MODE_OFF, None);
+    assert_eq!(privacy(&c2), PRIVACY_OFF);
+    assert_eq!(new(), ["open", "uncover"]);
+    drop(c2);
+
+    // Just closed: at once, whoever comes next.
+    drop(covered(false));
+    wait_for("the cover to come down", || seen.lock().unwrap().privacy.contains(&"uncover"));
+    new();
+    // Coming back, but another one is first: the displays are back before it looks at them.
+    covered(false).closer.coming_back();
+    drop(connect(false));
+    assert_eq!(new(), ["open", "cover", "uncover", "open"]);
+    // One takes over from a viewer that stays connected.
+    let c = covered(false);
+    drop(connect(false));
+    drop(c);
+    assert_eq!(new(), ["open", "cover", "uncover", "open"]);
+
+    // Not back yet, and the person at the host has enough of it: the shortcut, or the host's window.
+    for by_shortcut in [true, false] {
+        covered(false).closer.coming_back();
+        wait_for("the session to end", || seen.lock().unwrap().stopped);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(new(), ["open", "cover"]);
+        if by_shortcut {
+            seen.lock().unwrap().hotkey.take().unwrap()();
+        } else {
+            server.disconnect();
+        }
+        wait_for("the cover to come down", || new() == ["uncover"]);
+        seen.lock().unwrap().stopped = false;
     }
 }
 
