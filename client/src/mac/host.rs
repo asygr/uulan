@@ -3,6 +3,7 @@
 //! (host/Sources/UulanMac/HostAdapters.swift): capture + encode, input, pointer, pasteboard,
 //! privacy windows. Rust calls `ls_hs_*`; Swift calls back `uulan_hs_*` with the session's id.
 
+use super::pool::swift;
 use super::{cstr, take};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -24,6 +25,9 @@ use uulan_host_core::{
 extern "C" {
     /// libSystem: nonzero on the main thread.
     fn pthread_main_np() -> i32;
+}
+
+swift! {
     fn ls_computer_name() -> *mut c_char;
     fn ls_request_permissions();
     fn ls_hs_displays() -> *mut c_char;

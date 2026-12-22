@@ -5,7 +5,9 @@
 mod viewer_files_test;
 mod clip;
 mod host;
+mod pool;
 
+use pool::swift;
 use uulan_core::config::{Config, Settings};
 use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
@@ -25,10 +27,13 @@ use std::time::Duration;
 type EventCb = extern "C" fn(*mut c_void, *const c_char);
 
 extern "C" {
+    fn ls_free(p: *mut c_char);
+}
+
+swift! {
     fn ls_init(selftest: bool);
     fn ls_selftest(seconds: i32) -> i32;
     fn ls_host_probe();
-    fn ls_free(p: *mut c_char);
     fn ls_computer_name() -> *mut c_char;
     fn ls_interface_kinds() -> *mut c_char;
     fn ls_hevc_decode_supported() -> bool;
