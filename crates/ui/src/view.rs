@@ -575,13 +575,8 @@ impl MainView {
         let sessions: Vec<(String, u16, bool)> = s.running.iter().map(|r| (r.addr.clone(), r.port, r.connected())).collect();
         let session_at = |a: &str, p: u16| sessions.iter().find(|(x, y, _)| x == a && *y == p).map(|(_, _, c)| *c);
         let found = s.found.clone();
-        let recent: Vec<_> = s
-            .cfg
-            .hosts
-            .iter()
-            .filter(|h| !s.found.iter().any(|f| f.addr.to_string() == h.addr && f.port == h.port))
-            .cloned()
-            .collect();
+        let mut recent = unlisted_sessions(&s.running, |a, p| s.found_for(a, p).is_some() || s.cfg.host(a, p).is_some());
+        recent.extend(s.cfg.hosts.iter().filter(|h| s.found_for(&h.addr, h.port).is_none()).cloned());
 
         let mut list = list_group(&theme);
         if found.is_empty() {

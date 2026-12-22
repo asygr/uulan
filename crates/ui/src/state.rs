@@ -108,6 +108,16 @@ impl Running {
     }
 }
 
+/// Sessions to devices that neither list has (`listed`): an address typed in, not saved before the
+/// session ends. As entries for the list, so they can be seen and ended there like the others.
+pub fn unlisted_sessions(running: &[Running], listed: impl Fn(&str, u16) -> bool) -> Vec<SavedHost> {
+    running
+        .iter()
+        .filter(|r| !listed(&r.addr, r.port))
+        .map(|r| SavedHost { addr: r.addr.clone(), port: r.port, password: r.password.clone(), ..Default::default() })
+        .collect()
+}
+
 pub struct Message {
     pub error: bool,
     pub text: String,
@@ -992,7 +1002,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::LoopCheck;
+    use super::{unlisted_sessions, LoopCheck, Running};
 
     #[test]
     fn refuses_connections_that_loop_back() {
@@ -1006,5 +1016,23 @@ mod tests {
         // The same computer on another of its addresses, known by name.
         let by_name = LoopCheck { same_name: true, ..controlled };
         assert!(by_name.refuse("203.0.113.10", 47800).is_some());
+    }
+
+    #[test]
+    fn a_session_in_no_list_gets_a_row_of_its_own() {
+        let running = |addr: &str, port| Running {
+            id: 0,
+            ctl: Default::default(),
+            addr: addr.into(),
+            port,
+            name: addr.into(),
+            password: "1234".into(),
+            remember: true,
+            started: Default::default(),
+        };
+        let all = [running("203.0.113.9", 47800), running("203.0.113.9", 47930)];
+        let rows = unlisted_sessions(&all, |a, p| a == "203.0.113.9" && p == 47800);
+        assert_eq!(rows.iter().map(|h| (h.addr.as_str(), h.port)).collect::<Vec<_>>(), [("203.0.113.9", 47930)]);
+        assert!(unlisted_sessions(&all, |_, _| true).is_empty());
     }
 }
