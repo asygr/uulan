@@ -385,6 +385,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     privacy::show_pointer();
     // Staged by a session that did not end cleanly.
     crate::files::clean_stage(&user_stage());
+    crate::files::clean_clip_images();
     uulan_host_core::set_log(|line| log(line));
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
     let core = uulan_host_core::Server::start(

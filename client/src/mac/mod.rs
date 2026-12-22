@@ -77,6 +77,7 @@ pub fn init(selftest: bool) {
     uulan_core::set_log_hook(|s| eprintln!("{s}"));
     // Staged for copy-paste by sessions that did not end cleanly.
     files::clean_stage(&files::stage_root(&std::env::temp_dir()));
+    files::clean_clip_images();
     let kinds = take(unsafe { ls_interface_kinds() }).unwrap_or_default();
     uulan_core::discovery::set_interface_kinds(
         kinds

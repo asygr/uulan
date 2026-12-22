@@ -163,6 +163,7 @@ pub unsafe extern "C" fn uulan_free_bytes(p: *mut u8, len: usize) {
 
 pub(crate) fn mobile_init_impl(data_dir: &str, download_dir: &str) {
     uulan_core::set_log_hook(write_log);
+    files::clean_clip_images();
     if !data_dir.trim().is_empty() {
         let data = PathBuf::from(data_dir);
         let _ = std::fs::create_dir_all(&data);
