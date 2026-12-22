@@ -773,6 +773,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         os: host.os(),
         caps: host.caps(),
         stream: hello.stream.map(|_| if info.regions { stream } else { 0 }),
+        device_id: uulan_core::device::id().to_string(),
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);
     link.cursor_scale.store(geometry.cursor_scale().to_bits(), Relaxed);

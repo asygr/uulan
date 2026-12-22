@@ -86,6 +86,9 @@ pub struct Running {
     pub port: u16,
     pub password: String,
     pub remember: bool,
+    /// The saved device its password came from (address, port): replaced by this one once
+    /// connected, when it is the same device at an older address.
+    pub replaces: Option<(String, u16)>,
 }
 
 impl Running {
@@ -339,13 +342,20 @@ impl AppState {
             self.page = Page::Host;
         }
         if let Some(req) = launch.connect {
-            self.start_session(req, true, cx);
+            self.start_session(req, true, None, cx);
         }
     }
 
     fn handle(&mut self, m: Msg, cx: &mut Context<Self>) {
         match m {
-            Msg::Found(f) => self.found = f,
+            Msg::Found(f) => {
+                self.found = f;
+                // Saved devices follow their device id to a new address.
+                if self.cfg.follow(&self.found) {
+                    self.cfg.save();
+                    self.sync_probes();
+                }
+            }
             Msg::Scanning(b) => self.scanning = b,
             Msg::Hevc(b) => self.hevc = Some(b),
             Msg::Wake => {
@@ -356,7 +366,7 @@ impl AppState {
             Msg::SessionDone(end) => self.finish(end),
             Msg::HostStatus(p) => self.host_peer = p,
             Msg::Tray(c) => self.tray(c, cx),
-            Msg::Connect(req) if self.running.is_none() => self.start_session(req, true, cx),
+            Msg::Connect(req) if self.running.is_none() => self.start_session(req, true, None, cx),
             Msg::Connect(req) => self.set_message(true, format!("已经有一个会话在进行，没有连接 {}", req.addr)),
             Msg::UpdateChecked(r) => {
                 let u = &mut self.update;
@@ -533,12 +543,22 @@ impl AppState {
 
     pub fn forget(&mut self, addr: &str, port: u16) {
         self.cfg.hosts.retain(|h| !(h.addr == addr && h.port == port));
-        *self.scanner.saved.lock().unwrap() = self.cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
+        self.sync_probes();
         self.cfg.save();
+    }
+
+    /// The scanner asks the saved devices directly too.
+    fn sync_probes(&self) {
+        *self.scanner.saved.lock().unwrap() = self.cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
     }
 
     pub fn found_for(&self, addr: &str, port: u16) -> Option<&Found> {
         self.found.iter().find(|f| f.addr.to_string() == addr && f.port == port)
+    }
+
+    /// The saved device a discovered one is (by its device id, address, or name: `Config::saved_for`).
+    pub fn saved_for(&self, f: &Found) -> Option<&SavedHost> {
+        self.cfg.saved_for(f, &self.found).map(|i| &self.cfg.hosts[i])
     }
 
     /// Native size of the display that would be streamed from `target`, if known.
@@ -595,8 +615,8 @@ impl AppState {
         s
     }
 
-    /// Connect button.
-    pub fn connect(&mut self, target: &str, password: &str, cx: &mut Context<Self>) {
+    /// Connect button. `replaces`: the saved device the form was filled from (address, port).
+    pub fn connect(&mut self, target: &str, password: &str, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
@@ -624,10 +644,10 @@ impl AppState {
             screen: None,
         };
         let remember = self.remember;
-        self.start_session(req, remember, cx);
+        self.start_session(req, remember, replaces, cx);
     }
 
-    fn start_session(&mut self, req: SessionRequest, remember: bool, cx: &mut Context<Self>) {
+    fn start_session(&mut self, req: SessionRequest, remember: bool, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
         let tx = self.tx.clone();
         let wake = self.tx.clone();
         let ctl = SessionCtl {
@@ -645,6 +665,7 @@ impl AppState {
                     settings: req.settings.clone(),
                     display_id: req.display_id,
                     host_name: None,
+                    host_id: None,
                     displays: Vec::new(),
                     host_os: None,
                     error: Some(why),
@@ -658,7 +679,7 @@ impl AppState {
                 self.cfg.save();
                 self.scanner.paused.store(true, Relaxed);
                 self.message = None;
-                self.running = Some(Running { ctl, addr, port, password, remember });
+                self.running = Some(Running { ctl, addr, port, password, remember, replaces });
             }
             Err(e) => self.set_message(true, format!("无法启动会话线程：{e}")),
         }
@@ -706,17 +727,22 @@ impl AppState {
         let Some(r) = self.running.take() else { return };
         self.cfg.settings = end.settings;
         if let Some(name) = end.host_name {
-            self.cfg.remember(SavedHost {
-                addr: r.addr.clone(),
-                port: r.port,
-                name,
-                password: if r.remember { r.password.clone() } else { String::new() },
-                display_id: end.display_id,
-                last_used: unix_now(),
-                os: end.host_os,
-            });
+            let replaces = r.replaces.as_ref().map(|(a, p)| (a.as_str(), *p));
+            self.cfg.remember(
+                SavedHost {
+                    addr: r.addr.clone(),
+                    port: r.port,
+                    name,
+                    password: if r.remember { r.password.clone() } else { String::new() },
+                    display_id: end.display_id,
+                    last_used: unix_now(),
+                    os: end.host_os,
+                    id: end.host_id.unwrap_or_default(),
+                },
+                replaces,
+            );
             self.display_id = end.display_id;
-            *self.scanner.saved.lock().unwrap() = self.cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
+            self.sync_probes();
         }
         self.cfg.save();
         self.message = Some(match end.error {

@@ -18,6 +18,9 @@ pub struct Found {
     /// OS_MAC / OS_WINDOWS.
     #[allow(dead_code)]
     pub os: u8,
+    /// The host's `device::id()`, the same on all its addresses and after it gets a new one
+    /// ("": a host older than it).
+    pub id: String,
 }
 
 /// This machine's IPv4 addresses with their link kind (1 wired, 2 Wi-Fi, 0 other), for the
@@ -254,10 +257,11 @@ fn parse_reply(p: &[u8], from: Ipv4Addr) -> Option<Found> {
             links.push((Ipv4Addr::new(a, b, c, d), k));
         }
     }
-    // Then the host OS (absent from Mac hosts that predate it).
+    // Then the host OS (absent from Mac hosts that predate it), then its device id.
     let os = r.u8().unwrap_or(OS_MAC);
+    let id = r.str8().unwrap_or_default();
     let mac_via = links.iter().find(|(ip, _)| *ip == from).map(|(_, k)| kind_name(*k)).unwrap_or("");
-    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os })
+    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os, id })
 }
 
 fn request() -> Vec<u8> {
@@ -419,7 +423,7 @@ fn search(
                 if let Some(f) = parse_reply(&buf[..n], *from.ip()) {
                     // The same Mac answers once per network it shares with us (e.g. wired and Wi-Fi):
                     // keep every LAN address, but drop loopback when a LAN address exists.
-                    let same = |x: &Found| x.name == f.name && x.port == f.port;
+                    let same = |x: &Found| x.port == f.port && if x.id.is_empty() || f.id.is_empty() { x.name == f.name } else { x.id == f.id };
                     if found.iter().any(|x| same(x) && x.addr == f.addr) {
                         continue;
                     }
@@ -568,6 +572,25 @@ mod tests {
         };
         let found = search(NOBODY, &saved, WAIT, slow);
         assert!(found.iter().any(|f| f.name == "sweep"), "{found:?}");
+    }
+
+    #[test]
+    fn replies_carry_the_device_id() {
+        let reply = |id: Option<&str>| {
+            let mut w = Writer::with_capacity(64);
+            w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(DEFAULT_PORT).str8("Mac mini");
+            write_displays(&mut w, &[]);
+            w.u8(1).bytes(&[192, 168, 8, 3]).u8(2).u8(OS_MAC);
+            if let Some(id) = id {
+                w.str8(id);
+            }
+            w.0
+        };
+        let from = Ipv4Addr::new(192, 168, 8, 3);
+        let f = parse_reply(&reply(Some("0123456789abcdef0123456789abcdef")), from).unwrap();
+        assert_eq!((f.id.as_str(), f.mac_via, f.os), ("0123456789abcdef0123456789abcdef", "Wi-Fi", OS_MAC));
+        // A host older than it.
+        assert_eq!(parse_reply(&reply(None), from).unwrap().id, "");
     }
 
     #[test]

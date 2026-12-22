@@ -308,6 +308,7 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
     [
         "event": event,
         "host_name": i.hostName,
+        "host_id": i.hostId,
         "host_os": Int(i.hostOS),
         "caps": Int(i.caps),
         "display_id": Int(i.displayId),

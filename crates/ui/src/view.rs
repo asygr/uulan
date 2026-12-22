@@ -16,7 +16,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, FPS_CHOICES};
+use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, SavedHost, FPS_CHOICES};
 use uulan_core::discovery::Found;
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
@@ -93,7 +93,19 @@ pub struct MainView {
     /// We minimized this window for a session and should bring it back when it ends.
     minimized_for_session: bool,
     seen_epoch: u64,
+    /// The saved device the connect form was filled from, while the address field still says
+    /// what it was filled with.
+    picked: Option<Picked>,
     _subs: Vec<Subscription>,
+}
+
+/// A saved device in the connect form.
+struct Picked {
+    /// The address field as it was filled.
+    text: String,
+    /// The saved entry: its address and port then, and its device id.
+    from: (String, u16),
+    id: String,
 }
 
 fn res_choices() -> Choices {
@@ -246,11 +258,13 @@ impl MainView {
             host_pw_error: None,
             minimized_for_session: false,
             seen_epoch: 0,
+            picked: None,
             _subs: subs,
         };
         // Preselect the most recent device.
         if let Some(h) = v.state.read(cx).cfg.hosts.first().cloned() {
-            v.pick(&h.addr, h.port, window, cx);
+            let (addr, port) = (h.addr.clone(), h.port);
+            v.pick(&addr, port, Some(h), window, cx);
         }
         v
     }
@@ -287,10 +301,11 @@ impl MainView {
         parse_target(&self.addr.read(cx).value())
     }
 
-    /// Fills the connect form for a device.
-    fn pick(&mut self, addr: &str, port: u16, window: &mut Window, cx: &mut Context<Self>) {
+    /// Fills the connect form for a device at `addr`, with what is saved for it (`saved`, which
+    /// may be at an older address).
+    fn pick(&mut self, addr: &str, port: u16, saved: Option<SavedHost>, window: &mut Window, cx: &mut Context<Self>) {
         let text = target_string(addr, port);
-        let saved = self.state.read(cx).cfg.host(addr, port).cloned();
+        self.picked = saved.as_ref().map(|h| Picked { text: text.clone(), from: (h.addr.clone(), h.port), id: h.id.clone() });
         self.addr.update(cx, |i, cx| i.set_value(text, window, cx));
         let pw = saved.as_ref().map(|h| h.password.clone()).unwrap_or_default();
         self.password.update(cx, |i, cx| i.set_value(pw, window, cx));
@@ -339,21 +354,26 @@ impl MainView {
 
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
+        let typed = self.addr.read(cx).value().trim().to_string();
         // One host on the LAN (possibly over several networks) and nothing typed yet: pick it.
-        let auto = if s.running.is_none() && self.addr.read(cx).value().trim().is_empty() && !s.found.is_empty() {
+        let auto = if s.running.is_none() && typed.is_empty() && !s.found.is_empty() {
             let f0 = &s.found[0];
-            s.found.iter().all(|f| f.name == f0.name && f.port == f0.port).then(|| (f0.addr.to_string(), f0.port))
+            s.found
+                .iter()
+                .all(|f| f.name == f0.name && f.port == f0.port)
+                .then(|| (f0.addr.to_string(), f0.port, s.saved_for(f0).cloned()))
         } else {
             None
-        };
+        }
+        .or_else(|| self.moved_pick(s, &typed));
         let epoch = s.session_epoch;
         let connected = s.running.as_ref().is_some_and(|r| r.connected());
         let hide = s.cfg.ui.hide_during_session;
         let hevc = s.hevc;
         let res = s.cfg.settings.max_resolution;
         let codec_pref = s.cfg.settings.codec;
-        if let Some((a, p)) = auto {
-            self.pick(&a, p, window, cx);
+        if let Some((a, p, saved)) = auto {
+            self.pick(&a, p, saved, window, cx);
         } else {
             self.target_changed(window, cx);
         }
@@ -394,11 +414,25 @@ impl MainView {
         cx.notify();
     }
 
+    /// The saved device in the form now answers on another address (the router gave it a new
+    /// one): the form follows it, unless something else was typed since.
+    fn moved_pick(&self, s: &AppState, typed: &str) -> Option<(String, u16, Option<SavedHost>)> {
+        let p = self.picked.as_ref().filter(|p| p.text == typed && s.running.is_none())?;
+        let (addr, port) = parse_target(typed)?;
+        if s.found_for(&addr, port).is_some() {
+            return None;
+        }
+        let is_picked = |h: &SavedHost| if p.id.is_empty() { (h.addr.as_str(), h.port) == (p.from.0.as_str(), p.from.1) } else { h.id == p.id };
+        let f = s.found.iter().find(|f| s.saved_for(f).is_some_and(is_picked))?;
+        Some((f.addr.to_string(), f.port, s.saved_for(f).cloned()))
+    }
+
     fn connect(&mut self, cx: &mut Context<Self>) {
         let target = self.addr.read(cx).value().to_string();
         let pw = self.password.read(cx).value().to_string();
+        let replaces = self.picked.as_ref().filter(|p| p.text == target.trim()).map(|p| p.from.clone());
         self.state.update(cx, |s, cx| {
-            s.connect(&target, &pw, cx);
+            s.connect(&target, &pw, replaces, cx);
             cx.notify();
         });
     }
@@ -561,12 +595,15 @@ impl MainView {
         let busy = s.running.is_some();
         let scanning = s.scanning;
         let found = s.found.clone();
+        // Saved devices that aren't in the list above under any address.
+        let online: Vec<usize> = s.found.iter().filter_map(|f| s.cfg.saved_for(f, &s.found)).collect();
         let recent: Vec<_> = s
             .cfg
             .hosts
             .iter()
-            .filter(|h| !s.found.iter().any(|f| f.addr.to_string() == h.addr && f.port == h.port))
-            .cloned()
+            .enumerate()
+            .filter(|(i, h)| !online.contains(i) && !s.found.iter().any(|f| f.addr.to_string() == h.addr && f.port == h.port))
+            .map(|(_, h)| h.clone())
             .collect();
 
         let mut list = list_group(&theme);
@@ -591,7 +628,7 @@ impl MainView {
                 let selected = target.as_ref().is_some_and(|(a, p)| *a == h.addr && *p == h.port);
                 let title = if h.name.is_empty() { h.addr.clone() } else { h.name.clone() };
                 let sub = format!("{}  ·  离线或未响应", target_string(&h.addr, h.port));
-                let (a, p) = (h.addr.clone(), h.port);
+                let (a, p, saved) = (h.addr.clone(), h.port, h.clone());
                 let (a2, p2) = (h.addr.clone(), h.port);
                 g = g.child(
                     list_row(("recent", i), selected, &theme)
@@ -599,7 +636,7 @@ impl MainView {
                         .child(card_text(title, sub, os_name(h.os), false, &theme))
                         .child(
                             Button::new(("forget", i))
-                                .icon(IconName::X)
+                                .icon(IconName::Close)
                                 .ghost()
                                 .xsmall()
                                 .tooltip("从列表中删除")
@@ -613,7 +650,7 @@ impl MainView {
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.state.read(cx).running.is_none() {
-                                this.pick(&a, p, window, cx);
+                                this.pick(&a, p, Some(saved.clone()), window, cx);
                             }
                         })),
                 );
@@ -660,12 +697,13 @@ impl MainView {
             None => shown,
         };
         let port = f.port;
+        let saved = self.state.read(cx).saved_for(f).cloned();
         list_row(id, selected, &theme)
             .child(dot(theme.success))
             .child(card_text(f.name.clone(), sub, os_name(Some(f.os)), true, &theme))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.state.read(cx).running.is_none() {
-                    this.pick(&addr, port, window, cx);
+                    this.pick(&addr, port, saved.clone(), window, cx);
                 }
             }))
     }

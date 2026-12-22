@@ -225,7 +225,7 @@ impl Server {
 }
 
 /// The discovery reply: version, TCP port, name, displays; then this computer's IPv4 addresses
-/// with their link kind (1 wired, 2 Wi-Fi), then the OS.
+/// with their link kind (1 wired, 2 Wi-Fi), the OS and its device id.
 pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
     let mut w = Writer::with_capacity(256);
     w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(tcp_port).str8(&host.name());
@@ -235,7 +235,7 @@ pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
     for (ip, kind) in links {
         w.bytes(&ip.octets()).u8(kind);
     }
-    w.u8(host.os());
+    w.u8(host.os()).str8(uulan_core::device::id());
     w.0
 }
 

@@ -151,6 +151,8 @@ pub struct HelloAck {
     pub caps: u32,
     /// The stream extensions granted, for a Hello that had the stream trailer.
     pub stream: Option<u32>,
+    /// This computer's `uulan_core::device::id()`: the viewer knows it by that, not its address.
+    pub device_id: String,
 }
 
 impl HelloAck {
@@ -172,6 +174,7 @@ impl HelloAck {
         if let Some(s) = self.stream {
             w.u32(s);
         }
+        w.str8(&self.device_id);
         w.0
     }
 }

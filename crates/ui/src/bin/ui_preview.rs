@@ -29,6 +29,7 @@ fn main() {
             settings: req.settings,
             display_id: 0,
             host_name: None,
+            host_id: None,
             displays: Vec::new(),
             host_os: None,
             error: None,
@@ -67,6 +68,7 @@ fn main() {
         via: "有线",
         mac_via: "有线",
         os: OS_MAC,
+        id: String::new(),
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
     let (handle, _) = cx
