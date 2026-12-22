@@ -636,7 +636,7 @@ impl MainView {
                         .child(card_text(title, sub, os_name(h.os), false, &theme))
                         .child(
                             Button::new(("forget", i))
-                                .icon(IconName::X)
+                                .icon(IconName::Close)
                                 .ghost()
                                 .xsmall()
                                 .tooltip("从列表中删除")

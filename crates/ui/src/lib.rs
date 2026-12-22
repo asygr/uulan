@@ -203,3 +203,25 @@ pub fn run(platform: Platform, mut launch: Launch) {
 struct StateGlobal(Entity<AppState>);
 
 impl Global for StateGlobal {}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppAssets, AssetSource as _};
+
+    /// An icon that isn't in `AppAssets` is drawn as nothing: a button nobody sees.
+    #[test]
+    fn every_icon_the_ui_uses_is_embedded() {
+        let names = include_str!("view.rs").split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
+        for name in names {
+            let mut path = String::from("icons/");
+            for (i, c) in name.chars().enumerate() {
+                if c.is_uppercase() && i > 0 {
+                    path.push('-');
+                }
+                path.push(c.to_ascii_lowercase());
+            }
+            path.push_str(".svg");
+            assert!(AppAssets.load(&path).is_ok_and(|icon| icon.is_some()), "IconName::{name} ({path}) is not embedded");
+        }
+    }
+}
