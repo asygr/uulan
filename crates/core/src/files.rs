@@ -2230,10 +2230,7 @@ impl Shelf {
         let files = entries.iter().filter(|e| !e.dir).count() as u32;
         let total = entries.iter().map(|e| e.size).sum();
         let mut clips = self.clips.lock().unwrap();
-        clips.push_back(Clip { id, paths, listing: complete.then(|| Arc::new(entries)), ours: false });
-        while clips.len() > SHELF_KEEP {
-            clips.pop_front();
-        }
+        keep(&mut clips, Clip { id, paths, listing: complete.then(|| Arc::new(entries)), ours: false });
         ClipFiles { id, tops, files: complete.then_some(files), total: complete.then_some(total), image: false }
     }
 
@@ -2245,18 +2242,19 @@ impl Shelf {
             return None;
         }
         let id = self.next.fetch_add(1, Relaxed).wrapping_add(1).max(1);
-        let dir = std::env::temp_dir().join(format!("uulan-clip-{}", std::process::id())).join(id.to_string());
-        fs::create_dir_all(&dir).ok()?;
+        let dir = std::env::temp_dir().join(format!("{CLIP_IMAGE_DIR}{}", std::process::id())).join(id.to_string());
         let path = dir.join(CLIP_IMAGE_NAME);
-        fs::write(&path, png).ok()?;
-        let entries = collect(std::slice::from_ref(&path), &|| false);
-        let mut clips = self.clips.lock().unwrap();
-        clips.push_back(Clip { id, paths: vec![path], listing: Some(Arc::new(entries)), ours: true });
-        while clips.len() > SHELF_KEEP {
-            if let Some(old) = clips.pop_front() {
-                drop_image(&old);
-            }
+        let written = {
+            let _dirs = CLIP_IMAGE_DIRS.lock().unwrap();
+            fs::create_dir_all(&dir).and_then(|()| fs::write(&path, png))
+        };
+        let mut clip = Clip { id, paths: vec![path], listing: None, ours: true };
+        if written.is_err() {
+            drop_image(&clip);
+            return None;
         }
+        clip.listing = Some(Arc::new(collect(&clip.paths, &|| false)));
+        keep(&mut self.clips.lock().unwrap(), clip);
         Some(ClipFiles { id, tops: vec![(CLIP_IMAGE_NAME.into(), false)], files: Some(1), total: Some(png.len() as u64), image: true })
     }
 
@@ -2289,17 +2287,79 @@ impl Shelf {
     }
 }
 
-/// Pictures copied here are kept as files of ours (offer_image): gone with their clip.
-fn drop_image(c: &Clip) {
-    for p in &c.paths {
-        let ours = p.file_name().is_some_and(|n| n == CLIP_IMAGE_NAME)
-            && p.ancestors().nth(2).and_then(|d| d.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("uulan-clip-"));
-        if ours {
-            let _ = fs::remove_file(p);
-            if let Some(d) = p.parent() {
-                let _ = fs::remove_dir(d);
-            }
+/// Adds a clip; the oldest ones make room.
+fn keep(clips: &mut VecDeque<Clip>, clip: Clip) {
+    clips.push_back(clip);
+    while clips.len() > SHELF_KEEP {
+        if let Some(old) = clips.pop_front() {
+            drop_image(&old);
         }
+    }
+}
+
+/// Pictures copied here are kept as files of ours (offer_image): gone with their clip, and with
+/// the last one this process's folder.
+fn drop_image(c: &Clip) {
+    if !c.ours {
+        return;
+    }
+    let _dirs = CLIP_IMAGE_DIRS.lock().unwrap();
+    for p in &c.paths {
+        let _ = fs::remove_file(p);
+        for d in p.ancestors().skip(1).take(2) {
+            let _ = fs::remove_dir(d);
+        }
+    }
+}
+
+/// A process keeps the pictures copied while it runs in a folder of its own, this and its id,
+/// under the temp folder.
+const CLIP_IMAGE_DIR: &str = "uulan-clip-";
+/// Held while that folder is made or removed: every session of this process has its own `Shelf`.
+static CLIP_IMAGE_DIRS: Mutex<()> = Mutex::new(());
+
+/// Removes the copied pictures of earlier runs that didn't get to it (killed, or the computer was
+/// shut down with a session open). Once at the start, in the background.
+pub fn clean_clip_images() {
+    let _ = std::thread::Builder::new().name("clean-clips".into()).spawn(|| clean_clip_images_in(&std::env::temp_dir()));
+}
+
+fn clean_clip_images_in(temp: &Path) {
+    for e in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let pid = e.file_name().to_str().and_then(|n| n.strip_prefix(CLIP_IMAGE_DIR)?.parse::<u32>().ok());
+        // Another uulan running now (the app beside the host, a second user) still needs its own.
+        if pid.is_some_and(|pid| !process_runs(pid)) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Whether there is a process with this id; true if that can't be told.
+fn process_runs(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let asked = |pid| unsafe { libc::kill(pid, 0) == 0 } || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        i32::try_from(pid).is_ok_and(asked)
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            // One that has ended is still there while somebody holds a handle to it.
+            Ok(p) => {
+                let mut code = 0;
+                let known = GetExitCodeProcess(p, &mut code).is_ok();
+                let _ = CloseHandle(p);
+                !known || code == STILL_ACTIVE.0 as u32
+            }
+            Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -3289,6 +3349,64 @@ mod tests {
         for d in [src, viewer_dir] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn copied_pictures_leave_nothing_behind() {
+        let temp = tmpdir("clips");
+        // Dropping a clip takes the process's folder along with the last picture in it.
+        let kept = |id: &str| {
+            let path = temp.join(format!("{CLIP_IMAGE_DIR}1")).join(id).join(CLIP_IMAGE_NAME);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"png").unwrap();
+            Clip { id: 1, paths: vec![path], listing: None, ours: true }
+        };
+        let (a, b) = (kept("1"), kept("2"));
+        drop_image(&a);
+        assert!(b.paths[0].exists());
+        drop_image(&b);
+        assert_eq!(listing(&temp), [""; 0]);
+        // A picture goes when newer copies push it out, copied files as well; those stay.
+        let file = temp.join("a.txt");
+        fs::write(&file, b"mine").unwrap();
+        let shelf = Shelf::default();
+        shelf.offer_image(b"png").unwrap();
+        let picture = shelf.clips.lock().unwrap()[0].paths[0].clone();
+        assert!(picture.exists());
+        for _ in 0..SHELF_KEEP + 1 {
+            shelf.offer(vec![file.clone()]);
+        }
+        assert!(!picture.exists() && file.exists());
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn pictures_of_ended_processes_are_cleaned() {
+        let temp = tmpdir("clean-clips");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        drop(child);
+        let dir = |name: String| {
+            let d = temp.join(name);
+            fs::create_dir_all(d.join("7")).unwrap();
+            fs::write(d.join("7").join(CLIP_IMAGE_NAME), b"png").unwrap();
+            d
+        };
+        let old = dir(format!("{CLIP_IMAGE_DIR}{ended}"));
+        let others = [
+            dir(format!("{CLIP_IMAGE_DIR}{}", std::process::id())),
+            dir(format!("{CLIP_IMAGE_DIR}notes")),
+            dir(format!("my-{CLIP_IMAGE_DIR}{ended}")),
+            dir("uulan-files".into()),
+        ];
+        clean_clip_images_in(&temp);
+        assert!(!old.exists());
+        for d in others {
+            assert!(d.join("7").join(CLIP_IMAGE_NAME).exists(), "{}", d.display());
+        }
+        clean_clip_images_in(&temp.join("not there"));
+        let _ = fs::remove_dir_all(temp);
     }
 
     /// The Windows system host: what the user copied is read as the user (`Browse::access`), a

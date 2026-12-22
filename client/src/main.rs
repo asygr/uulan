@@ -331,6 +331,8 @@ fn main() {
         if !win::instance::claim(&launch_args) {
             return;
         }
+        #[cfg(windows)]
+        uulan_core::files::clean_clip_images();
         let background = !args.is_empty();
         uulan_ui::run(platform(), uulan_ui::Launch { background, on_ready: on_ready(), ..Default::default() });
         return;
@@ -353,6 +355,8 @@ fn main() {
     if !win::instance::claim(&launch_args) {
         return;
     }
+    #[cfg(windows)]
+    uulan_core::files::clean_clip_images();
     uulan_ui::run(platform(), uulan_ui::Launch { connect: Some(cli.req), on_ready: on_ready(), ..Default::default() });
 }
 
