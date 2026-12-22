@@ -17,7 +17,7 @@ use super::renderer::fit;
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
     WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
-    WM_APP_CLIP_IMAGE, WM_APP_STREAM_SIZE,
+    WM_APP_CLIP_IMAGE, WM_APP_STREAM_SIZE, WM_APP_VIDEO_STUCK,
 };
 use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -98,6 +99,8 @@ const VIDEO_CLASS: windows::core::PCWSTR = w!("uulan.video");
 const BAR_CLASS: windows::core::PCWSTR = w!("uulan.bar");
 const EDGE_CLASS: windows::core::PCWSTR = w!("uulan.edge");
 const TIMER_CLIP_RETRY: usize = 4;
+/// `free_video` is over: the video window gets its size back.
+const TIMER_VIDEO_FREED: usize = 5;
 
 enum FileJob {
     Send(Vec<PathBuf>),
@@ -153,6 +156,8 @@ struct Ui {
     streams: Sender<Stream>,
     /// Current settings (changed from the menu).
     req: RefCell<SessionRequest>,
+    /// The settings as last reported to the launcher (`report_settings`).
+    reported: RefCell<Settings>,
     /// Last request that connected, to fall back to.
     good: RefCell<SessionRequest>,
     conn: RefCell<Option<Conn>>,
@@ -443,6 +448,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             shared: cfg.shared,
             streams: cfg.streams,
             good: RefCell::new(req.clone()),
+            reported: RefCell::new(req.settings.clone()),
             req: RefCell::new(req),
             conn: RefCell::new(None),
             gen: Cell::new(1),
@@ -534,6 +540,9 @@ impl Handle {
             super::log_crumb("show_window_ok");
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), self.hinst, 0)?;
             ui.hook.set(hook);
+            if ACTIVE_HOOKS.fetch_add(1, Relaxed) == 0 {
+                Ui::resync_mods();
+            }
             super::log_crumb("kb_hook_ok");
         }
         Ok(())
@@ -549,11 +558,13 @@ impl Handle {
             if !ui.hook.get().is_invalid() {
                 let _ = UnhookWindowsHookEx(ui.hook.get());
                 ui.hook.set(HHOOK::default());
+                ACTIVE_HOOKS.fetch_sub(1, Relaxed);
             }
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
             }
-            let _ = ClipCursor(None);
+            raw_mouse_leave(self.hwnd);
+            clip_release(self.hwnd);
             let _ = DeleteObject(ui.font.get());
             let _ = DeleteObject(ui.glyph_font.get());
             let _ = DeleteObject(ui.cap_font.get());
@@ -574,7 +585,9 @@ impl Handle {
     }
 
     pub fn message_loop(mut self) -> Outcome {
-        super::HB_UI.store(crate::net::now_us(), Relaxed);
+        if let Some(ui) = ui() {
+            ui.shared.hb_ui.store(crate::net::now_us(), Relaxed);
+        }
         unsafe {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -898,6 +911,7 @@ impl Ui {
                     s.clipboard = g.clipboard;
                     s.cursor_in_video = g.cursor_in_video;
                 }
+                self.report_settings();
                 self.reverting.set(true);
                 self.start_connect(2);
             }
@@ -1232,6 +1246,7 @@ impl Ui {
         self.focus_lost();
         let picked = shell::pick_image(self.hwnd, "选择隐私屏图片");
         self.menu_open.set(false);
+        self.clip(); // the window got the focus back while the dialog still counted as open
         let Some(p) = picked else { return };
         // Shrinking a large picture takes a moment: off the UI thread. The window's timer sends
         // it to the host once the revision moves.
@@ -1260,6 +1275,7 @@ impl Ui {
             shell::pick_files(self.hwnd, "选择要发送到对方电脑的文件")
         };
         self.menu_open.set(false);
+        self.clip(); // the window got the focus back while the dialog still counted as open
         if !paths.is_empty() {
             self.file_job(FileJob::Send(paths));
         }
@@ -1516,9 +1532,7 @@ impl Ui {
             i.release_all();
         }
         if self.game.get() {
-            unsafe {
-                let _ = ClipCursor(None);
-            }
+            clip_release(self.hwnd);
         }
     }
 
@@ -1526,9 +1540,10 @@ impl Ui {
 
     fn clip(&self) {
         unsafe {
-            if !self.game.get() || GetForegroundWindow() != self.hwnd || IsIconic(self.hwnd).as_bool() {
+            if !self.game.get() || self.menu_open.get() || GetForegroundWindow() != self.hwnd || IsIconic(self.hwnd).as_bool() {
                 return;
             }
+            raw_mouse_enter(self.hwnd);
             let mut rc = RECT::default();
             let _ = GetClientRect(self.video_wnd, &mut rc);
             let mut tl = POINT { x: rc.left, y: rc.top };
@@ -1536,26 +1551,19 @@ impl Ui {
             let _ = ClientToScreen(self.video_wnd, &mut tl);
             let _ = ClientToScreen(self.video_wnd, &mut br);
             let r = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-            let _ = ClipCursor(Some(&r));
+            clip_acquire(self.hwnd, &r);
         }
     }
 
     fn toggle_game(&self) {
         let on = !self.game.get();
         self.game.set(on);
-        unsafe {
-            let rid = RAWINPUTDEVICE {
-                usUsagePage: 1, // generic desktop
-                usUsage: 2,     // mouse
-                dwFlags: if on { RAWINPUTDEVICE_FLAGS(0) } else { RIDEV_REMOVE },
-                hwndTarget: if on { self.hwnd } else { HWND::default() },
-            };
-            let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
-            if on {
-                self.clip();
-            } else {
-                let _ = ClipCursor(None);
-            }
+        if on {
+            raw_mouse_enter(self.hwnd);
+            self.clip();
+        } else {
+            raw_mouse_leave(self.hwnd);
+            clip_release(self.hwnd);
         }
         // The local cursor is hidden in game mode, so the Mac draws it into the video.
         if !self.req.borrow().settings.cursor_in_video {
@@ -1570,7 +1578,7 @@ impl Ui {
     }
 
     fn on_raw_input(&self, l: LPARAM) {
-        if !self.game.get() || self.menu_open.get() {
+        if !self.game.get() || self.menu_open.get() || unsafe { GetForegroundWindow() != self.hwnd } {
             return;
         }
         unsafe {
@@ -1602,6 +1610,20 @@ impl Ui {
         let on = s.is_some();
         self.saved.set(s);
         on
+    }
+
+    /// Makes Windows take the video window's pictures again (see `watchdog`): a line shorter for a
+    /// moment, it no longer covers the monitor and is set up afresh. Popups over it, new swap chain
+    /// buffers or a frame change don't do it.
+    fn free_video(&self) {
+        if self.minimized.get() {
+            return;
+        }
+        let (w, h) = self.client_size();
+        unsafe {
+            let _ = SetWindowPos(self.video_wnd, None, 0, 0, w as i32, h.max(2) as i32 - 1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SetTimer(self.hwnd, TIMER_VIDEO_FREED, 60, None);
+        }
     }
 
     fn toggle_fullscreen(&self) {
@@ -1647,6 +1669,7 @@ impl Ui {
             }
         }
         self.req.borrow_mut().settings.fullscreen = self.fullscreen();
+        self.report_settings();
         unsafe {
             // Shown again by update_bar, on top.
             let _ = ShowWindow(self.edge, SW_HIDE);
@@ -1820,6 +1843,14 @@ impl Ui {
         }
     }
 
+    /// Tells the launcher what changed in the settings since the last report, so a session that
+    /// ends later doesn't put them back over newer changes made elsewhere.
+    fn report_settings(&self) {
+        let now = self.req.borrow().settings.clone();
+        let before = self.reported.replace(now.clone());
+        self.ctl.notify_settings_saved(&before, &now);
+    }
+
     fn run_cmd(&self, cmd: Cmd) {
         let conn_info = self.conn.borrow().as_ref().map(|c| (c.info.host_os, c.info.displays.clone()));
         let mut reconnect = false;
@@ -1853,6 +1884,7 @@ impl Ui {
                 }
             }
         }
+        self.report_settings();
         match cmd {
             Cmd::Fullscreen => self.toggle_fullscreen(),
             Cmd::Game => self.toggle_game(),
@@ -1948,6 +1980,17 @@ impl Ui {
         HOOK_MODS.store(m, Relaxed);
     }
 
+    fn same_process_window(hwnd: HWND) -> bool {
+        if hwnd.is_invalid() {
+            return false;
+        }
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid == GetCurrentProcessId()
+        }
+    }
+
     /// Returns true when the key was consumed (forwarded or used as hotkey).
     fn on_key(&self, k: &KBDLLHOOKSTRUCT) -> bool {
         let up = k.flags.0 & LLKHF_UP.0 != 0;
@@ -2017,6 +2060,83 @@ impl Ui {
             i.key(sc, !up);
         }
         true
+    }
+}
+
+/// Process-wide Raw Input mouse registration (usage page 1, usage 2) shared across game-mode
+/// windows. Only the active owner holds the OS registration; leaving hands it off to another live
+/// game-mode window instead of revoking it for the whole process.
+struct RawMouseState {
+    owner: isize,
+    /// Active game-mode HWNDs (most recently activated / entered last).
+    active: Vec<isize>,
+}
+
+static RAW_MOUSE: Mutex<RawMouseState> = Mutex::new(RawMouseState { owner: 0, active: Vec::new() });
+static CLIP_OWNER: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_HOOKS: AtomicU32 = AtomicU32::new(0);
+
+fn raw_mouse_reg(target: HWND, enable: bool) -> bool {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 1, // generic desktop
+        usUsage: 2,     // mouse
+        dwFlags: if enable { RAWINPUTDEVICE_FLAGS(0) } else { RIDEV_REMOVE },
+        hwndTarget: if enable { target } else { HWND::default() },
+    };
+    unsafe { RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
+}
+
+fn raw_mouse_enter(hwnd: HWND) {
+    let h = hwnd.0 as isize;
+    if h == 0 {
+        return;
+    }
+    let mut st = RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.owner == h && st.active.last() == Some(&h) {
+        return;
+    }
+    st.active.retain(|&x| x != h);
+    st.active.push(h);
+    if st.owner != h && raw_mouse_reg(hwnd, true) {
+        st.owner = h;
+    }
+}
+
+fn raw_mouse_leave(hwnd: HWND) {
+    let h = hwnd.0 as isize;
+    if h == 0 {
+        return;
+    }
+    let mut st = RAW_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    st.active.retain(|&x| x != h);
+    if st.owner != h {
+        return;
+    }
+    while let Some(&other) = st.active.last() {
+        let target = HWND(other as *mut _);
+        if unsafe { IsWindow(target).as_bool() } && raw_mouse_reg(target, true) {
+            st.owner = other;
+            return;
+        }
+        st.active.pop();
+    }
+    let _ = raw_mouse_reg(HWND::default(), false);
+    st.owner = 0;
+}
+
+fn clip_acquire(hwnd: HWND, r: &RECT) {
+    unsafe {
+        if ClipCursor(Some(r)).is_ok() {
+            CLIP_OWNER.store(hwnd.0 as isize, Relaxed);
+        }
+    }
+}
+
+fn clip_release(hwnd: HWND) {
+    if CLIP_OWNER.compare_exchange(hwnd.0 as isize, 0, Relaxed, Relaxed).is_ok() {
+        unsafe {
+            let _ = ClipCursor(None);
+        }
     }
 }
 
@@ -2281,6 +2401,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             ui.active.set(active);
             ui.invalidate_title();
             if active {
+                ui.clip();
                 ui.sync_local_files_if_needed();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2391,7 +2512,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_SETFOCUS => {
-            Ui::resync_mods();
+            // Another window of this process (e.g. a sibling session) shares the active
+            // WH_KEYBOARD_LL hook and may have swallowed keys that GetAsyncKeyState cannot see.
+            if ACTIVE_HOOKS.load(Relaxed) == 0 || !Ui::same_process_window(HWND(wparam.0 as *mut _)) {
+                Ui::resync_mods();
+            }
             ui.clip();
             ui.sync_local_files_if_needed();
             LRESULT(0)
@@ -2416,6 +2541,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = KillTimer(hwnd, TIMER_CLIP_RETRY);
                 ui.on_clipboard_update();
                 ui.sync_local_files_if_needed();
+            } else if wparam.0 == TIMER_VIDEO_FREED {
+                let _ = KillTimer(hwnd, TIMER_VIDEO_FREED);
+                ui.layout();
             } else if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
                 ui.send_viewport();
@@ -2485,7 +2613,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_PING => {
-            super::HB_UI.store(crate::net::now_us(), Relaxed);
+            ui.shared.hb_ui.store(crate::net::now_us(), Relaxed);
+            LRESULT(0)
+        }
+        WM_APP_VIDEO_STUCK => {
+            ui.free_video();
             LRESULT(0)
         }
         WM_APP_FILES => {
@@ -2532,6 +2664,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             ui.shared.quit.store(true, Relaxed);
+            raw_mouse_leave(hwnd);
+            clip_release(hwnd);
             // Remembered for this host's next session (the window still exists here).
             let fs = ui.saved.take();
             ui.place.capture(hwnd, fs.as_ref().map(|(_, wp)| wp));

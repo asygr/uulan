@@ -76,8 +76,8 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     cx.on_action(|_: &SessionMenu, cx| session(cx, "menu_full"));
     cx.on_action(|_: &SessionRefresh, cx| session(cx, "refresh"));
     cx.on_action(|_: &SessionMinimize, cx| session(cx, "minimize"));
-    let st = state.clone();
-    cx.on_action(move |_: &SessionDisconnect, cx| st.update(cx, |s, _| s.stop_session()));
+    // The session in front (or the newest one still connecting).
+    cx.on_action(|_: &SessionDisconnect, cx| session(cx, "disconnect"));
 
     set_menus(false, false, cx);
     // Until a window opens (started with --background): menu bar only, no Dock icon.
@@ -89,9 +89,9 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     let mut last: Option<(bool, bool, bool)> = None;
     cx.observe(state, move |state, cx| {
         let s = state.read(cx);
-        let in_session = s.running.is_some();
-        let host_os = s.running.as_ref().and_then(|r| *r.ctl.host_os.lock().unwrap());
-        let swap_enabled = in_session && host_os != Some(uulan_core::proto::OS_MAC);
+        let in_session = !s.running.is_empty();
+        // ⌘ / ⌃ swap is for a session to a Windows host (which one is in front is the viewer's call).
+        let swap_enabled = s.running.iter().any(|r| *r.ctl.host_os.lock().unwrap() != Some(uulan_core::proto::OS_MAC));
         let regular = in_session || main_window_open(cx);
         if last != Some((regular, in_session, swap_enabled)) {
             last = Some((regular, in_session, swap_enabled));
@@ -103,7 +103,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     let st = state.clone();
     cx.on_window_closed(move |cx, _| {
         // Closed to the menu bar: drop the Dock icon unless a session window is still up.
-        if !main_window_open(cx) && st.read(cx).running.is_none() {
+        if !main_window_open(cx) && st.read(cx).running.is_empty() {
             cx.set_activation_policy(ActivationPolicy::Accessory);
         }
     })

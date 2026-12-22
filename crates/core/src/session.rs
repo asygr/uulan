@@ -323,12 +323,21 @@ pub struct SessionCtl {
     pub status: Arc<Mutex<String>>,
     /// Wakes the launcher's UI.
     pub notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called when a session writes settings mid-session (`before`, `after`) so the launcher keeps
+    /// its in-memory config and that session's diff baseline in sync.
+    pub settings_saved: Option<Arc<dyn Fn(&Settings, &Settings) + Send + Sync>>,
 }
 
 impl SessionCtl {
     pub fn notify(&self) {
         if let Some(n) = &self.notify {
             n();
+        }
+    }
+
+    pub fn notify_settings_saved(&self, before: &Settings, after: &Settings) {
+        if let Some(f) = &self.settings_saved {
+            f(before, after);
         }
     }
 }

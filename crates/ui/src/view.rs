@@ -92,6 +92,8 @@ pub struct MainView {
     seen_display_id: u32,
     /// We minimized this window for a session and should bring it back when it ends.
     minimized_for_session: bool,
+    /// Sessions connected when the window last stepped aside or came back.
+    seen_connected: usize,
     seen_epoch: u64,
     /// The saved device the connect form was filled from, while the address field still says
     /// what it was filled with.
@@ -138,6 +140,8 @@ impl MainView {
         let settings = s.cfg.settings.clone();
         let hevc = s.hevc;
         let seen_display_id = s.display_id;
+        let seen_connected = s.running.iter().filter(|r| r.connected()).count();
+        let seen_epoch = s.session_epoch;
         let res_ix = Resolution::ALL.iter().position(|r| *r == settings.max_resolution).unwrap_or(0);
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
@@ -257,7 +261,8 @@ impl MainView {
             seen_display_id,
             host_pw_error: None,
             minimized_for_session: false,
-            seen_epoch: 0,
+            seen_connected,
+            seen_epoch,
             picked: None,
             _subs: subs,
         };
@@ -356,7 +361,7 @@ impl MainView {
         let s = self.state.read(cx);
         let typed = self.addr.read(cx).value().trim().to_string();
         // One host on the LAN (possibly over several networks) and nothing typed yet: pick it.
-        let auto = if s.running.is_none() && typed.is_empty() && !s.found.is_empty() {
+        let auto = if s.running.is_empty() && typed.is_empty() && !s.found.is_empty() {
             let f0 = &s.found[0];
             s.found
                 .iter()
@@ -367,7 +372,8 @@ impl MainView {
         }
         .or_else(|| self.moved_pick(s, &typed));
         let epoch = s.session_epoch;
-        let connected = s.running.as_ref().is_some_and(|r| r.connected());
+        let connected_n = s.running.iter().filter(|r| r.connected()).count();
+        let connected = connected_n > 0;
         let hide = s.cfg.ui.hide_during_session;
         let hevc = s.hevc;
         let res = s.cfg.settings.max_resolution;
@@ -403,23 +409,26 @@ impl MainView {
             if !connected {
                 self.privacy_img_note = None;
             }
-            if connected && hide && !self.minimized_for_session {
+            // Steps aside for each device that connects (it may have been brought back to connect
+            // another), and comes back when the last session ends.
+            if hide && connected_n > self.seen_connected {
                 self.minimized_for_session = true;
                 window.minimize_window();
             } else if !connected && self.minimized_for_session {
                 self.minimized_for_session = false;
                 window.activate_window();
             }
+            self.seen_connected = connected_n;
         }
         cx.notify();
     }
 
     /// The saved device in the form now answers on another address (the router gave it a new
-    /// one): the form follows it, unless something else was typed since.
+    /// one): the form follows it, unless something else was typed since or a session runs there.
     fn moved_pick(&self, s: &AppState, typed: &str) -> Option<(String, u16, Option<SavedHost>)> {
-        let p = self.picked.as_ref().filter(|p| p.text == typed && s.running.is_none())?;
+        let p = self.picked.as_ref().filter(|p| p.text == typed)?;
         let (addr, port) = parse_target(typed)?;
-        if s.found_for(&addr, port).is_some() {
+        if s.found_for(&addr, port).is_some() || s.session_for(&addr, port).is_some() {
             return None;
         }
         let is_picked = |h: &SavedHost| if p.id.is_empty() { (h.addr.as_str(), h.port) == (p.from.0.as_str(), p.from.1) } else { h.id == p.id };
@@ -564,13 +573,16 @@ impl MainView {
                     })
                 }))
         });
-        let session = s.running.as_ref().map(|r| {
-            if r.connected() {
-                (theme.success, format!("正在控制 {}", target_string(&r.addr, r.port)))
-            } else {
-                (theme.ring, format!("正在连接 {}…", target_string(&r.addr, r.port)))
-            }
-        });
+        let connected: Vec<&Running> = s.running.iter().filter(|r| r.connected()).collect();
+        let connecting = s.running.len() - connected.len();
+        let session = match (connected.as_slice(), connecting) {
+            ([], 0) => None,
+            ([r], 0) => Some((theme.success, format!("正在控制 {}", r.name))),
+            (c, 0) => Some((theme.success, format!("正在控制 {} 台设备", c.len()))),
+            ([], 1) => Some((theme.ring, format!("正在连接 {}…", s.running[0].name))),
+            ([], n) => Some((theme.ring, format!("正在连接 {n} 台设备…"))),
+            (c, n) => Some((theme.success, format!("正在控制 {} 台设备，{n} 台连接中", c.len()))),
+        };
         h_flex()
             .h(px(26.))
             .flex_none()
@@ -592,19 +604,23 @@ impl MainView {
         let theme = cx.theme().clone();
         let target = self.target(cx);
         let s = self.state.read(cx);
-        let busy = s.running.is_some();
         let scanning = s.scanning;
+        // (address, port) → connected, of each running session.
+        let sessions: Vec<(String, u16, bool)> = s.running.iter().map(|r| (r.addr.clone(), r.port, r.connected())).collect();
+        let session_at = |a: &str, p: u16| sessions.iter().find(|(x, y, _)| x == a && *y == p).map(|(_, _, c)| *c);
         let found = s.found.clone();
-        // Saved devices that aren't in the list above under any address.
+        // Sessions to addresses in neither list, then the saved devices that aren't in the list above
+        // under any address, and those with a session on an address that isn't in it.
         let online: Vec<usize> = s.found.iter().filter_map(|f| s.cfg.saved_for(f, &s.found)).collect();
-        let recent: Vec<_> = s
-            .cfg
-            .hosts
-            .iter()
-            .enumerate()
-            .filter(|(i, h)| !online.contains(i) && !s.found.iter().any(|f| f.addr.to_string() == h.addr && f.port == h.port))
-            .map(|(_, h)| h.clone())
-            .collect();
+        let mut recent = unlisted_sessions(&s.running, |a, p| s.found_for(a, p).is_some() || s.cfg.host(a, p).is_some());
+        recent.extend(
+            s.cfg
+                .hosts
+                .iter()
+                .enumerate()
+                .filter(|(i, h)| (!online.contains(i) || session_at(&h.addr, h.port).is_some()) && s.found_for(&h.addr, h.port).is_none())
+                .map(|(_, h)| h.clone()),
+        );
 
         let mut list = list_group(&theme);
         if found.is_empty() {
@@ -627,14 +643,25 @@ impl MainView {
             for (i, h) in recent.iter().enumerate() {
                 let selected = target.as_ref().is_some_and(|(a, p)| *a == h.addr && *p == h.port);
                 let title = if h.name.is_empty() { h.addr.clone() } else { h.name.clone() };
-                let sub = format!("{}  ·  离线或未响应", target_string(&h.addr, h.port));
+                // Reached by its address though discovery doesn't answer (another network).
+                let session = session_at(&h.addr, h.port);
+                let sub = match session {
+                    Some(true) => format!("{}  ·  正在控制", target_string(&h.addr, h.port)),
+                    Some(false) => format!("{}  ·  正在连接…", target_string(&h.addr, h.port)),
+                    None => format!("{}  ·  离线或未响应", target_string(&h.addr, h.port)),
+                };
                 let (a, p, saved) = (h.addr.clone(), h.port, h.clone());
                 let (a2, p2) = (h.addr.clone(), h.port);
-                g = g.child(
-                    list_row(("recent", i), selected, &theme)
-                        .child(dot(theme.muted_foreground.opacity(0.5)))
-                        .child(card_text(title, sub, os_name(h.os), false, &theme))
-                        .child(
+                let row = list_row(("recent", i), selected, &theme)
+                    .child(dot(match session {
+                        Some(true) => theme.success,
+                        Some(false) => theme.ring,
+                        None => theme.muted_foreground.opacity(0.5),
+                    }))
+                    .child(card_text(title, sub, os_name(h.os), session.is_some(), &theme));
+                let row = match session {
+                    Some(c) => row.child(self.disconnect_button(("recent-stop", i), &h.addr, h.port, c, cx)),
+                    None => row.child(
                             Button::new(("forget", i))
                                 .icon(IconName::Close)
                                 .ghost()
@@ -647,13 +674,9 @@ impl MainView {
                                         cx.notify();
                                     });
                                 })),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.state.read(cx).running.is_none() {
-                                this.pick(&a, p, Some(saved.clone()), window, cx);
-                            }
-                        })),
-                );
+                        ),
+                };
+                g = g.child(row.on_click(cx.listener(move |this, _, window, cx| this.pick(&a, p, Some(saved.clone()), window, cx))));
             }
             g
         });
@@ -667,7 +690,6 @@ impl MainView {
                     .ghost()
                     .small()
                     .loading(scanning)
-                    .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.refresh())))
                     .into_any_element(),
             ),
@@ -697,22 +719,44 @@ impl MainView {
             None => shown,
         };
         let port = f.port;
+        let session = self.state.read(cx).session_for(&addr, port).map(|r| r.connected());
+        let sub = match session {
+            Some(true) => format!("{sub}  ·  正在控制"),
+            Some(false) => format!("{sub}  ·  正在连接…"),
+            None => sub,
+        };
         let saved = self.state.read(cx).saved_for(f).cloned();
         list_row(id, selected, &theme)
-            .child(dot(theme.success))
+            .child(dot(if session == Some(false) { theme.ring } else { theme.success }))
             .child(card_text(f.name.clone(), sub, os_name(Some(f.os)), true, &theme))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.state.read(cx).running.is_none() {
-                    this.pick(&addr, port, saved.clone(), window, cx);
-                }
+            .children(session.map(|c| self.disconnect_button(("found-stop", id.1), &addr, port, c, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.pick(&addr, port, saved.clone(), window, cx)))
+    }
+
+    /// 断开 (or 取消 while connecting) on a device's row.
+    fn disconnect_button(&self, id: (&'static str, usize), addr: &str, port: u16, connected: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let addr = addr.to_string();
+        Button::new(id)
+            .label(if connected { "断开" } else { "取消" })
+            .ghost()
+            .xsmall()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.state.update(cx, |s, cx| {
+                    s.stop_session(&addr, port);
+                    cx.notify();
+                });
             }))
     }
 
     fn connect_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state.read(cx);
         let theme = cx.theme().clone();
-        let busy = s.running.is_some();
         let target = self.target(cx);
+        // A session to this device runs: its password and display are what it connected with.
+        // The rest are settings, for the next connection (another device can be connected meanwhile).
+        let session = target.as_ref().and_then(|(a, p)| s.session_for(a, *p));
+        let busy = session.is_some();
         let os = target.as_ref().and_then(|(a, p)| s.found_for(a, *p)).map(|f| f.os);
         let settings = s.cfg.settings.for_host(os);
         let hevc_ok = s.hevc;
@@ -746,7 +790,7 @@ impl MainView {
             "fps",
             FPS_CHOICES.iter().map(|f| f.to_string()).collect(),
             fps_ix,
-            busy,
+            false,
             &theme,
             cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(f) = FPS_CHOICES.get(*ix) {
@@ -764,7 +808,7 @@ impl MainView {
             "quality",
             Quality::ALL.iter().map(|q| q.label().to_string()).collect(),
             q_ix,
-            busy,
+            false,
             &theme,
             cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(q) = Quality::ALL.get(*ix) {
@@ -781,23 +825,28 @@ impl MainView {
         // The segments are too narrow for it: what the chosen one takes.
         let quality_hint = format!("{}：只影响压缩程度，不改变画面大小", settings.quality_label(settings.quality, native));
 
-        let action: AnyElement = match &s.running {
+        let action: AnyElement = match session {
             None => Button::new("connect")
                 .primary()
                 .w(px(112.))
                 .label("连接")
                 .on_click(cx.listener(|this, _, _, cx| this.connect(cx)))
                 .into_any_element(),
-            Some(r) => Button::new("disconnect")
-                .danger()
-                .w(px(112.))
-                .label(if r.connected() { "断开" } else { "取消" })
-                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.stop_session())))
-                .into_any_element(),
+            Some(r) => {
+                let (addr, port) = (r.addr.clone(), r.port);
+                Button::new("disconnect")
+                    .danger()
+                    .w(px(112.))
+                    .label(if r.connected() { "断开" } else { "取消" })
+                    .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, _| s.stop_session(&addr, port))))
+                    .into_any_element()
+            }
         };
-        let summary: AnyElement = match &s.running {
-            Some(r) if r.connected() => status_item(theme.success, "会话进行中".into()).into_any_element(),
-            Some(r) => status_item(theme.ring, format!("正在连接 {}…", target_string(&r.addr, r.port))).into_any_element(),
+        let summary: AnyElement = match session {
+            Some(r) if r.connected() => {
+                status_item(theme.success, format!("正在控制 {}（这里的设置从下次连接起生效）", r.name)).into_any_element()
+            }
+            Some(r) => status_item(theme.ring, format!("正在连接 {}…", r.name)).into_any_element(),
             None => div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -820,7 +869,7 @@ impl MainView {
                 })
                 .into_any_element(),
         };
-        let status = s.running.as_ref().and_then(|r| {
+        let status = session.and_then(|r| {
             let st = r.ctl.status.lock().unwrap().clone();
             if !st.is_empty() {
                 Some(st)
@@ -843,7 +892,7 @@ impl MainView {
                 v_flex()
                     .gap_3()
                     .p_4()
-                    .child(form_row("地址", Input::new(&self.addr).disabled(busy).w(field_w), &theme))
+                    .child(form_row("地址", Input::new(&self.addr).w(field_w), &theme))
                     .child(form_row(
                         "密码",
                         h_flex()
@@ -873,12 +922,12 @@ impl MainView {
                             "码率",
                             h_flex()
                                 .gap_2()
-                                .child(Input::new(&self.custom_mbps).disabled(busy).w(px(90.)))
+                                .child(Input::new(&self.custom_mbps).w(px(90.)))
                                 .child(div().text_sm().text_color(theme.muted_foreground).child("Mbit/s（2–400）")),
                             &theme,
                         ))
                     })
-                    .child(form_row("编码", Select::new(&self.codec).disabled(busy).w(field_w), &theme))
+                    .child(form_row("编码", Select::new(&self.codec).w(field_w), &theme))
                     .children(hints.into_iter().map(|h| div().text_sm().text_color(theme.warning).child(h))),
             )
             .child(
@@ -924,7 +973,7 @@ impl MainView {
                         let s = this.state.read(cx);
                         s.notify_privacy_image_changed();
                         this.privacy_img_note =
-                            s.running.is_some().then(|| "图片已保存；正在进行的会话里会马上换上。".into());
+                            (!s.running.is_empty()).then(|| "图片已保存；正在进行的会话里会马上换上。".into());
                     }
                     Err(e) => {
                         this.privacy_img_error = Some(e);
@@ -945,7 +994,7 @@ impl MainView {
                 let s = self.state.read(cx);
                 s.notify_privacy_image_changed();
                 self.privacy_img_note =
-                    s.running.is_some().then(|| "已恢复默认黑屏；正在进行的会话里会马上换上。".into());
+                    (!s.running.is_empty()).then(|| "已恢复默认黑屏；正在进行的会话里会马上换上。".into());
             }
             Err(e) => {
                 self.privacy_img_error = Some(e);
@@ -1372,14 +1421,15 @@ impl MainView {
         let theme = cx.theme().clone();
         let st = s.cfg.settings.clone();
         let ui = s.cfg.ui.clone();
-        let busy = s.running.is_some();
+        // Changed while sessions run: for the next connection (each session keeps its own).
+        let in_session = !s.running.is_empty();
         let (autostart_on, autostart_busy, autostart_error) = (s.autostart, s.autostart_busy, s.autostart_error.clone());
         type Set = fn(&mut uulan_core::config::Config, bool);
         let toggle = |id: &'static str, label: &'static str, tip: &'static str, value: bool, set: Set, first: bool, cx: &mut Context<Self>| {
             setting_row(
                 label,
                 Some(tip.into()),
-                Switch::new(id).checked(value).small().disabled(busy).on_click(cx.listener(move |this, c: &bool, _, cx| {
+                Switch::new(id).checked(value).small().on_click(cx.listener(move |this, c: &bool, _, cx| {
                     let c = *c;
                     this.state.update(cx, |s, cx| {
                         set(&mut s.cfg, c);
@@ -1407,7 +1457,7 @@ impl MainView {
         let chroma_no_hevc = s.hevc == Some(false);
         let chroma_h264 = st.codec == CodecPref::H264;
         let chroma_regions_only = st.composes_regions() && (chroma_no_hevc || chroma_h264);
-        let chroma_disabled = busy || !chroma_regions_only && (chroma_no_hevc || chroma_h264);
+        let chroma_disabled = !chroma_regions_only && (chroma_no_hevc || chroma_h264);
         let chroma_tip = if chroma_regions_only {
             "控制 Mac 时由局部更新传 4:4:4，不挑编码；控制 Windows 需要 H.265 (HEVC)，否则自动回退 4:2:0"
         } else if chroma_no_hevc {
@@ -1455,7 +1505,12 @@ impl MainView {
         });
         v_flex()
             .gap_5()
-            .child(page_header("设置", "保存在本机，下次启动沿用", None, &theme))
+            .child(page_header(
+                "设置",
+                if in_session { "保存在本机，从下次连接起生效：正在进行的会话在它的菜单里改" } else { "保存在本机，下次启动沿用" },
+                None,
+                &theme,
+            ))
             .child(
                 v_flex().gap_2().child(section("外观", &theme)).child(group(&theme).child(setting_row(
                     "主题",
@@ -1513,7 +1568,7 @@ impl MainView {
                         .child(setting_row(
                             "传输分辨率上限",
                             Some("默认按对方屏幕的原尺寸传，窗口比它小时按窗口大小。对方的显卡编码 4K 太慢、帧率上不去时可以限制".into()),
-                            Select::new(&self.resolution).disabled(busy).w(px(210.)),
+                            Select::new(&self.resolution).w(px(210.)),
                             false,
                             &theme,
                         ))
