@@ -157,6 +157,14 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         try shareableContent().displays
     }
 
+    /// The matrix captures in `format` are made with, to be asked for by name. macOS (27.3) listens for
+    /// 4:2:0 only: 444v is always BT.601. What is sent is BT.709: region updates convert it as they pack
+    /// it (uulan_hs_region_pack), for whole 4:4:4 pictures VideoToolbox does (VTSession.encode).
+    static func matrix(of format: OSType) -> CFString {
+        format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+            ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+    }
+
     func start(display: SCDisplay, width: Int, height: Int, fps: Int, showCursor: Bool, audio: Bool = false, chroma444: Bool = false) throws {
         try configQueue.sync {
             displayID = display.displayID
@@ -170,7 +178,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 cfg.height = height
                 cfg.pixelFormat = format
                 if format != kCVPixelFormatType_32BGRA {
-                    cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+                    cfg.colorMatrix = Self.matrix(of: format)
                 }
                 cfg.colorSpaceName = CGColorSpace.sRGB
                 cfg.showsCursor = showCursor

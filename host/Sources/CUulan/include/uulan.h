@@ -201,6 +201,8 @@ typedef struct {
     uint8_t *uv;
     size_t uv_stride;
     bool chroma_444;
+    /// A 444v capture: its colours are BT.601's (what is packed of it is BT.709).
+    bool bt601;
 } UulanBiPlanar;
 /// Compare cur with the newest submitted source (prev, NULL if none). One thread plans.
 /// Output callbacks may run during comparison. Finish at most two jobs in submission order.
@@ -254,7 +256,7 @@ void uulan_hs_region_refined(uint64_t id, uint64_t took_us);
 /// capture before it), for what region updates would have sent instead.
 void uulan_hs_region_estimate(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h);
 /// What the newest job sends of `cur`, as the NV12 picture its encoder takes: the changed blocks in an
-/// atlas (`second`: the second one's) of the planned size, or all of a 4:4:4 capture.
+/// atlas (`second`: the second one's) of the planned size, or all of a 4:4:4 capture. In BT.709.
 bool uulan_hs_region_pack(uint64_t id, const UulanBiPlanar *cur, uint16_t w, uint16_t h, const UulanBiPlanar *out, bool second);
 /// The atlas encoder couldn't be opened or packed: encode the whole capture with the full-size
 /// encoder instead; out[2] = IDR, kbps.

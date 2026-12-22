@@ -704,6 +704,8 @@ pub struct UulanBiPlanar {
     uv: *mut u8,
     uv_stride: usize,
     chroma_444: bool,
+    /// `BiPlanar::bt601`
+    bt601: bool,
 }
 
 impl UulanBiPlanar {
@@ -732,7 +734,7 @@ impl UulanBiPlanar {
         let p = p.as_ref()?;
         let (y, uv) = p.spans(w, h)?;
         let (y, uv) = (std::slice::from_raw_parts(p.y, y), std::slice::from_raw_parts(p.uv, uv));
-        uulan_core::regions::BiPlanar::new(y, p.y_stride, uv, p.uv_stride, w, h, p.chroma_444)
+        Some(uulan_core::regions::BiPlanar::new(y, p.y_stride, uv, p.uv_stride, w, h, p.chroma_444)?.bt601(p.bt601))
     }
 }
 

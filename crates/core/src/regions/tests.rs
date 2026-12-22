@@ -814,6 +814,50 @@ fn full_chroma_survives_every_small_route() {
     assert!(Update::atlas_header(&low, 1922, 1082, 41).is_none());
 }
 
+/// Y, Cb and Cr of an sRGB colour in studio range, exactly, in the matrix with these weights of R and B.
+fn studio([r, g, b]: [f64; 3], (kr, kb): (f64, f64)) -> [f64; 3] {
+    let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+    let c = |v: f64, k: f64| 128.0 + 224.0 * (v - y) / (2.0 * (1.0 - k));
+    [16.0 + 219.0 * y, c(b, kb), c(r, kr)]
+}
+
+#[test]
+fn a_bt601_capture_goes_out_as_bt709() {
+    // 18³ colours, 2×2 pixels each: as macOS captures them, and as every viewer reads them.
+    let steps = || (0..18).map(|i| i as f64 / 17.0);
+    let colours: Vec<[f64; 3]> = steps().flat_map(|r| steps().flat_map(move |g| steps().map(move |b| [r, g, b]))).collect();
+    let (w, h) = (216, 108);
+    let of = |x: usize, y: usize| colours[y / 2 * (w / 2) + x / 2];
+    let mut shot = Image::new_444(w, h, 10);
+    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+        let [l, cb, cr] = studio(of(x, y), (0.299, 0.114)).map(|v| v.round() as u8);
+        let at = y * shot.stride + x;
+        (shot.y[at], shot.uv[2 * at], shot.uv[2 * at + 1]) = (l, cb, cr);
+    }
+    let all = Move { src_x: 0, src_y: 0, dst: Rect { x: 0, y: 0, w: w as u16, h: h as u16 } };
+    let (mut packed, mut half) = (Image::new(w, 2 * h, 6), Image::new(w, h, 6));
+    put(shot.view().bt601(true), &all, &mut packed.planes(), Some(h));
+    put(shot.view().bt601(true), &all, &mut half.planes(), None);
+    let stride = packed.stride;
+    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+        let (colour, at, c) = (of(x, y), y * stride + x, y / 2 * stride + (x & !1));
+        let want = studio(colour, (0.2126, 0.0722));
+        for got in [[packed.y[at], packed.uv[at], packed.y[h * stride + at]], [half.y[at], half.uv[c], half.uv[c + 1]]] {
+            for (got, want) in got.iter().zip(want) {
+                assert!((*got as f64 - want).abs() < 1.3, "{colour:?}: {got} instead of {want}");
+            }
+            if colour[0] == colour[1] && colour[1] == colour[2] {
+                assert_eq!(got, want.map(|v| v.round() as u8), "a grey");
+            }
+        }
+    }
+    // Any other picture stays as it is.
+    put(shot.view(), &all, &mut packed.planes(), Some(h));
+    assert!((0..h).all(|y| packed.y[y * stride..][..w] == shot.y[y * shot.stride..][..w]));
+    let nv12 = Image::new(w, h, 0);
+    assert!(!nv12.view().bt601(true).bt601);
+}
+
 #[test]
 fn large_changes_go_without_full_chroma() {
     let old = Image::new_444(3840, 2160, 0);
@@ -958,10 +1002,12 @@ fn uhd_444_benchmark() {
             let plan = analyze_near(prev.view(), cur.view()).unwrap();
             let (aw, ah) = plan.dimensions(w as u16, h as u16).unwrap_or((2, 2));
             let mut atlas = Image::new(aw as usize, ah as usize, 0);
-            let analysis = time(&mut || { std::hint::black_box(analyze_near(prev.view(), cur.view())); });
-            let packing = time(&mut || { std::hint::black_box(pack(&plan, cur.view(), atlas.planes())); });
+            // (4:4:4 as macOS captures it.)
+            let shot = cur.view().bt601(full);
+            let analysis = time(&mut || { std::hint::black_box(analyze_near(prev.view(), shot)); });
+            let packing = time(&mut || { std::hint::black_box(pack(&plan, shot, atlas.planes())); });
             let mut whole = Image::new(w, h, 0);
-            let halving = if full { time(&mut || { halve(cur.view(), whole.planes()); }) } else { (0, 0) };
+            let halving = if full { time(&mut || { halve(shot, whole.planes()); }) } else { (0, 0) };
             println!("444={full} {name}: {:?} {aw}x{ah} packed={} moves {} copies {}, us p50/p95: analyze {analysis:?} pack {packing:?} halve {halving:?}",
                      plan.route, plan.packed_444, plan.moves.len(), plan.copies.len());
         }
