@@ -460,8 +460,13 @@ pub fn init_crash_diagnostics() {
 
 /// Logs which threads stall: the UDP receiver, the renderer, the UI thread (via a
 /// non-blocking WM_APP_PING heartbeat), or the whole process (this thread's own sleep overshooting).
+///
+/// Also frees a stuck `Present`. When a fullscreen video window goes back from being composed to
+/// being scanned out directly (a popup over it has closed), Windows now and then stops taking its
+/// pictures: every `Present` then waits out 1-3 s, until the windows on screen change again.
 fn watchdog(shared: &Shared, hwnd: isize) {
     const LIMIT: u64 = 400_000;
+    const PRESENT_LIMIT: u64 = 150_000;
     let mut in_episode = false;
     let mut episode_start = 0u64;
     let mut last_log = 0u64;
@@ -477,6 +482,14 @@ fn watchdog(shared: &Shared, hwnd: isize) {
         post(hwnd, WM_APP_PING, 0);
         let now = now_us();
         let age = |hb: u64| if hb == 0 { 0 } else { now.saturating_sub(hb) };
+        let drawing = age(shared.drawing_since.load(Relaxed));
+        if drawing > PRESENT_LIMIT {
+            post(hwnd, WM_APP_VIDEO_STUCK, 0);
+            if logs < 300 {
+                logs += 1;
+                log_crumb(&format!("present stuck for {} ms: re-placing the video window", drawing / 1000));
+            }
+        }
         let udp = age(crate::net::HB_UDP.load(Relaxed));
         let render = age(shared.hb_render.load(Relaxed));
         let ui = age(shared.hb_ui.load(Relaxed));
@@ -657,6 +670,8 @@ pub const WM_APP_NO_444: u32 = WM_APP + 11;
 pub const WM_APP_STREAM_SIZE: u32 = WM_APP + 12;
 /// A picture copied on the host was fetched: onto this PC's clipboard.
 pub const WM_APP_CLIP_IMAGE: u32 = WM_APP + 13;
+/// Windows has stopped taking the video window's pictures: `Ui::free_video`.
+pub const WM_APP_VIDEO_STUCK: u32 = WM_APP + 14;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {
@@ -693,6 +708,8 @@ pub struct Shared {
     /// Result of opening the file connection: (generation, link or error).
     pub files_link: Mutex<Option<(u32, Result<crate::files::FileLink, String>)>>,
     pub file_events: Mutex<VecDeque<crate::files::FileEvent>>,
+    /// now_us() when the render thread began to draw and present a picture; 0 between pictures.
+    drawing_since: AtomicU64,
     /// now_us() at the top of the last render loop iteration (stall watchdog).
     pub hb_render: AtomicU64,
     /// now_us() when wndproc last processed WM_APP_PING (non-blocking UI liveness).
@@ -707,6 +724,13 @@ impl Shared {
     pub fn size(&self) -> (u32, u32) {
         let v = self.client_size.load(Relaxed);
         ((v >> 32) as u32, v as u32)
+    }
+    /// `Renderer::draw`, with the watchdog looking out for a stuck `Present`.
+    fn watched_draw(&self, renderer: &mut renderer::Renderer, d: &decoder::Decoded, video: (u32, u32)) -> Result<()> {
+        self.drawing_since.store(now_us(), Relaxed);
+        let drawn = renderer.draw(d, video);
+        self.drawing_since.store(0, Relaxed);
+        drawn
     }
 }
 
@@ -855,6 +879,7 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
         connected: Mutex::new(None),
         files_link: Mutex::new(None),
         file_events: Mutex::new(VecDeque::new()),
+        drawing_since: AtomicU64::new(0),
         hb_render: AtomicU64::new(0),
         hb_ui: AtomicU64::new(0),
     });
@@ -1263,7 +1288,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
         }
         if let Some((d, out_timing)) = newest {
             let draw_start = now_us();
-            if let Err(e) = renderer.draw(&d, video) {
+            if let Err(e) = shared.watched_draw(&mut renderer, &d, video) {
                 // AYUV (or BGRA) pictures the video processor won't take: drop this stream and let
                 // the window reconnect in 4:2:0 instead of closing.
                 if !cur.as_ref().is_some_and(|c| c.decoder.is_444() || c.canvas.is_some() && c.s.chroma_444) {
@@ -1293,7 +1318,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             last = Some((d, video));
         } else if redraw {
             if let Some((d, v)) = last.as_ref() {
-                renderer.draw(d, *v)?;
+                shared.watched_draw(&mut renderer, d, *v)?;
             }
         }
     }

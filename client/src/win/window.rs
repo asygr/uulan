@@ -17,7 +17,7 @@ use super::renderer::fit;
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
     WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
-    WM_APP_CLIP_IMAGE, WM_APP_STREAM_SIZE,
+    WM_APP_CLIP_IMAGE, WM_APP_STREAM_SIZE, WM_APP_VIDEO_STUCK,
 };
 use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use std::path::PathBuf;
@@ -99,6 +99,8 @@ const VIDEO_CLASS: windows::core::PCWSTR = w!("uulan.video");
 const BAR_CLASS: windows::core::PCWSTR = w!("uulan.bar");
 const EDGE_CLASS: windows::core::PCWSTR = w!("uulan.edge");
 const TIMER_CLIP_RETRY: usize = 4;
+/// `free_video` is over: the video window gets its size back.
+const TIMER_VIDEO_FREED: usize = 5;
 
 enum FileJob {
     Send(Vec<PathBuf>),
@@ -1610,6 +1612,20 @@ impl Ui {
         on
     }
 
+    /// Makes Windows take the video window's pictures again (see `watchdog`): a line shorter for a
+    /// moment, it no longer covers the monitor and is set up afresh. Popups over it, new swap chain
+    /// buffers or a frame change don't do it.
+    fn free_video(&self) {
+        if self.minimized.get() {
+            return;
+        }
+        let (w, h) = self.client_size();
+        unsafe {
+            let _ = SetWindowPos(self.video_wnd, None, 0, 0, w as i32, h.max(2) as i32 - 1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SetTimer(self.hwnd, TIMER_VIDEO_FREED, 60, None);
+        }
+    }
+
     fn toggle_fullscreen(&self) {
         unsafe {
             let hwnd = self.hwnd;
@@ -2525,6 +2541,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = KillTimer(hwnd, TIMER_CLIP_RETRY);
                 ui.on_clipboard_update();
                 ui.sync_local_files_if_needed();
+            } else if wparam.0 == TIMER_VIDEO_FREED {
+                let _ = KillTimer(hwnd, TIMER_VIDEO_FREED);
+                ui.layout();
             } else if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
                 ui.send_viewport();
@@ -2595,6 +2614,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_PING => {
             ui.shared.hb_ui.store(crate::net::now_us(), Relaxed);
+            LRESULT(0)
+        }
+        WM_APP_VIDEO_STUCK => {
+            ui.free_video();
             LRESULT(0)
         }
         WM_APP_FILES => {
