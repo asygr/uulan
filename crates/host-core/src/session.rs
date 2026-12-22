@@ -186,6 +186,14 @@ impl SessionLink {
         self.request_keyframe();
     }
 
+    /// The displays may have changed (the capture was cut off, or is back): the engine looks at them
+    /// (`HostSession::look`) now rather than within a second.
+    pub fn displays_changed(&self) {
+        if let Some(p) = self.session.get().and_then(Weak::upgrade).as_ref().and_then(|s| s.privacy.get()) {
+            p.look_now();
+        }
+    }
+
     /// The encoder fell back to 4:2:0 (or got 4:4:4) mid-stream.
     pub fn chroma(&self, on: bool) {
         self.send(T_CHROMA, &[on as u8]);
@@ -828,7 +836,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
 
     // Messages the adapters send (pointer shapes, clipboard) only after HelloAck is on the wire.
-    let _ = session.privacy.set(PrivacyCtl::new(platform.privacy(), &link));
+    let _ = session.privacy.set(PrivacyCtl::start(platform.privacy(), Some(platform.clone()), &link));
     if !cursor_in_video {
         if let Some(c) = platform.start_cursor() {
             c.set_scale(geometry.cursor_scale());

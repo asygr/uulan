@@ -19,14 +19,14 @@ final class SuperScreen {
     }
 
     private var screen: VirtualScreen?
-    private let reals: [Real]
+    private var reals: [Real]
+    /// Plugged in while it is on, as told in the log.
+    private var late: [CGDirectDisplayID] = []
     let id: CGDirectDisplayID
 
     /// Blocks until the windows' new home is the only display (about a second).
     init(_ spec: VirtualScreen.Spec) throws {
-        reals = VirtualScreen.realOnlineDisplays().map {
-            Real(id: $0, master: CGDisplayMirrorsDisplay($0), origin: CGDisplayBounds($0).origin, mode: CGDisplayCopyDisplayMode($0))
-        }
+        reals = VirtualScreen.realOnlineDisplays().map(Self.asItIs)
         guard !reals.isEmpty else { throw HostError.capture("no real display to gather windows from") }
         guard let made = VirtualScreen.make(spec) else { throw HostError.capture("macOS 没有建出这块虚拟显示器") }
         screen = made
@@ -44,6 +44,29 @@ final class SuperScreen {
             throw HostError.capture("实体显示器没法镜像虚拟显示器（\(st.rawValue)）")
         }
         log("super screen: \(made.spec) on display \(virt), mirrored by \(reals.map { "\($0.id)" }.joined(separator: ", "))")
+    }
+
+    private static func asItIs(_ id: CGDirectDisplayID) -> Real {
+        Real(id: id, master: CGDisplayMirrorsDisplay(id), origin: CGDisplayBounds(id).origin, mode: CGDisplayCopyDisplayMode(id))
+    }
+
+    /// Looked at while it is on: a real display plugged in since (macOS puts it next to the virtual
+    /// one, where windows would get lost) mirrors it too. False: the virtual one is gone.
+    func keep() -> Bool {
+        guard CGDisplayIsOnline(id) != 0 else { return false }
+        let new = VirtualScreen.realOnlineDisplays().filter { CGDisplayMirrorsDisplay($0) != id }
+        if !new.isEmpty {
+            for n in new where !reals.contains(where: { $0.id == n }) { reals.append(Self.asItIs(n)) }
+            let st = Self.configure { cfg in
+                for n in new { CGConfigureDisplayMirrorOfDisplay(cfg, n, id) }
+            }
+            if new != late {
+                let what = st == .success ? "mirrors it too" : "can't mirror it (\(st.rawValue))"
+                log("super screen: display \(new.map { "\($0)" }.joined(separator: ", ")) is there now, \(what)")
+            }
+        }
+        late = new
+        return true
     }
 
     /// The real displays as they were, the virtual one gone (macOS moves its windows to them).

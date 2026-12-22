@@ -63,15 +63,30 @@ private func session(_ id: UInt64) -> HostSessionAdapter? {
 
 /// One viewer's session on this Mac: the display, and the adapters the engine asked for.
 final class HostSessionAdapter {
+    /// Where the picture comes from, as the engine's `Place`.
+    enum Place: UInt32 {
+        /// The display the session is for.
+        case home = 1
+        /// Another one of this Mac's.
+        case other = 2
+        /// A virtual one, standing in while this Mac has none.
+        case virtual = 3
+    }
+
     let id: UInt64
     let token: UInt32
     let peer: String
-    /// The display the session is for (超级屏 streams another meanwhile).
+    /// The display the session started on (it can go, and 超级屏 streams another meanwhile).
     let displayID: CGDirectDisplayID
     let displayName: String
+    /// The display the session is for, by what macOS knows it by: plugged in anew it can have
+    /// another id. Nil for one that started without a real display.
+    private let home: CFUUID?
     /// The viewer's screen (pixels, scale %) and frame rate: what a virtual display for it is like.
     private let viewerScreen: (Int, Int, Int)?
     private let viewerFps: Int
+    /// The virtual display standing in for a real one.
+    private let standIn: VirtualScreen.Spec
     /// Swift's clock (Clock.nowUs) minus the engine's: timestamps sent to Rust drop it.
     private let clockOffset: UInt64
 
@@ -81,9 +96,13 @@ final class HostSessionAdapter {
     private var awdl: AwdlGuard.Hold?
     private var awake: DisplayAwake?
     private var lockObservers: [NSObjectProtocol] = []
+    private var layoutObserver: NSObjectProtocol?
 
     // video
     private var capture: ScreenCapture?
+    /// The display in the picture. Nil while the picture stands still: its display is gone and no
+    /// other has taken over yet.
+    private var streamed: CGDirectDisplayID?
     private var encoder: FrameEncoder?
     private let sink = EncoderSink()
     private var output: VideoEncoder.Output?
@@ -117,15 +136,23 @@ final class HostSessionAdapter {
 
     private static let macPasteLimit: UInt64 = 1 << 30
 
-    init(id: UInt64, token: UInt32, peer: String, display: DisplayInfo, viewerScreen: (Int, Int, Int)?, viewerFps: Int) {
+    init(id: UInt64, token: UInt32, peer: String, display: DisplayInfo, viewerScreen: (Int, Int, Int)?, viewerFps: Int,
+         standIn: VirtualScreen.Spec) {
         self.id = id
         self.token = token
         self.peer = peer
         self.displayID = display.id
         self.displayName = display.name
+        // (A virtual one it is for only when testing: that one stays.)
+        home = VirtualScreen.spec(of: display.id) == nil || VirtualScreen.forced ? Self.uuid(display.id) : nil
         self.viewerScreen = viewerScreen
         self.viewerFps = viewerFps
+        self.standIn = standIn
         clockOffset = Clock.nowUs() &- uulan_hs_now_us()
+    }
+
+    private static func uuid(_ display: CGDirectDisplayID) -> CFUUID? {
+        CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue()
     }
 
     private var isLive: Bool {
@@ -157,11 +184,15 @@ final class HostSessionAdapter {
             log("host: macOS screen unlocked, requesting keyframe")
             uulan_hs_keyframe(id)
         }
+        let layoutObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { _ in uulan_hs_displays_changed(id) }
         lock.lock()
         awdl = hold
         awake = keepAwake
         holdsVirtualScreen = holdsVirtual
         lockObservers = [lockObs, unlockObs]
+        layoutObserver = layoutObs
         lock.unlock()
     }
 
@@ -170,11 +201,12 @@ final class HostSessionAdapter {
         if stopped { lock.unlock(); return }
         stopped = true
         let cap = capture, enc = encoder, inj = input, cm = cursor, cb = clipboard, aw = awdl, ka = awake
-        let virtual = holdsVirtualScreen, obs = lockObservers, gathered = superScreen
+        let virtual = holdsVirtualScreen, obs = lockObservers, layout = layoutObserver, gathered = superScreen
         capture = nil; encoder = nil; input = nil; cursor = nil; clipboard = nil; awdl = nil; awake = nil
-        holdsVirtualScreen = false; lockObservers = []; superScreen = nil
+        holdsVirtualScreen = false; lockObservers = []; layoutObserver = nil; superScreen = nil; streamed = nil
         lock.unlock()
         for o in obs { DistributedNotificationCenter.default().removeObserver(o) }
+        if let layout { NotificationCenter.default.removeObserver(layout) }
         cm?.stop()
         cb?.stop()
         withdrawRemoteFiles(clearPasteboard: true)
@@ -286,7 +318,8 @@ final class HostSessionAdapter {
             self.regions = regionsOn
             self.cursorInVideo = cursorInVideo
             self.hasDownscaler = scaler != nil
-            nativeW = pw; nativeH = ph; widthPts = display.width
+            streamed = display.displayID
+            nativeW = pw; nativeH = ph; widthPts = Int(CGDisplayBounds(display.displayID).width)
             curW = w; curH = h; curFps = fps; curKbps = kbps
         }
         lock.unlock()
@@ -387,6 +420,12 @@ final class HostSessionAdapter {
         sink.set(enc)
     }
 
+    /// Nothing is captured until `moveVideo`: the display in the picture is gone, or about to go.
+    private func pauseVideo(_ cap: ScreenCapture) {
+        lock.lock(); streamed = nil; lock.unlock()
+        cap.pause()
+    }
+
     /// The (paused) capture goes on with `display`: a new encoder at its full size, frame ids going
     /// on; the engine hears (uulan_hs_switched) before its first frame, and fits the size to the
     /// viewer's window next.
@@ -423,6 +462,96 @@ final class HostSessionAdapter {
         uulan_hs_switched(id, firstId, UInt32(pw), UInt32(ph), UInt32(w), UInt32(h), enc.chroma444)
         sink.set(enc)
         try cap.resume(on: display, width: w, height: h, fps: fps)
+        lock.lock(); streamed = display; lock.unlock()
+    }
+
+    // MARK: displays that come and go
+
+    /// The display the session is for, if it is there.
+    private func homeDisplay() -> CGDirectDisplayID? {
+        if VirtualScreen.forced { return CGDisplayIsOnline(displayID) != 0 ? displayID : nil }
+        guard let home else { return nil }
+        let there = VirtualScreen.streamableDisplays()
+        return there.first { $0 == displayID && Self.uuid($0) == home } ?? there.first { Self.uuid($0) == home }
+    }
+
+    private func mainDisplay() -> CGDirectDisplayID? {
+        let there = VirtualScreen.streamableDisplays()
+        return there.first { CGDisplayIsMain($0) != 0 } ?? there.first
+    }
+
+    /// Where the picture comes from (nil: that display is gone), and whether the display the session
+    /// is for and any real one are there. One in the picture that changed its mode is streamed anew
+    /// at its new size: the stream would show it squeezed in.
+    func look() -> (on: Place?, home: Bool, real: Bool) {
+        let there = VirtualScreen.streamableDisplays(), home = homeDisplay()
+        lock.lock()
+        let now = streamed, cap = capture, was = (nativeW, nativeH, widthPts)
+        lock.unlock()
+        var on: Place?
+        if let now {
+            if now == home {
+                on = .home
+            } else if there.contains(now) {
+                on = .other
+            } else if VirtualScreen.isStandIn(now) && CGDisplayIsOnline(now) != 0 {
+                on = .virtual
+            }
+        }
+        if let now, on != nil, let cap {
+            let (w, h) = displayPixelSize(now), points = Int(CGDisplayBounds(now).width)
+            if (w, h, points) != was {
+                log("display \(now) is \(w)x\(h) now, \(points) points wide; was \(was.0)x\(was.1), \(was.2)")
+                pauseVideo(cap)
+                do { try moveVideo(to: now) } catch { log("it could not be streamed anew: \(error)") }
+            }
+        }
+        return (on, home != nil, !there.isEmpty)
+    }
+
+    /// The picture goes on from there: `virtual` makes that one first, the others let it go. Blocks
+    /// until it does.
+    func goTo(_ place: Place) throws {
+        lock.lock()
+        let cap = capture
+        lock.unlock()
+        guard let cap else { throw HostError.capture("no video to move") }
+        if place == .virtual {
+            // (Held already: macOS has dropped it.)
+            dropVirtualScreen()
+            let made = VirtualScreen.acquire(standIn)
+            lock.lock()
+            let late = stopped
+            holdsVirtualScreen = !late && made != nil
+            lock.unlock()
+            guard !late else {
+                if made != nil { VirtualScreen.release() }
+                throw HostError.capture("the session is over")
+            }
+            // Rather macOS's placeholder than no picture.
+            guard let to = made ?? VirtualScreen.activeDisplays().first(where: VirtualScreen.isPlaceholder) else {
+                throw HostError.capture("macOS 没有建出虚拟显示器")
+            }
+            pauseVideo(cap)
+            try moveVideo(to: to)
+            return
+        }
+        let find = { [self] in place == .home ? homeDisplay() : mainDisplay() }
+        guard find() != nil else { throw HostError.capture("显示器又断开了") }
+        // The virtual one goes first: macOS moves its windows to the real one, which shows them all
+        // when the picture is there.
+        pauseVideo(cap)
+        dropVirtualScreen()
+        guard let to = find() else { throw HostError.capture("显示器又断开了") }
+        try moveVideo(to: to)
+    }
+
+    private func dropVirtualScreen() {
+        lock.lock()
+        let had = holdsVirtualScreen
+        holdsVirtualScreen = false
+        lock.unlock()
+        if had { VirtualScreen.release(now: true) }
     }
 
     func requestKeyframe() {
@@ -798,7 +927,7 @@ final class HostSessionAdapter {
         // Dark first: nothing of the change shows here.
         guard setDark(true) else { throw HostError.capture("the displays did not go dark") }
         let spec = VirtualScreen.spec(screen: size.0 > 0 && size.1 > 0 ? size : viewerScreen, reqW: 0, reqH: 0, fps: viewerFps)
-        cap.pause()
+        pauseVideo(cap)
         do {
             let s = try SuperScreen(spec)
             lock.lock()
@@ -823,16 +952,27 @@ final class HostSessionAdapter {
         lock.unlock()
         // (A failed start has paused the capture, too.)
         guard s != nil || cap?.isPaused == true else { return }
-        cap?.pause()
+        if let cap { pauseVideo(cap) }
         s?.end()
         guard stream, cap != nil else { return }
         do {
-            let home = CGDisplayIsActive(displayID) != 0 ? displayID : CGMainDisplayID()
-            try moveVideo(to: home)
+            if let to = homeDisplay() ?? mainDisplay() {
+                try moveVideo(to: to)
+            } else {
+                try goTo(.virtual)
+            }
         } catch {
             log("super screen: the session's display could not be streamed again: \(error)")
             uulan_hs_fail(id, "super screen off: \(error)", ViewerReason.forError(error, when: "恢复显示器时"), true)
         }
+    }
+
+    /// Looked at once in a while during 超级屏: false if its virtual display is gone.
+    func keepSuperScreen() -> Bool {
+        lock.lock()
+        let s = superScreen
+        lock.unlock()
+        return s?.keep() ?? true
     }
 }
 
@@ -864,11 +1004,11 @@ public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: Unsaf
     }
     // No display of its own (its monitor dropped off in deep standby, or is unplugged): stream a
     // virtual one the size of the viewer's screen, not macOS's 1080p 60 Hz placeholder.
+    let screen: (Int, Int, Int)? = sw > 0 && sh > 0 ? (Int(sw), Int(sh), Int(sc)) : nil
+    let standIn = VirtualScreen.spec(screen: screen, reqW: Int(reqW), reqH: Int(reqH), fps: Int(fps))
     var virtualId: CGDirectDisplayID?
     if VirtualScreen.realDisplays().isEmpty || VirtualScreen.forced {
-        let screen: (Int, Int, Int)? = sw > 0 && sh > 0 ? (Int(sw), Int(sh), Int(sc)) : nil
-        let spec = VirtualScreen.spec(screen: screen, reqW: Int(reqW), reqH: Int(reqH), fps: Int(fps))
-        virtualId = VirtualScreen.acquire(spec)
+        virtualId = VirtualScreen.acquire(standIn)
         if let v = virtualId {
             log("no display of its own: streaming virtual display \(v) (viewer screen \(screen.map { "\($0.0)x\($0.1) @\($0.2)%" } ?? "unknown"))")
         }
@@ -881,11 +1021,33 @@ public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: Unsaf
         log("failed to start: no display (online \(DisplayWake.onlineDisplays().count))")
         return jsonCString(["error": ViewerReason.noDisplay, "status": 3])
     }
-    let s = HostSessionAdapter(id: id, token: token, peer: peerStr, display: chosen,
-                               viewerScreen: sw > 0 && sh > 0 ? (Int(sw), Int(sh), Int(sc)) : nil, viewerFps: Int(fps))
+    let s = HostSessionAdapter(id: id, token: token, peer: peerStr, display: chosen, viewerScreen: screen,
+                               viewerFps: Int(fps), standIn: standIn)
     s.begin(fd: fd, holdsVirtual: virtualId != nil)
     sessionsLock.lock(); sessions[id] = s; sessionsLock.unlock()
     return jsonCString(["display_id": Int(chosen.id), "name": chosen.name])
+}
+
+/// Which displays are there and where the picture comes from: bit 0 the session is there, 1 the
+/// display it is for, 2 any real one; from bit 8 the picture's `Place` (0: its display is gone).
+@_cdecl("ls_hs_look")
+public func ls_hs_look(_ id: UInt64) -> UInt32 {
+    guard let l = session(id)?.look() else { return 0 }
+    return 1 | (l.home ? 2 : 0) | (l.real ? 4 : 0) | ((l.on?.rawValue ?? 0) << 8)
+}
+
+/// The picture goes on from `place`. Blocks until it does. NULL, or JSON {error, viewer}.
+@_cdecl("ls_hs_go_to")
+public func ls_hs_go_to(_ id: UInt64, _ place: UInt32) -> UnsafeMutablePointer<CChar>? {
+    guard let s = session(id), let to = HostSessionAdapter.Place(rawValue: place) else {
+        return jsonCString(["error": "the session is over", "viewer": ViewerReason.replaced])
+    }
+    do {
+        try s.goTo(to)
+        return nil
+    } catch {
+        return errorJSON(error, when: "切换显示器时")
+    }
 }
 
 /// The session is over: everything it holds is let go.
@@ -1064,6 +1226,11 @@ public func ls_hs_super_screen(_ id: UInt64, _ w: UInt16, _ h: UInt16, _ scale: 
         return errorJSON(error, when: "开启超级屏时")
     }
 }
+
+/// Looked at about once a second during 超级屏: a display plugged in since joins in. False: the
+/// virtual display is gone.
+@_cdecl("ls_hs_super_screen_keep")
+public func ls_hs_super_screen_keep(_ id: UInt64) -> Bool { session(id)?.keepSuperScreen() ?? true }
 
 /// 超级屏 off (if it is on). `stream`: the session goes on, on its own display again.
 @_cdecl("ls_hs_super_screen_off")

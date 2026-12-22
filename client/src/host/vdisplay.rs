@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Display::{
-    SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, HWND};
 use windows::Win32::System::Registry::*;
@@ -592,7 +592,7 @@ impl State {
 pub struct Hold {
     pub target: Target,
     /// Another program's, on before: it stays when this goes.
-    pub stays: bool,
+    stays: bool,
 }
 
 impl Drop for Hold {
@@ -620,6 +620,11 @@ impl Drop for Hold {
 }
 
 impl Hold {
+    /// The monitor goes with this: it isn't another program's that was on before, nor held twice.
+    pub fn is_last(&self) -> bool {
+        !self.stays && STATE.lock().unwrap().users <= 1
+    }
+
     /// Lets the monitor go right away instead of after LINGER (熄屏 ending: the real monitors are
     /// back, and the pointer shouldn't wander off onto a screen nobody sees).
     pub fn release_now(self) {
@@ -794,7 +799,7 @@ unsafe fn turn_on(spec: Spec) -> Result<Shown> {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let before = if on { Some(display_off::query()?) } else { None };
+    let before = if on { Some(display_off::query(QDC_ONLY_ACTIVE_PATHS)?) } else { None };
     let mode = displays::all().into_iter().find(|m| m.adapter_id == d.id).and_then(|m| current_mode(&m.device));
     let mode = mode.map_or(String::new(), |m| format!(" {} {} {}", m.width, m.height, m.hz));
     remember(VDD_BORROWED, Some(&format!("{} {}{mode}", if on { "on" } else { "off" }, d.id)));

@@ -617,6 +617,10 @@ pub fn system_report() -> String {
     for d in all {
         s += &format!("  {} \"{}\" {}×{}{} 在 {}\n", d.id, d.name, d.width(), d.height(), if d.main { " 主屏" } else { "" }, d.adapter);
     }
+    s += "\nWindows 认出的显示器：\n";
+    for d in displays::describe() {
+        s += &format!("  {d}\n");
+    }
     s += "\n硬件视频编码器：\n";
     let encoders = encoder::describe();
     if encoders.is_empty() {

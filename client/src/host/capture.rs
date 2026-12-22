@@ -442,6 +442,11 @@ impl Capture {
         self.src.is_some()
     }
 
+    /// No desktop duplication at the moment: `acquire` keeps trying to get it back.
+    pub fn lost(&self) -> bool {
+        self.dup.is_none()
+    }
+
     /// Quarter turns clockwise needed to make `src` upright (0 when already upright or GDI snapshot).
     fn scanout_turns(&self) -> u8 {
         if self.src_rotated {

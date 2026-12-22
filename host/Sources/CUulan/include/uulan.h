@@ -275,6 +275,8 @@ void uulan_hs_announce(uint64_t id, uint32_t first_id, bool chroma_444);
 /// its first frame id, the display's pixels, the stream's size and whether it is 4:4:4.
 void uulan_hs_switched(uint64_t id, uint32_t first_id, uint32_t native_w, uint32_t native_h, uint32_t w, uint32_t h,
                        bool chroma_444);
+/// Displays came, went or changed: the engine looks at them (ls_hs_look) now, not within a second.
+void uulan_hs_displays_changed(uint64_t id);
 /// A message to the viewer on the control connection (pointer shapes).
 void uulan_hs_send(uint64_t id, uint8_t type, const uint8_t *data, size_t len);
 /// A keyframe for the viewer (throttled).

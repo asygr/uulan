@@ -7,7 +7,8 @@ import UulanAppleCore
 /// standby and dropped off the bus (waking can't bring it back), or it's unplugged. macOS then
 /// shows a 1920x1080 60 Hz placeholder, which sessions would otherwise stream. This one takes
 /// the viewer's screen size and scale (Hello's screen trailer) and goes away 15 s after the last
-/// session using it ends (a reconnect in between keeps it, and the windows on it).
+/// session using it ends (a reconnect in between keeps it, and the windows on it), or at once
+/// when a real display is back during one.
 final class VirtualScreen {
     struct Spec: Equatable, CustomStringConvertible {
         var pixelWidth: Int
@@ -53,25 +54,31 @@ final class VirtualScreen {
     /// around (it extends the desktop). For testing it, and the multi-display work it's meant for.
     static let forced = ProcessInfo.processInfo.environment["UULAN_VIRTUAL_DISPLAY"] == "always"
 
-    /// The displays the Mac really has: active, neither macOS's placeholder nor ours.
-    static func realDisplays() -> [CGDirectDisplayID] {
-        lock.lock()
-        let ours = current?.id
-        lock.unlock()
-        return activeDisplays().filter { $0 != ours && !isPlaceholder($0) && CGDisplayVendorNumber($0) != vendor }
+    /// Test hook: UULAN_TEST_UNPLUGGED=path: while a file is there, the real displays count as
+    /// unplugged.
+    private static let testUnplugged = ProcessInfo.processInfo.environment["UULAN_TEST_UNPLUGGED"]
+
+    /// Neither macOS's placeholder nor ours (by id as well: this process may not see what a display
+    /// it made says about itself).
+    private static func isReal(_ id: CGDirectDisplayID) -> Bool {
+        spec(of: id) == nil && !isPlaceholder(id) && CGDisplayVendorNumber(id) != vendor
+            && testUnplugged.map { !FileManager.default.fileExists(atPath: $0) } != false
     }
 
-    /// Those and the ones mirroring another display (超级屏 mirrors them all: not active then).
-    static func realOnlineDisplays() -> [CGDirectDisplayID] {
-        var n: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &n)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
-        CGGetOnlineDisplayList(n, &ids, &n)
-        lock.lock()
-        let ours = current?.id
-        lock.unlock()
-        return ids.prefix(Int(n)).filter { $0 != ours && !isPlaceholder($0) && CGDisplayVendorNumber($0) != vendor }
+    /// The displays the Mac really has: active, neither macOS's placeholder nor ours.
+    static func realDisplays() -> [CGDirectDisplayID] { activeDisplays().filter(isReal) }
+
+    /// Those and the ones asleep or mirroring another display (超级屏 mirrors them all: not active then).
+    static func realOnlineDisplays() -> [CGDirectDisplayID] { DisplayWake.onlineDisplays().filter(isReal) }
+
+    /// The real displays a session can stream, those asleep included: not the ones that only repeat
+    /// another.
+    static func streamableDisplays() -> [CGDirectDisplayID] {
+        realOnlineDisplays().filter { CGDisplayIsActive($0) != 0 || CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }
     }
+
+    /// Not a display of the Mac's own: one this process made, or macOS's placeholder.
+    static func isStandIn(_ id: CGDirectDisplayID) -> Bool { spec(of: id) != nil || isPlaceholder(id) }
 
     static func isPlaceholder(_ id: CGDirectDisplayID) -> Bool {
         CGDisplayVendorNumber(id) == placeholderVendor && CGDisplayModelNumber(id) == placeholderModel
@@ -133,12 +140,21 @@ final class VirtualScreen {
         return made.id
     }
 
-    /// A session that `acquire`d ended: the display goes 15 s after the last one.
-    static func release() {
+    /// A session that `acquire`d ended: the display goes 15 s after the last one. `now`: at once, and
+    /// this returns when it is gone (macOS moves its windows to a real one).
+    static func release(now: Bool = false) {
         lock.lock()
-        defer { lock.unlock() }
         users = max(0, users - 1)
-        guard users == 0, current != nil else { return }
+        guard users == 0, let id = current?.id else { lock.unlock(); return }
+        if now {
+            current = nil
+            lock.unlock()
+            let deadline = Date().addingTimeInterval(5)
+            while activeDisplays().contains(id) && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+            log("virtual display \(id) removed (no longer needed)")
+            return
+        }
+        defer { lock.unlock() }
         let work = DispatchWorkItem {
             lock.lock()
             defer { lock.unlock() }

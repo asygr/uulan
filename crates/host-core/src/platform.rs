@@ -13,6 +13,7 @@ use std::time::Duration;
 use uulan_core::files::{Browse, FileLink};
 use uulan_core::proto::{DisplayInfo, ScrollKind};
 
+pub use crate::screens::{Place, Seen};
 pub use crate::session::{FrameOut, SessionLink};
 
 /// What the viewer asked for, as far as choosing and preparing a display goes.
@@ -97,6 +98,17 @@ pub trait HostSession: Send + Sync {
     /// (its screens are dark, or it holds a virtual display of another size).
     fn blocks_display_setup(&self, _req: &DisplayRequest) -> bool {
         false
+    }
+    /// Which displays are there and which one the picture comes from: asked about once a second, so
+    /// it must be cheap. None: this platform doesn't follow them.
+    fn look(&self) -> Option<Seen> {
+        None
+    }
+    /// Moves the picture (`SessionLink::video_switched`) and the input there, and returns once the
+    /// stream shows it. `Virtual`: makes one first; the others let it go again. Never called while
+    /// the privacy screen has moved the picture, nor at the same time as any of `Privacy`.
+    fn go_to(&self, _to: Place) -> anyhow::Result<()> {
+        anyhow::bail!("this host stays on one display")
     }
     /// Opens capture + encode. Frames go to `out`.
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>>;
@@ -278,6 +290,11 @@ pub trait Privacy: Send {
     /// Displays dark. `screen`: 超级屏, the windows on a virtual display that size (OWN_SCREEN: the
     /// viewer's); the platform moves the stream to it (`SessionLink::video_switched`).
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()>;
+    /// Looked at about once a second while they are off: one that came on by itself goes off again.
+    /// An error: they can't stay off (the virtual display is gone), and come back on.
+    fn keep_off(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Displays back (and the stream on the display it started on).
     fn displays_on(&mut self);
 }

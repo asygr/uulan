@@ -18,8 +18,8 @@ use uulan_core::work::Work;
 use uulan_host_core::regions::pace::{Admission, Motion, Pacer, Refine, Refiner};
 use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
 use uulan_host_core::{
-    self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Privacy, Refusal,
-    Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
+    self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Place, Privacy, Refusal,
+    Seen, Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
 };
 
 extern "C" {
@@ -33,6 +33,8 @@ swift! {
     fn ls_hs_displays() -> *mut c_char;
     fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16) -> *mut c_char;
     fn ls_hs_close(id: u64);
+    fn ls_hs_look(id: u64) -> u32;
+    fn ls_hs_go_to(id: u64, place: u32) -> *mut c_char;
     /// `regions`: the region updates granted (VideoSpec::regions; 0: plain video).
     fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool, regions: u32) -> *mut c_char;
     /// An Intel Mac tries its encoders out (EncoderTrial.swift): ahead of the first session.
@@ -71,6 +73,7 @@ swift! {
     fn ls_hs_privacy_image(id: u64, img: *const u8, len: usize);
     fn ls_hs_privacy_dark(id: u64, on: bool) -> bool;
     fn ls_hs_super_screen(id: u64, w: u16, h: u16, scale: u16) -> *mut c_char;
+    fn ls_hs_super_screen_keep(id: u64) -> bool;
     fn ls_hs_super_screen_off(id: u64, stream: bool);
 }
 
@@ -285,6 +288,26 @@ impl HostSession for MacSession {
 
     fn display(&self) -> (u32, String) {
         self.display.clone()
+    }
+
+    fn look(&self) -> Option<Seen> {
+        let bits = unsafe { ls_hs_look(self.id) };
+        let on = match bits >> 8 {
+            1 => Some(Place::Home),
+            2 => Some(Place::Other),
+            3 => Some(Place::Virtual),
+            _ => None,
+        };
+        (bits & 1 != 0).then_some(Seen { on, home: bits & 2 != 0, real: bits & 4 != 0 })
+    }
+
+    fn go_to(&self, to: Place) -> anyhow::Result<()> {
+        let place = match to {
+            Place::Home => 1,
+            Place::Other => 2,
+            Place::Virtual => 3,
+        };
+        swift_error(&json_of(unsafe { ls_hs_go_to(self.id, place) })).map_or(Ok(()), Err)
     }
 
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>> {
@@ -588,6 +611,15 @@ impl Privacy for MacPrivacy {
             Ok(())
         } else {
             anyhow::bail!("显示器没有变黑")
+        }
+    }
+
+    fn keep_off(&mut self) -> anyhow::Result<()> {
+        // (Displays that light up are blacked out again by PrivacyScreen itself.)
+        if unsafe { ls_hs_super_screen_keep(self.0) } {
+            Ok(())
+        } else {
+            anyhow::bail!("虚拟显示器不见了")
         }
     }
 
@@ -1158,6 +1190,13 @@ pub extern "C" fn uulan_hs_switched(id: u64, first_id: u32, native_w: u32, nativ
         (i.clone(), changed)
     };
     c.link.video_switched(info, first_id, chroma_changed);
+}
+
+#[no_mangle]
+pub extern "C" fn uulan_hs_displays_changed(id: u64) {
+    if let Some(c) = ctx(id) {
+        c.link.displays_changed();
+    }
 }
 
 /// A message to the viewer (pointer shapes).

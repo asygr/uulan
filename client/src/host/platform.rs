@@ -5,14 +5,15 @@
 
 use super::capture::{Capture, SecureDesktop};
 use super::clipboard::{self, Clipboard};
-use super::displays::{self, Display};
+use super::displays::{self, Display, Target};
 use super::encoder::{EncStats, Encoded, Encoder, Output};
 use super::input::Injector;
+use super::vdisplay::{Hold, Spec};
 use super::{log, reason};
 use crate::files::{Browse, ClipFiles};
 use crate::net::now_us;
 use crate::proto::*;
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -54,14 +55,15 @@ impl Host for WinHost {
     }
 
     fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
-        let want = super::vdisplay::Spec::new(req.screen, req.req, req.fps);
+        let want = Spec::new(req.screen, req.req, req.fps);
         // Monitors that idle turned off come back on, and stay on while the session runs
         // (power.rs): one in deep standby may have dropped off the desktop, leaving nothing.
         let awake = super::power::Awake::hold();
         super::power::wake_monitors();
+        let a_real_one = |all: &[Display]| all.iter().any(|d| !d.virt && !d.gone);
         let mut all = displays::all();
-        if all.iter().all(|d| d.virt) {
-            match super::power::wait_for_monitor(|| displays::all().iter().any(|d| !d.virt)) {
+        if !a_real_one(&all) {
+            match super::power::wait_for_monitor(|| a_real_one(&displays::all())) {
                 Some(t) => {
                     log(format!("a monitor came on {} ms after waking", t.as_millis()));
                     all = displays::all();
@@ -71,39 +73,226 @@ impl Host for WinHost {
         }
         // No monitor of its own (off and dropped off, or unplugged): a virtual one the size of
         // the viewer's screen (vdisplay.rs), unless another program keeps one for that.
-        let mut virtual_display = None;
-        let none = all.iter().all(|d| d.virt) && (all.is_empty() || !super::vdisplay::other_is_on());
+        let none = !a_real_one(&all) && (all.iter().all(|d| !d.virt) || !super::vdisplay::other_is_on());
+        let mut stand_in = None;
         if none || super::vdisplay::forced() {
-            match super::vdisplay::acquire(want) {
-                Ok(h) => {
-                    virtual_display = Some(h);
+            match virtual_one(want) {
+                Ok((h, d)) => {
                     all = displays::all();
+                    stand_in = Some((h, d));
                 }
                 Err(e) => log(format!("no monitor, and no virtual one: {e:#}")),
             }
         }
-        let chosen = match &virtual_display {
-            Some(h) => all.iter().find(|d| d.target == h.target).cloned(),
-            None => None,
-        }
-        .or_else(|| displays::choose(&all, req.display_id));
+        let (stand_in, chosen) = match stand_in {
+            Some((h, d)) => (Some(h), Some(d)),
+            None => (None, displays::choose(&all, req.display_id)),
+        };
         let Some(display) = chosen else {
             log("no display to capture");
             return Err(Refusal { status: 3, why: reason::NO_DISPLAY.into() });
         };
         let l = link.clone();
-        let inj = Arc::new(Injector::new(display.rect, Box::new(move |app: Option<&str>| l.input_blocked(app))));
+        let input = Arc::new(Injector::new(display.rect, Box::new(move |app: Option<&str>| l.input_blocked(app))));
         Ok(Box::new(WinSession {
-            link,
             all,
-            home: display,
-            want,
-            input: inj,
-            video: Mutex::new(None),
-            virtual_display: Mutex::new(virtual_display),
+            stream: Arc::new(Stream {
+                input,
+                video: Mutex::new(None),
+                want,
+                asked: req.display_id,
+                // The virtual one only stands in for a monitor to come, unless it is what's tested.
+                home: (stand_in.is_none() || super::vdisplay::forced()).then(|| display.clone()),
+                on: Mutex::new(display.clone()),
+                stand_in: Mutex::new(stand_in),
+                refused: Mutex::new(Vec::new()),
+            }),
+            link,
+            first: display,
             awake: Mutex::new(awake),
             pointer: Mutex::new(Some(super::mouse::Pointer::hold())),
         }))
+    }
+}
+
+/// The virtual monitor, `want` in size, in place of real ones that aren't there.
+fn virtual_one(want: Spec) -> Result<(Hold, Display)> {
+    let hold = super::vdisplay::acquire(want)?;
+    // Unplugged ones that Windows left on the desktop go, and the windows on them come over.
+    let on = displays::active().unwrap_or_default();
+    if on.iter().any(|m| m.gone) && !on.iter().any(|m| m.real(Some(hold.target))) {
+        super::desktop::follow();
+        match super::display_off::only(hold.target) {
+            Ok((n, _)) => log(format!("{n} unplugged monitor(s) taken off the desktop")),
+            Err(e) => log(format!("unplugged monitors stay on the desktop: {e:#}")),
+        }
+    }
+    let d = displays::all().into_iter().find(|d| d.target == hold.target);
+    Ok((hold, d.ok_or_else(|| anyhow!("虚拟显示器不见了"))?))
+}
+
+/// Where a session's picture and input are, for what moves them: monitors that come and go
+/// (`go_to`) and 熄屏 (WinPrivacy). The engine does one at a time.
+struct Stream {
+    input: Arc<Injector>,
+    video: Mutex<Option<Arc<VideoCtl>>>,
+    /// The virtual monitor this viewer wants (its screen).
+    want: Spec,
+    /// The monitor's number the viewer asked for.
+    asked: u32,
+    /// The monitor the session is for. None: there was none, only the virtual one.
+    home: Option<Display>,
+    /// The one it streams.
+    on: Mutex<Display>,
+    /// The virtual one while there is no real one, let go when the session stops.
+    stand_in: Mutex<Option<Hold>>,
+    /// Real ones that are plugged in but don't come onto the desktop, tried once.
+    refused: Mutex<Vec<Target>>,
+}
+
+/// How long a capture may be cut off (a mode change, a game going full screen) before the monitor is
+/// opened anew.
+const LOST: Duration = Duration::from_secs(4);
+
+impl Stream {
+    /// The session goes on with monitor `d`: input lands on it, the video thread captures it.
+    fn switch(&self, d: Display) {
+        self.input.set_rect(d.rect);
+        *self.on.lock().unwrap() = d.clone();
+        if let Some(v) = &*self.video.lock().unwrap() {
+            v.switch(d);
+        }
+    }
+
+    /// `switch`, and returns once the stream shows it.
+    fn move_to(&self, d: Display) -> Result<()> {
+        let name = d.name.clone();
+        self.switch(d);
+        let Some(v) = self.video.lock().unwrap().clone() else { return Ok(()) };
+        let end = Instant::now() + Duration::from_secs(8);
+        while v.switching.load(Relaxed) {
+            if v.stopped() {
+                bail!("the session is over");
+            }
+            if Instant::now() >= end {
+                bail!("{name}没有画面");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// The monitor may have moved on the desktop or changed its mode: input goes where it is now,
+    /// and in another size the stream starts anew, or it would show it stretched.
+    fn place(&self) {
+        let mut on = self.on.lock().unwrap();
+        let Some(r) = displays::rect_of(&on.device).filter(|r| *r != on.rect) else { return };
+        let was = (on.width(), on.height());
+        on.rect = r;
+        self.input.set_rect(r);
+        let size = (on.width(), on.height());
+        if size != was {
+            log(format!("{} is {}x{} now, was {}x{}", on.name, size.0, size.1, was.0, was.1));
+            if let Some(v) = &*self.video.lock().unwrap() {
+                v.switch(on.clone());
+            }
+        }
+    }
+
+    /// The virtual one that stands in for a real one (not the one that is only tested, which is
+    /// what the session is for).
+    fn virt(&self) -> Option<Target> {
+        let t = self.stand_in.lock().unwrap().as_ref()?.target;
+        (self.home.as_ref().map(|h| h.target) != Some(t)).then_some(t)
+    }
+
+    fn look(&self) -> Option<Seen> {
+        // The system host: which monitors there are is only told on the input desktop.
+        super::desktop::follow();
+        let monitors = displays::active()?;
+        let (on, virt) = (self.on.lock().unwrap().clone(), self.virt());
+        let video = self.video.lock().unwrap().clone();
+        let lost = video.as_ref().is_some_and(|v| v.lost_for() >= LOST);
+        // With a real one on the desktop, whether another could be doesn't matter.
+        let spare = virt.is_some() && !monitors.iter().any(|m| m.real(virt)) && !self.spare().is_empty();
+        let seen = displays::seen(&monitors, &on, self.home.as_ref(), virt, lost, spare);
+        if seen.on.is_some() {
+            self.place();
+        }
+        Some(seen)
+    }
+
+    /// Real monitors that are plugged in, but not on the desktop.
+    fn spare(&self) -> Vec<Target> {
+        let mut out = displays::left_out();
+        let mut refused = self.refused.lock().unwrap();
+        refused.retain(|t| out.contains(t));
+        out.retain(|t| !refused.contains(t));
+        out
+    }
+
+    fn let_go(&self) {
+        let hold = self.stand_in.lock().unwrap().take();
+        if let Some(h) = hold {
+            h.release_now();
+        }
+    }
+
+    fn go_to(&self, to: Place) -> Result<()> {
+        super::desktop::follow();
+        if to == Place::Virtual {
+            let (hold, d) = virtual_one(self.want)?;
+            let before = self.stand_in.lock().unwrap().replace(hold);
+            drop(before);
+            return self.move_to(d);
+        }
+        let virt = self.virt();
+        // On the desktop, and not as a copy of the virtual one.
+        let find = || {
+            let on = displays::active()?;
+            let copy = |d: &Display| on.iter().any(|m| Some(m.target) == virt && m.device == d.device);
+            let mut all: Vec<Display> = displays::all().into_iter().filter(|d| !d.gone && !copy(d)).collect();
+            if let (Place::Home, Some(h)) = (to, &self.home) {
+                return all.into_iter().find(|d| d.is(h));
+            }
+            all.retain(|d| on.iter().any(|m| m.is(d) && m.real(virt)));
+            displays::choose(&all, self.asked)
+        };
+        let d = match find() {
+            Some(d) => d,
+            None => {
+                let copy = displays::active().and_then(|on| {
+                    let device = on.iter().find(|m| Some(m.target) == virt)?.device.clone();
+                    on.iter().find(|m| m.device == device && m.real(virt)).map(|m| m.target)
+                });
+                let t = copy.or_else(|| self.spare().first().copied()).ok_or_else(|| anyhow!("显示器又断开了"))?;
+                log("a monitor is plugged in without a place on the desktop, adding it");
+                let end = Instant::now() + Duration::from_secs(5);
+                let r = super::display_off::add(t).and_then(|()| loop {
+                    if let Some(d) = find() {
+                        break Ok(d);
+                    }
+                    if Instant::now() >= end {
+                        bail!("显示器没有接进桌面");
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                });
+                r.inspect_err(|_| self.refused.lock().unwrap().push(t))?
+            }
+        };
+        let before = self.on.lock().unwrap().clone();
+        if let Err(e) = self.move_to(d) {
+            // Rather the virtual one than no picture.
+            if virt.is_some() {
+                self.switch(before);
+            }
+            return Err(e);
+        }
+        if virt.is_some() {
+            self.let_go();
+            self.place();
+        }
+        Ok(())
     }
 }
 
@@ -129,15 +318,10 @@ impl Files for WinFiles {
 
 struct WinSession {
     link: Arc<SessionLink>,
+    /// The monitors, and the one to stream, when it began.
     all: Vec<Display>,
-    /// The monitor picked at Hello, streamed again when 熄屏 ends.
-    home: Display,
-    /// The virtual monitor this viewer wants (its screen).
-    want: super::vdisplay::Spec,
-    input: Arc<Injector>,
-    video: Mutex<Option<Arc<VideoCtl>>>,
-    /// The virtual monitor this session streams, let go when it stops.
-    virtual_display: Mutex<Option<super::vdisplay::Hold>>,
+    first: Display,
+    stream: Arc<Stream>,
     /// Keeps the monitors and the PC on, let go when it stops.
     awake: Mutex<Option<super::power::Awake>>,
     /// Keeps a PC without a mouse showing its pointer, let go when it stops.
@@ -150,11 +334,19 @@ impl HostSession for WinSession {
     }
 
     fn display(&self) -> (u32, String) {
-        (self.home.id, self.home.name.clone())
+        (self.first.id, self.first.name.clone())
     }
 
     fn blocks_display_setup(&self, req: &DisplayRequest) -> bool {
-        self.virtual_display.lock().unwrap().is_some() && self.want != super::vdisplay::Spec::new(req.screen, req.req, req.fps)
+        self.stream.stand_in.lock().unwrap().is_some() && self.stream.want != Spec::new(req.screen, req.req, req.fps)
+    }
+
+    fn look(&self) -> Option<Seen> {
+        self.stream.look()
+    }
+
+    fn go_to(&self, to: Place) -> Result<()> {
+        self.stream.go_to(to)
     }
 
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> Result<Arc<dyn Video>> {
@@ -167,6 +359,8 @@ impl HostSession for WinSession {
             rate_changed: AtomicBool::new(false),
             resize: Mutex::new(None),
             switch_to: Mutex::new(None),
+            switching: AtomicBool::new(false),
+            lost_since: AtomicU64::new(0),
             info: Mutex::new(VideoInfo::default()),
             enc_stats: Arc::new(EncStats::default()),
             captured: AtomicU64::new(0),
@@ -177,7 +371,7 @@ impl HostSession for WinSession {
         });
         let (tx, rx) = sync_channel(1);
         {
-            let (ctl, display) = (ctl.clone(), self.home.clone());
+            let (ctl, display) = (ctl.clone(), self.first.clone());
             std::thread::Builder::new()
                 .name("host-video".into())
                 .spawn(move || video_main(ctl, display, spec, out, tx))?;
@@ -189,12 +383,12 @@ impl HostSession for WinSession {
                 e
             }
         })?;
-        *self.video.lock().unwrap() = Some(ctl.clone());
+        *self.stream.video.lock().unwrap() = Some(ctl.clone());
         Ok(Arc::new(WinVideo(ctl)))
     }
 
     fn input(&self) -> Option<Arc<dyn Input>> {
-        Some(Arc::new(WinInput(self.input.clone())))
+        Some(Arc::new(WinInput(self.stream.input.clone())))
     }
 
     fn start_cursor(&self) -> Option<Box<dyn Cursor>> {
@@ -227,14 +421,7 @@ impl HostSession for WinSession {
     }
 
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
-        Some(Box::new(WinPrivacy {
-            overlay: None,
-            dark: None,
-            home: self.home.clone(),
-            want: self.want,
-            input: self.input.clone(),
-            video: self.video.lock().unwrap().clone(),
-        }))
+        Some(Box::new(WinPrivacy { overlay: None, dark: None, stream: self.stream.clone() }))
     }
 
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
@@ -242,10 +429,10 @@ impl HostSession for WinSession {
     }
 
     fn stop(&self) {
-        if let Some(v) = self.video.lock().unwrap().as_ref() {
+        if let Some(v) = self.stream.video.lock().unwrap().as_ref() {
             v.stop.store(true, Relaxed);
         }
-        drop(self.virtual_display.lock().unwrap().take());
+        drop(self.stream.stand_in.lock().unwrap().take());
         drop(self.awake.lock().unwrap().take());
         drop(self.pointer.lock().unwrap().take());
     }
@@ -330,20 +517,7 @@ impl uulan_host_core::Clipboard for WinClipboard {
 struct WinPrivacy {
     overlay: Option<super::privacy::Overlay>,
     dark: Option<super::display_off::Dark>,
-    home: Display,
-    want: super::vdisplay::Spec,
-    input: Arc<Injector>,
-    video: Option<Arc<VideoCtl>>,
-}
-
-impl WinPrivacy {
-    /// The session goes on with monitor `d`: input lands on it, the video thread captures it.
-    fn switch_display(&self, d: Display) {
-        self.input.set_rect(d.rect);
-        if let Some(v) = &self.video {
-            *v.switch_to.lock().unwrap() = Some(d);
-        }
-    }
+    stream: Arc<Stream>,
 }
 
 impl Privacy for WinPrivacy {
@@ -370,20 +544,34 @@ impl Privacy for WinPrivacy {
 
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> Result<()> {
         let spec = match screen {
-            Some(s) => super::vdisplay::Spec::new(Some(s), (0, 0), self.want.hz),
-            None => self.want,
+            Some(s) => Spec::new(Some(s), (0, 0), self.stream.want.hz),
+            None => self.stream.want,
         };
         let (d, virt) = super::display_off::Dark::start(spec)?;
         self.dark = Some(d);
-        self.switch_display(virt);
+        // Nothing to see there: the monitors rather come back on.
+        self.stream.move_to(virt).inspect_err(|_| self.displays_on())
+    }
+
+    fn keep_off(&mut self) -> Result<()> {
+        let Some(d) = &mut self.dark else { return Ok(()) };
+        super::desktop::follow();
+        d.keep()?;
+        self.stream.place();
         Ok(())
     }
 
     fn displays_on(&mut self) {
-        if let Some(d) = self.dark.take() {
-            if let Some(back) = d.end(&self.home) {
-                self.switch_display(back);
-            }
+        let Some(d) = self.dark.take() else { return };
+        let (back, hold) = d.end(self.stream.home.as_ref());
+        // No monitor came back: the virtual one stands in for it now.
+        if hold.is_some() {
+            let before = std::mem::replace(&mut *self.stream.stand_in.lock().unwrap(), hold);
+            drop(before);
+        }
+        // From one that stands in, the picture goes to a real one with `go_to` only.
+        if let Some(d) = back.filter(|_| self.stream.virt().is_none()) {
+            self.stream.switch(d);
         }
     }
 }
@@ -436,8 +624,13 @@ struct VideoCtl {
     kbps: AtomicU32,
     rate_changed: AtomicBool,
     resize: Mutex<Option<Resize>>,
-    /// 熄屏 moved the session to another monitor: the video thread rebuilds its pipeline on it.
+    /// The session goes on with this monitor (another one, or in another mode): the video thread
+    /// rebuilds its pipeline on it.
     switch_to: Mutex<Option<Display>>,
+    /// And hasn't got it yet.
+    switching: AtomicBool,
+    /// The capture is cut off since then (now_us; 0: it isn't, or only by the lock screen).
+    lost_since: AtomicU64,
     info: Mutex<VideoInfo>,
     enc_stats: Arc<EncStats>,
     /// Pictures offered to the encoder at the stream's frame rate: the ones it took, and the
@@ -457,6 +650,25 @@ struct VideoCtl {
 impl VideoCtl {
     fn stopped(&self) -> bool {
         self.stop.load(Relaxed) || self.link.stopped()
+    }
+
+    fn switch(&self, d: Display) {
+        let mut to = self.switch_to.lock().unwrap();
+        self.switching.store(true, Relaxed);
+        *to = Some(d);
+    }
+
+    /// The pipeline is on the monitor it was last sent to, unless it was sent on meanwhile.
+    fn switched(&self) {
+        let to = self.switch_to.lock().unwrap();
+        self.switching.store(to.is_some(), Relaxed);
+    }
+
+    fn lost_for(&self) -> Duration {
+        match self.lost_since.load(Relaxed) {
+            0 => Duration::ZERO,
+            t => Duration::from_micros(now_us().saturating_sub(t)),
+        }
     }
 }
 
@@ -634,10 +846,9 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
     let mut cap = Some(cap);
     let mut enc = Some(enc);
     let mut cur = cur;
-    let mut current = (display.device.clone(), display.virt);
+    let mut current = display;
     loop {
-        let c = cap.as_mut().unwrap();
-        let mut to = match video_loop(&ctl, c, &mut enc, &mut cur, &setup) {
+        let mut to = match video_loop(&ctl, cap.as_mut().unwrap(), &mut enc, &mut cur, &setup) {
             Ok(None) => break,
             Ok(Some(d)) => d,
             Err(e) => {
@@ -646,37 +857,46 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
                 break;
             }
         };
-        // The same monitor (same GDI name, virtual flag and size): capture picks it up again.
-        if to.device == current.0 && to.virt == current.1 && (to.width(), to.height()) == c.native {
+        // The same monitor in the same mode: the capture picks it up again, unless it just doesn't.
+        let native = ctl.info.lock().unwrap().native;
+        let same = to.target == current.target && to.device == current.device && (to.width(), to.height()) == native;
+        if same && ctl.lost_for() < Duration::from_secs(1) {
+            ctl.switched();
             continue;
         }
-        current = (to.device.clone(), to.virt);
-        // 熄屏 moved the session to another monitor: close the old pipeline first, then open one
-        // for the new monitor, frame ids going on. Right after a display topology change, Desktop
-        // Duplication can briefly return E_ACCESSDENIED while DWM finishes switching modes: retry.
+        // Close the old pipeline first, then open one for the new monitor, frame ids going on. Right
+        // after a display topology change, Desktop Duplication can briefly return E_ACCESSDENIED
+        // while DWM finishes switching modes, and a monitor that was just plugged in or unplugged
+        // takes longer: retry.
         let prev_444 = enc.as_ref().is_some_and(|e| e.chroma_444);
         enc = None;
         cap = None;
         let rate = Some((ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed)));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut tries = 0u32;
+        let mut deadline = Instant::now() + REOPEN;
+        let mut told = false;
         let switched = loop {
-            tries += 1;
-            match setup.open(&to, None, rate) {
+            let e = match setup.open(&to, None, rate) {
                 Ok(x) => break Ok(x),
-                Err(e) if !ctl.stopped() && Instant::now() < deadline => {
-                    if tries == 1 {
-                        log(format!("video pipeline for {} waiting for display ({e:#})", to.name));
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                    if let Some(newer) = ctl.switch_to.lock().unwrap().take() {
-                        to = newer;
-                        current = (to.device.clone(), to.virt);
-                    }
+                Err(e) => e,
+            };
+            // The lock screen is up: not until it goes.
+            let locked = e.is::<SecureDesktop>();
+            ctl.link.secure_desktop(locked);
+            if ctl.stopped() || (Instant::now() >= deadline && !locked) {
+                break Err(e);
+            }
+            if !std::mem::replace(&mut told, true) {
+                log(format!("video pipeline for {} waiting for display ({e:#})", to.name));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            if let Some(newer) = ctl.switch_to.lock().unwrap().take() {
+                if newer.target != to.target {
+                    deadline = Instant::now() + REOPEN;
                 }
-                Err(e) => break Err(e),
+                to = newer;
             }
         };
+        current = to.clone();
         if ctl.stopped() {
             break;
         }
@@ -689,7 +909,9 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
                 enc = Some(e);
                 cur = s;
                 log(format!("streaming {} now", to.name));
+                ctl.lost_since.store(0, Relaxed);
                 ctl.link.video_switched(info, next_id.load(Relaxed), changed);
+                ctl.switched();
             }
             Err(e) => {
                 log(format!("video pipeline for {} failed: {e:#}", to.name));
@@ -708,7 +930,10 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
     }
 }
 
-/// Captures and encodes until stopped (None) or until 熄屏 moves the session (the display).
+/// How long a monitor may take to give a picture before the session ends with the reason.
+const REOPEN: Duration = Duration::from_secs(60);
+
+/// Captures and encodes until stopped (None) or until the session moves (the display).
 fn video_loop(
     ctl: &VideoCtl,
     cap: &mut Capture,
@@ -792,6 +1017,12 @@ fn video_loop(
         let got = cap.acquire(timeout)?;
         ctl.desktop.fetch_add(std::mem::take(&mut cap.updates), Relaxed);
         ctl.link.secure_desktop(cap.secure_desktop);
+        // Cut off, or back: the monitors may have changed.
+        let lost = cap.lost() && !cap.secure_desktop;
+        if lost != (ctl.lost_since.load(Relaxed) != 0) {
+            ctl.lost_since.store(if lost { now_us().max(1) } else { 0 }, Relaxed);
+            ctl.link.displays_changed();
+        }
         if let Some(t) = got {
             // Only a picture the encoder had no room for is superseded. One replaced before it
             // was due is the frame-rate limit thinning a display that refreshes faster than the
