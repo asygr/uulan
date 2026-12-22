@@ -104,6 +104,16 @@ pub trait HostBackend: Send + Sync {
     fn disconnect(&self);
     /// Takes effect for the next connection.
     fn set_password(&self, password: &str);
+    /// 允许网页控制: whether a browser can control this computer too. Takes effect while the host is
+    /// started; to be said after each `start`. The page's port while it is on. Err: what to tell
+    /// the user.
+    fn set_web(&self, _on: bool) -> Result<Option<u16>, String> {
+        Ok(None)
+    }
+    /// Whether this build has it.
+    fn has_web(&self) -> bool {
+        false
+    }
     /// Permissions the host needs and whether they are granted (empty: none needed).
     fn permissions(&self) -> Vec<Permission> {
         Vec::new()

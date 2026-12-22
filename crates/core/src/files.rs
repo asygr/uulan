@@ -24,7 +24,7 @@
 //! Browsing: the viewer lists the host's folders (`list_dir`; the host answers with what its
 //! `Browse` allows) and has what the person picks sent into its Downloads (`download`).
 
-use crate::net::{read_msg, write_msg};
+use crate::net::{now_us, read_msg, write_msg};
 use crate::proto::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +36,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[path = "files_carried.rs"]
+pub mod carried;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const PART: &str = ".uulanpart";
@@ -369,24 +372,24 @@ pub fn clean_stage(root: &Path) {
     let _ = fs::remove_dir_all(root);
 }
 
-/// Rate over the last RATE_WINDOW (or since the start, if shorter).
+/// Rate over the last RATE_WINDOW (or since the start, if shorter). Times are `net::now_us`.
 struct Meter {
-    samples: VecDeque<(Instant, u64)>,
+    samples: VecDeque<(u64, u64)>,
 }
 
 impl Meter {
-    fn new(at: Instant) -> Self {
+    fn new(at: u64) -> Self {
         Meter { samples: VecDeque::from([(at, 0)]) }
     }
 
-    fn rate(&mut self, at: Instant, done: u64) -> f64 {
+    fn rate(&mut self, at: u64, done: u64) -> f64 {
         self.samples.push_back((at, done));
         // Keep the newest sample that is at least RATE_WINDOW old as the base.
-        while self.samples.len() > 2 && at.duration_since(self.samples[1].0) >= RATE_WINDOW {
+        while self.samples.len() > 2 && at.saturating_sub(self.samples[1].0) >= RATE_WINDOW.as_micros() as u64 {
             self.samples.pop_front();
         }
         let (t0, d0) = self.samples[0];
-        let dt = at.duration_since(t0).as_secs_f64();
+        let dt = at.saturating_sub(t0) as f64 / 1e6;
         if dt > 0.0 {
             done.saturating_sub(d0) as f64 / dt
         } else {
@@ -689,6 +692,7 @@ impl FileLink {
             }
         });
         // Both ends send (files go both ways), so both cap what is on its way.
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = socket2::SockRef::from(&s).set_send_buffer_size(FILE_SNDBUF);
         let (rd, sock) = (s.try_clone()?, s.try_clone()?);
         let inner = Arc::new(Inner {
@@ -1082,7 +1086,7 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
         return false;
     }
     ev(FileEvent::Progress { dir, id, label: label.clone(), done: 0, total, bytes_per_s: 0.0, queued: link.queued(), purpose });
-    let mut meter = Meter::new(Instant::now());
+    let mut meter = Meter::new(now_us());
     let mut last = Instant::now();
     let mut done = 0u64;
     let mut skipped = 0u32;
@@ -1134,7 +1138,7 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
                 left -= n as u64;
                 if last.elapsed() >= PROGRESS_EVERY {
                     last = Instant::now();
-                    let bytes_per_s = meter.rate(last, done);
+                    let bytes_per_s = meter.rate(now_us(), done);
                     let (label, queued) = (label.clone(), link.queued());
                     ev(FileEvent::Progress { dir, id, label, done, total, bytes_per_s, queued, purpose });
                 }
@@ -1469,7 +1473,7 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                     items: Vec::new(),
                     cur: None,
                     stopped: false,
-                    meter: Meter::new(now),
+                    meter: Meter::new(now_us()),
                     last: now,
                     dest,
                 };
@@ -1519,7 +1523,7 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                     }
                     Ok(()) if b.last.elapsed() >= PROGRESS_EVERY => {
                         b.last = Instant::now();
-                        let bytes_per_s = b.meter.rate(b.last, b.done);
+                        let bytes_per_s = b.meter.rate(now_us(), b.done);
                         let (id, label, done, total, purpose) = (b.id, b.label.clone(), b.done, b.total, b.purpose);
                         ev(FileEvent::Progress { dir: Dir::Recv, id, label, done, total, bytes_per_s, queued: 0, purpose });
                     }
@@ -1619,21 +1623,11 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
             }
             // ---- answers to our requests (viewer side) ----
             FILE_DIR_LIST => {
-                let (Some(req), Some(flags), Some(dir), Some(parent), Some(n)) = (r.u32(), r.u8(), r.str16(), r.str16(), r.u32()) else {
-                    continue;
-                };
-                let mut part = Vec::with_capacity(n.min(100_000) as usize);
-                for _ in 0..n {
-                    let (Some(kind), Some(size), Some(modified_ms), Some(name), Some(path)) = (r.u8(), r.u64(), r.u64(), r.str16(), r.str16()) else {
-                        break;
-                    };
-                    part.push(DirEntry { name, path, kind: EntryKind::from_code(kind), size, modified_ms });
-                }
+                let Some((req, last, part)) = dir_part(&body) else { continue };
                 let mut wants = link.wants.lock().unwrap();
                 if let Some(Want::Dir { got, .. }) = wants.get_mut(&req) {
-                    let parent = (flags & 2 != 0).then_some(parent);
-                    got.get_or_insert_with(|| DirList { dir, parent, entries: Vec::new() }).entries.extend(part);
-                    if flags & 1 != 0 {
+                    add_part(got, part);
+                    if last {
                         if let Some(Want::Dir { tx, got: Some(list) }) = wants.remove(&req) {
                             let _ = tx.send(Ok(list));
                         }
@@ -1681,6 +1675,27 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
         let _ = fs::remove_dir_all(d);
     }
     ev(FileEvent::Closed(why));
+}
+
+/// FILE_DIR_LIST: the request it answers, whether it is the last part, and the part.
+fn dir_part(body: &[u8]) -> Option<(u32, bool, DirList)> {
+    let mut r = Reader::new(body);
+    let (req, flags, dir, parent, n) = (r.u32()?, r.u8()?, r.str16()?, r.str16()?, r.u32()?);
+    let mut entries = Vec::with_capacity(n.min(100_000) as usize);
+    for _ in 0..n {
+        let (Some(kind), Some(size), Some(modified_ms), Some(name), Some(path)) = (r.u8(), r.u64(), r.u64(), r.str16(), r.str16()) else {
+            break;
+        };
+        entries.push(DirEntry { name, path, kind: EntryKind::from_code(kind), size, modified_ms });
+    }
+    Some((req, flags & 1 != 0, DirList { dir, parent: (flags & 2 != 0).then_some(parent), entries }))
+}
+
+fn add_part(got: &mut Option<DirList>, part: DirList) {
+    match got {
+        Some(l) => l.entries.extend(part.entries),
+        None => *got = Some(part),
+    }
 }
 
 fn req_failed(link: &Arc<Inner>, req: u32, why: &str) {
@@ -2717,7 +2732,7 @@ mod tests {
         assert_eq!(sanitize("中文目录/测试 (1) [a&b] #2.txt"), ["中文目录", "测试 (1) [a&b] #2.txt"]);
     }
 
-    fn tmpdir(tag: &str) -> PathBuf {
+    pub(super) fn tmpdir(tag: &str) -> PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Relaxed);
         let d = std::env::temp_dir().join(format!("uulan-files-{tag}-{}-{n}", std::process::id()));
@@ -2764,20 +2779,20 @@ mod tests {
 
     #[test]
     fn rate_over_recent_seconds() {
-        let t = Instant::now();
+        let t = 5_000_000;
         let mut m = Meter::new(t);
         assert_eq!(m.rate(t, 0), 0.0);
-        assert_eq!(m.rate(t + Duration::from_secs(1), 100), 100.0);
-        assert_eq!(m.rate(t + Duration::from_secs(2), 200), 100.0);
+        assert_eq!(m.rate(t + 1_000_000, 100), 100.0);
+        assert_eq!(m.rate(t + 2_000_000, 200), 100.0);
         // Fast for 4 s: the first slow second drops out of the window.
         let mut done = 200;
         for s in 3..=6 {
             done += 1000;
-            m.rate(t + Duration::from_secs(s), done);
+            m.rate(t + s * 1_000_000, done);
         }
-        assert_eq!(m.rate(t + Duration::from_secs(7), done + 1000), 1000.0);
+        assert_eq!(m.rate(t + 7_000_000, done + 1000), 1000.0);
         // Stalled: the rate falls towards 0.
-        assert!(m.rate(t + Duration::from_secs(12), done + 1000) < 400.0);
+        assert!(m.rate(t + 12_000_000, done + 1000) < 400.0);
     }
 
     #[test]
@@ -2861,9 +2876,9 @@ mod tests {
         assert_eq!(mid.log_line(), None);
     }
 
-    type Events = Receiver<FileEvent>;
+    pub(super) type Events = Receiver<FileEvent>;
 
-    fn sink(tx: Sender<FileEvent>) -> EventFn {
+    pub(super) fn sink(tx: Sender<FileEvent>) -> EventFn {
         let tx = Mutex::new(tx);
         Arc::new(move |e| {
             let _ = tx.lock().unwrap().send(e);
@@ -2888,13 +2903,13 @@ mod tests {
     }
 
     /// Saved batches into `d`, staged ones into `d/.stage`.
-    fn to(d: &Path) -> DestFn {
+    pub(super) fn to(d: &Path) -> DestFn {
         let d = d.to_path_buf();
         Arc::new(move |p| if p == Purpose::Save { d.clone() } else { d.join(".stage") })
     }
 
     /// The first event that ends a batch in `dir` (failing the test on a timeout).
-    fn end_of(rx: &Events, dir: Dir) -> FileEvent {
+    pub(super) fn end_of(rx: &Events, dir: Dir) -> FileEvent {
         loop {
             match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
                 e @ (FileEvent::Done { .. } | FileEvent::Failed { .. } | FileEvent::Cancelled { .. }) => {

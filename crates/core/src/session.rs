@@ -504,6 +504,7 @@ mod tests {
             viewport: None,
             screen: None,
             regions: false,
+            sharp_pointer: false,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();

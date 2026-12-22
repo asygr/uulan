@@ -47,6 +47,9 @@ pub const CAP_444: u32 = 1 << 9;
 /// In the Hello only, with HEVC chosen automatically: a host that can't send region updates of that
 /// may send them in H.264 (an Intel Mac).
 pub const CAP_H264_TOO: u32 = 1 << 10;
+/// In the Hello only, and without the others too: the viewer shows the picture larger than it is
+/// sent (a phone) and wants the pointer's shapes in full detail (`net::Event::CursorShape`).
+pub const CAP_SHARP_POINTER: u32 = 1 << 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {

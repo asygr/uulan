@@ -158,7 +158,7 @@ impl CodecPref {
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
 /// This viewer composes region updates (client/src/win/regions.rs, ViewerRegions.swift).
-pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos"));
+pub const COMPOSES_REGIONS: bool = cfg!(any(windows, target_os = "macos", target_arch = "wasm32"));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -320,6 +320,7 @@ impl Settings {
             viewport: None,
             screen: None,
             regions: self.composes_regions(),
+            sharp_pointer: false,
         }
     }
 }
@@ -348,11 +349,13 @@ pub struct HostConfig {
     pub enabled: bool,
     pub password: String,
     pub port: u16,
+    /// "允许网页控制": a browser can be the viewer too (crates/web).
+    pub web: bool,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT }
+        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false }
     }
 }
 
@@ -471,13 +474,28 @@ pub fn privacy_image_path() -> Option<PathBuf> {
     Some(data_dir()?.join(PRIVACY_IMAGE))
 }
 
+/// A browser has no data folder: the page keeps the picture and hands it over.
+#[cfg(target_arch = "wasm32")]
+static PRIVACY_PICTURE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
 pub fn has_privacy_image() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return PRIVACY_PICTURE.lock().unwrap().is_some();
+    #[cfg(not(target_arch = "wasm32"))]
     privacy_image_path().is_some_and(|p| p.is_file())
 }
 
 /// Reads the viewer's privacy-screen picture bytes (None if unset, unreadable, oversized, or
 /// unsupported).
 pub fn privacy_image_bytes() -> Option<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    return PRIVACY_PICTURE.lock().unwrap().clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    read_privacy_image()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_privacy_image() -> Option<Vec<u8>> {
     let p = privacy_image_path()?;
     let meta = std::fs::metadata(&p).ok()?;
     if meta.len() == 0 || meta.len() > PRIVACY_IMAGE_MAX {
@@ -508,6 +526,25 @@ fn write_atomic(dst: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Saves `bytes` as the viewer's privacy-screen picture (or removes it when None).
 pub fn set_privacy_image_bytes(bytes: Option<&[u8]>) -> Result<(), String> {
+    if let Some(bytes) = bytes {
+        if bytes.len() as u64 > PRIVACY_IMAGE_MAX {
+            return Err("图片太大了（超过 64 MB）".into());
+        }
+        if picture_kind(bytes).is_none() {
+            return Err("这不是能用的图片：请选 PNG、JPEG、BMP、GIF 或 TIFF".into());
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        *PRIVACY_PICTURE.lock().unwrap() = bytes.map(<[u8]>::to_vec);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    save_privacy_image(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_privacy_image(bytes: Option<&[u8]>) -> Result<(), String> {
     let dst = privacy_image_path().ok_or("找不到 uulan 的数据文件夹")?;
     let Some(bytes) = bytes else {
         return match std::fs::remove_file(&dst) {
@@ -515,12 +552,6 @@ pub fn set_privacy_image_bytes(bytes: Option<&[u8]>) -> Result<(), String> {
             _ => Ok(()),
         };
     };
-    if bytes.len() as u64 > PRIVACY_IMAGE_MAX {
-        return Err("图片太大了（超过 64 MB）".into());
-    }
-    if picture_kind(bytes).is_none() {
-        return Err("这不是能用的图片：请选 PNG、JPEG、BMP、GIF 或 TIFF".into());
-    }
     write_atomic(&dst, bytes).map_err(|e| format!("存不了图片到 {}：{e}", dst.display()))
 }
 
@@ -716,6 +747,9 @@ impl Config {
 }
 
 pub fn unix_now() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    return crate::wasm::unix_ms() / 1000;
+    #[cfg(not(target_arch = "wasm32"))]
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 

@@ -180,9 +180,21 @@ impl Geometry {
     }
 }
 
+/// The pointer's pixels per display pixel for a viewer that wants it in full detail
+/// (`CAP_SHARP_POINTER`): whatever the stream's size, so that a zoomed picture's stays the same.
+pub fn sharp_pointer_scale(native_w: u32) -> f32 {
+    (7680.0 / native_w.max(1) as f32).clamp(1.0, 4.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sharp_pointer() {
+        // A Retina display's comes with four pixels a point, one without as well; not too large.
+        assert_eq!([3840, 1920, 2560, 7680, 800, 0].map(sharp_pointer_scale), [2.0, 4.0, 3.0, 1.0, 4.0, 4.0]);
+    }
 
     #[test]
     fn sizes() {

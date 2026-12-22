@@ -801,7 +801,7 @@ fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
     let user = user_config().map(|c| c.host);
     match user {
         Some(h) => {
-            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled);
+            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled || c.web != h.web);
             if changed {
                 if let Ok(b) = serde_json::to_vec(&h) {
                     let _ = std::fs::write(cache_path(), b);
@@ -905,6 +905,13 @@ pub fn run_system_host() -> Result<()> {
         server.set_on_status(Box::new(move |p| *peer.lock().unwrap() = p));
     }
     server.set_enabled(effective(&cfg));
+    // Tried again only when a switch changes: the port may stay taken.
+    let web = |c: &HostConfig| {
+        if let Err(e) = server.set_web(c.web && effective(c), &data_dir()) {
+            log(format!("web: {e:#}"));
+        }
+    };
+    web(&cfg);
     let mut signed_in = user_data_dir().is_some();
     // Someone already signed in when this host starts (the service restarted, an update): as if
     // they had just signed in.
@@ -926,6 +933,9 @@ pub fn run_system_host() -> Result<()> {
         }
         if effective(&c) != effective(&cfg) {
             server.set_enabled(effective(&c));
+        }
+        if (c.web, effective(&c)) != (cfg.web, effective(&cfg)) {
+            web(&c);
         }
         cfg = c;
 

@@ -394,6 +394,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         },
         // Region updates: a viewer that composes them (the Mac one; they need no 4:4:4 decoder).
         regions,
+        sharp_pointer: false,
     };
     let mut c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     // 4:4:4 granted without region updates (a Windows host, or one that couldn't make them) on a
@@ -533,7 +534,7 @@ where
             for msg in combined_rx.iter() {
                 match msg {
                     CombinedEvent::Net(ev) => match ev {
-                        Event::CursorShape { id, hot_x, hot_y, w, h, bgra } => {
+                        Event::CursorShape { id, hot_x, hot_y, w, h, bgra, .. } => {
                             on_event(EV_CURSOR_SHAPE, id, hot_x as u32, hot_y as u32, w as u32, h as u32, &bgra)
                         }
                         Event::CursorSet(id) => on_event(EV_CURSOR_SET, id, 0, 0, 0, 0, &[]),

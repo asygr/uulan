@@ -17,13 +17,13 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=都行、优先 HEVC：控制端选了「自动」且画面不大时发，被控端编 HEVC 更慢才用 H.264；旧被控端当成 0), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的像素和缩放百分比，100 = 1 倍；Mac 控制端报系统实际渲染的尺寸，缩放成「2304×1296」的 4K 屏是 4608×2592、200%；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务），流就是这块虚拟屏的尺寸，不受请求的 width、height 限制；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) 局部更新（用 codec 选的编码），bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集，bit9 (`CAP_444`) 4:4:4 画布和全色度图集，bit10 (`CAP_H264_TOO`) codec = 1 是「自动」选的，被控端发不了 HEVC 的局部更新时可以改用 H.264 发（答复里的 codec 就是 0；这一位不会出现在答复里，旧被控端忽略）；bit5、bit9 都需同时协商 bit3、bit4；bit6..8 没有发布过，不用；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=都行、优先 HEVC：控制端选了「自动」且画面不大时发，被控端编 HEVC 更慢才用 H.264；旧被控端当成 0), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的像素和缩放百分比，100 = 1 倍；Mac 控制端报系统实际渲染的尺寸，缩放成「2304×1296」的 4K 屏是 4608×2592、200%；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务），流就是这块虚拟屏的尺寸，不受请求的 width、height 限制；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) 局部更新（用 codec 选的编码），bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集，bit9 (`CAP_444`) 4:4:4 画布和全色度图集，bit10 (`CAP_H264_TOO`) codec = 1 是「自动」选的，被控端发不了 HEVC 的局部更新时可以改用 H.264 发（答复里的 codec 就是 0；这一位不会出现在答复里，旧被控端忽略），bit11 (`CAP_SHARP_POINTER`) 指针图要原样清晰的（网页控制端用：手机上画面比收到的大；可以单独要，不会出现在答复里，旧被控端忽略）；bit5、bit9 都需同时协商 bit3、bit4；bit6..8 没有发布过，不用；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
 | 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 的局部更新，bit11 `CAP_REGIONS_ANY_CODEC` 不论编码都能发，两位一起带：旧控制端只认 bit10），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。被控端能发这种编码的局部更新（上面两位）时才同意；旧被控端只同意 HEVC，对 H.264 答 0；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4；整幅 4:4:4 只有 HEVC，H.264 的 4:4:4 只能随局部更新），再 str8 设备 ID（见「设备发现」；旧被控端不带） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上）, u8 flags（bit0=连续滚动：触控板、触摸屏手指拖动、控制端已经平滑过的滚轮，不是一格一格的鼠标滚轮。Mac 被控端给这种滚动打上 Mos 自己的"已平滑"标记，Mos 不再二次平滑放大；滚轮格照常交给 Mos。bit1=手指已离开触控板、靠惯性继续的那一段，和 bit0 一起带。Windows 被控端上指针下面是游戏时，连续滚动攒够一格才发一格、不要惯性：游戏大多按滚轮消息的条数算，每一小步都会当成一整格。旧控制端不带这个字节，按滚轮处理；旧被控端忽略它） |
 | 0x06 RequestKeyframe | C→H | 空 |
-| 0x07 CursorShape | H→C | u32 id, u16 hot_x, u16 hot_y, u16 w, u16 h, w*h*4 字节 BGRA（非预乘） |
+| 0x07 CursorShape | H→C | u32 id, u16 hot_x, u16 hot_y, u16 w, u16 h, w*h*4 字节 BGRA（非预乘）；控制端要了 `CAP_SHARP_POINTER` 时末尾再带 u32 display_w：被控端整块屏的宽度相当于多少个指针图像素，图不再跟着视频流的大小缩放，由控制端按这个比例画 |
 | 0x08 CursorSet | H→C | u32 id（之前发过的形状） |
 | 0x09 ReleaseAll | C→H | 空（失焦时释放所有按键） |
 | 0x0A Clipboard | 双向 | u8 format(0=UTF-8 文本，1=本端复制了文件；H→C 需协商 `F_FILE_CLIP`，C→H 需协商 `F_FILE_CLIP_BIDIR`), 内容字节（文本换行用 `\n`；format 1 见「复制粘贴文件」） |
@@ -193,6 +193,30 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 客户端也会对已知 IP 单播发 DiscoverRequest，在连接前拿到显示器原生尺寸（用于选编码和估算码率）。
 
 设备 ID（DiscoverReply 和 HelloAck 末尾的 str8）：32 位十六进制，由被控端电脑自己的 ID 散列而来（macOS 硬件 UUID、Windows MachineGuid；都没有时随机生成并存在数据目录），同一台电脑的每个地址、每次开机、系统服务和 App 里的被控端都一样。控制端按「设备 ID + 端口」记住密码、显示器和窗口位置：路由器给它换了地址，记住的条目跟着改到新地址。旧被控端不带这一段，控制端照旧按地址认。
+
+## 网页控制端（TCP、UDP PORT+3）
+
+网页开不了 TCP 连接和 UDP 套接字，所以被控端里的网关替它开，把字节原样转过去：会话、文件连接和媒体包的内容与上面完全相同，
+被控端把它当作普通控制端。网关和网页共用 `crates/core/src/tunnel.rs`。
+
+TCP PORT+3 是 HTTPS（自签证书，存在数据目录里，两年多换一次），UDP PORT+3 是 WebTransport（HTTP/3；另一张两周内有效的证书，自动更换，
+网页按 `/api/info` 给的散列认它）。
+
+| 路径 | 作用 |
+|---|---|
+| `/`、`/*.js` … | 网页 |
+| `/api/info` | 主机名、系统、设备 ID、`quic_port`、`quic_hash`（没有就只能用 WebSocket） |
+| `/api/devices?saved=IP:端口,…` | 替网页搜索局域网里的被控端；只回答局域网里的浏览器 |
+| `/api/reach?host=…&port=…` | 连不上另一台电脑的原因 |
+| `/api/leave?page=名字` | 网页要关了：结束它的 WebTransport 会话（Safari 关掉网页后连接还会留着） |
+| WebTransport `/wt?page=名字&host=…&port=…` | 一个会话。没有 `host` 是这台电脑，否则经它转到另一台（先确认那里是 uulan 被控端） |
+| WebSocket `/ws/control`、`/ws/files`、`/ws/packets` | 同样的内容，WebTransport 用不了时用 |
+
+WebTransport 和 WebSocket 只接受 `Origin` 是网关自己的请求。
+
+- **流**（网页打开，双向）：第一个字节是 1 会话连接、2 文件连接、3 媒体包；1 和 2 之后就是那条 TCP 连接的内容。
+- **数据报**：第一个字节 0 后面是一个完整的 UDP 包；路径的 MTU 还装不下时拆成两半，`1, u8 编号, 前半` 和 `2, u8 编号, 后半`。
+- **多个包放在一起**（类型 3 的流、`/ws/packets` 的每条消息）：每个包前面加 u16 长度（小端）。
 
 ## 丢包恢复
 

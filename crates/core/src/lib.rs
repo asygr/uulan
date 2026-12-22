@@ -2,6 +2,8 @@
 //! network session (reassembly, NACK, input) and what the launcher hands to a session.
 
 #![cfg_attr(not(windows), allow(dead_code))]
+// A browser has no sockets, files or threads: what needs them is there, but never used.
+#![cfg_attr(target_arch = "wasm32", allow(unused))]
 
 pub mod audio;
 pub mod clip_watch;
@@ -17,7 +19,10 @@ pub mod proto;
 pub mod regions;
 pub mod session;
 pub mod session_ui;
+pub mod tunnel;
 pub mod update;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 pub mod wetype;
 pub mod work;
 
@@ -30,9 +35,13 @@ pub fn set_log_hook(f: fn(&str)) {
     let _ = LOG_HOOK.set(f);
 }
 
-pub(crate) fn crumb(msg: &str) {
+/// A line for the log.
+pub fn crumb(msg: &str) {
     match LOG_HOOK.get() {
         Some(f) => f(msg),
+        #[cfg(target_arch = "wasm32")]
+        None => wasm::log(msg),
+        #[cfg(not(target_arch = "wasm32"))]
         None => eprintln!("{msg}"),
     }
 }

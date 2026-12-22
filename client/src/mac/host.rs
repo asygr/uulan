@@ -1254,6 +1254,7 @@ pub unsafe extern "C" fn uulan_host_notice(token: u32, text: *const c_char) {
 // ---- the server ----
 
 static SERVER: Mutex<Option<Arc<hc::Server>>> = Mutex::new(None);
+static WEB: uulan_web::Switch = uulan_web::Switch::new();
 
 fn status_text(s: &hc::Status) -> String {
     format!("{} · {}×{} @ {} fps · {}", s.peer, s.size.0, s.size.1, s.fps, s.display)
@@ -1304,9 +1305,17 @@ fn start_with(
 /// Off: refuses new viewers and ends the current session (the sockets stay bound, so turning it
 /// back on can't fail on a busy port).
 pub fn stop() {
+    WEB.off();
     if let Some(s) = SERVER.lock().unwrap().as_ref() {
         s.set_enabled(false);
     }
+}
+
+/// The web viewer's page, while the host is on: its port.
+pub fn set_web(on: bool) -> anyhow::Result<Option<u16>> {
+    let Some(server) = SERVER.lock().unwrap().clone() else { return Ok(None) };
+    let dir = uulan_core::config::data_dir().unwrap_or_else(std::env::temp_dir);
+    WEB.set(&server, on, &dir)
 }
 
 pub fn disconnect() {

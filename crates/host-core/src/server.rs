@@ -7,6 +7,7 @@ use crate::telemetry_log::TelemetryLog;
 use crate::udp::Udp;
 use crate::{log, reason};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -66,6 +67,9 @@ pub struct Server {
     /// What a refused viewer is told.
     off_reason: Mutex<String>,
     current: Mutex<Option<Arc<Session>>>,
+    /// Viewers that come through a tunnel on this computer (`tunnel`): the tunnel's end of the
+    /// connection, and where the viewer is.
+    tunnels: Mutex<HashMap<SocketAddr, SocketAddr>>,
     on_status: Mutex<Option<StatusFn>>,
     pub(crate) tlog: Option<Arc<TelemetryLog>>,
 }
@@ -89,6 +93,7 @@ impl Server {
             enabled: enabled.clone(),
             off_reason: Mutex::new(reason::host_off(who)),
             current: Mutex::new(None),
+            tunnels: Mutex::default(),
             on_status: Mutex::new(None),
             tlog: opts.telemetry_log.clone().map(TelemetryLog::open),
             opts: Options { port: tcp_port, ..opts },
@@ -131,6 +136,18 @@ impl Server {
 
     pub fn port(&self) -> u16 {
         self.opts.port
+    }
+
+    /// Connections from `local`, a port of this computer, are really `viewer`'s: a web page, which can't
+    /// open them itself (the web gateway, crates/web). Until the value returned is dropped.
+    pub fn tunnel(self: &Arc<Self>, local: SocketAddr, viewer: SocketAddr) -> Tunnel {
+        self.tunnels.lock().unwrap().insert(local, viewer);
+        Tunnel { server: self.clone(), local }
+    }
+
+    /// The viewer behind a connection from `peer`, if that is a tunnel.
+    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<SocketAddr> {
+        self.tunnels.lock().unwrap().get(&peer).copied()
     }
 
     pub(crate) fn current(&self) -> Option<Arc<Session>> {
@@ -221,6 +238,18 @@ impl Server {
         if let Some(s) = self.current() {
             s.link.fail(why.to_string(), for_viewer.to_string());
         }
+    }
+}
+
+/// See [`Server::tunnel`].
+pub struct Tunnel {
+    server: Arc<Server>,
+    local: SocketAddr,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.server.tunnels.lock().unwrap().remove(&self.local);
     }
 }
 

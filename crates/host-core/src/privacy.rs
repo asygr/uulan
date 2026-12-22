@@ -310,7 +310,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let _peer = l.accept().unwrap();
-        SessionLink::new(c, 1)
+        SessionLink::new(c, 1, None)
     }
 
     fn wait_for(seen: &Mutex<Vec<&'static str>>, what: &str) {

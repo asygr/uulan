@@ -104,6 +104,20 @@ impl AudioQueue {
         (i.rate != 0).then_some((i.rate, i.channels as u16))
     }
 
+    /// A U_AUDIO packet after its UDP header; false if it isn't one.
+    pub fn packet(&self, body: &[u8], now_us: u64) -> bool {
+        let mut r = crate::proto::Reader::new(body);
+        let (Some(seq), Some(cap), Some(rate), Some(ch), Some(frames)) = (r.u32(), r.u64(), r.u32(), r.u8(), r.u16()) else {
+            return false;
+        };
+        let pcm = r.rest();
+        if ch == 0 || pcm.len() != frames as usize * ch as usize * 2 {
+            return false;
+        }
+        self.push(seq, cap, rate, ch as u16, pcm, now_us);
+        true
+    }
+
     /// `pcm`: interleaved s16le, whole frames.
     pub(crate) fn push(&self, seq: u32, capture_us: u64, rate: u32, channels: u16, pcm: &[u8], now_us: u64) {
         let pcm: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
@@ -142,7 +156,7 @@ impl AudioQueue {
     }
 
     /// Packets to ask the host for (again).
-    pub(crate) fn missing(&self, now_us: u64, rtt_us: u64) -> Vec<u32> {
+    pub fn missing(&self, now_us: u64, rtt_us: u64) -> Vec<u32> {
         if !self.holes.load(Relaxed) {
             return Vec::new();
         }

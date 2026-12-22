@@ -218,6 +218,7 @@ fn params(password: &str) -> Params {
         viewport: None,
         screen: None,
         regions: false,
+        sharp_pointer: false,
     }
 }
 

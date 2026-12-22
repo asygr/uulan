@@ -162,9 +162,12 @@ extern "C" {
 }
 
 /// `uulan --host`: the host without the main window, until the process is killed.
-pub fn run_host_cli(port: u16, password: &str) -> anyhow::Result<()> {
+pub fn run_host_cli(port: u16, password: &str, web: bool) -> anyhow::Result<()> {
     MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_deref().unwrap_or("no session"))))?;
     eprintln!("uulan host listening on TCP {port}");
+    if let Some(p) = host::set_web(web)? {
+        eprintln!("web viewer: https://<this computer's address>:{p}/");
+    }
     unsafe { CFRunLoopRun() };
     Ok(())
 }
@@ -200,6 +203,14 @@ impl HostBackend for MacHost {
 
     fn set_password(&self, password: &str) {
         host::set_password(password);
+    }
+
+    fn set_web(&self, on: bool) -> Result<Option<u16>, String> {
+        host::set_web(on).map_err(|e| format!("{e:#}"))
+    }
+
+    fn has_web(&self) -> bool {
+        uulan_web::available()
     }
 
     fn permissions(&self) -> Vec<Permission> {

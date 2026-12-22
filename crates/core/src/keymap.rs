@@ -272,6 +272,38 @@ pub fn from_android(kc: i32) -> Option<u16> {
     })
 }
 
+/// A browser's `KeyboardEvent.code` (the key's place on the keyboard, as here) for each key it
+/// may send.
+pub fn dom_codes() -> Vec<(String, u16)> {
+    // By HID usage, like the codes themselves.
+    const NAMES: &[(u16, &str)] = &[
+        (0x28, "Enter"), (0x29, "Escape"), (0x2A, "Backspace"), (0x2B, "Tab"), (0x2C, "Space"), (0x2D, "Minus"),
+        (0x2E, "Equal"), (0x2F, "BracketLeft"), (0x30, "BracketRight"), (0x31, "Backslash"), (0x33, "Semicolon"),
+        (0x34, "Quote"), (0x35, "Backquote"), (0x36, "Comma"), (0x37, "Period"), (0x38, "Slash"), (0x39, "CapsLock"),
+        (0x46, "PrintScreen"), (0x47, "ScrollLock"), (0x48, "Pause"), (0x49, "Insert"), (0x49, "Help"), (0x4A, "Home"),
+        (0x4B, "PageUp"), (0x4C, "Delete"), (0x4D, "End"), (0x4E, "PageDown"), (0x4F, "ArrowRight"), (0x50, "ArrowLeft"),
+        (0x51, "ArrowDown"), (0x52, "ArrowUp"), (0x53, "NumLock"), (0x54, "NumpadDivide"), (0x55, "NumpadMultiply"),
+        (0x56, "NumpadSubtract"), (0x57, "NumpadAdd"), (0x58, "NumpadEnter"), (0x62, "Numpad0"), (0x63, "NumpadDecimal"),
+        (0x64, "IntlBackslash"), (0x65, "ContextMenu"), (0xE0, "ControlLeft"), (0xE1, "ShiftLeft"), (0xE2, "AltLeft"),
+        (0xE3, "MetaLeft"), (0xE4, "ControlRight"), (0xE5, "ShiftRight"), (0xE6, "AltRight"), (0xE7, "MetaRight"),
+    ];
+    // Not in `from_hid`.
+    const OTHERS: &[(&str, u16)] = &[
+        ("KanaMode", 0x70), ("IntlRo", 0x73), ("NonConvert", 0x7B), ("IntlYen", 0x7D), ("NumpadComma", 0x7E),
+        ("AudioVolumeMute", 0xE020), ("AudioVolumeDown", 0xE02E), ("AudioVolumeUp", 0xE030),
+        // Older browsers.
+        ("OSLeft", WIN), ("OSRight", WIN_RIGHT),
+    ];
+    let range = |from: u16, names: Vec<String>| names.into_iter().enumerate().map(move |(i, n)| (from + i as u16, n));
+    let letters = range(0x04, ('A'..='Z').map(|c| format!("Key{c}")).collect());
+    let digits = range(0x1E, (1..=10).map(|n| format!("Digit{}", n % 10)).collect());
+    let f = range(0x3A, (1..=12).map(|n| format!("F{n}")).collect()).chain(range(0x68, (13..=20).map(|n| format!("F{n}")).collect()));
+    let pad = range(0x59, (1..=9).map(|n| format!("Numpad{n}")).collect());
+    let named = NAMES.iter().map(|&(u, n)| (u, n.to_string()));
+    let all = letters.chain(digits).chain(f).chain(pad).chain(named).filter_map(|(u, n)| Some((n, from_hid(u)?)));
+    all.chain(OTHERS.iter().map(|&(n, sc)| (n.to_string(), sc))).collect()
+}
+
 /// A character typed on a soft keyboard -> (scancode, with Shift), on a US layout.
 pub fn for_char(c: char) -> Option<(u16, bool)> {
     const ROWS: [(&str, &str, &[u16]); 4] = [
@@ -329,6 +361,20 @@ mod tests {
         assert_eq!(from_hid(0x6F), Some(0x6B));
         assert_eq!(from_hid(0xE3), Some(WIN));
         assert_eq!(from_hid(0x66), None);
+    }
+
+    #[test]
+    fn browsers() {
+        let codes: std::collections::HashMap<_, _> = dom_codes().into_iter().collect();
+        for (name, sc) in [
+            ("KeyA", 0x1E), ("KeyZ", 0x2C), ("Digit1", 0x02), ("Digit0", 0x0B), ("F1", 0x3B), ("F12", 0x58), ("F13", 0x64),
+            ("F20", 0x6B), ("Numpad7", 0x47), ("Numpad0", 0x52), ("ArrowLeft", 0xE04B), ("MetaLeft", WIN), ("AltRight", ALT_RIGHT),
+        ] {
+            assert_eq!(codes.get(name), Some(&sc), "{name}");
+        }
+        assert_eq!(codes.len(), dom_codes().len(), "each once");
+        // What a Mac host makes of them (the few it has no key for: PC-only ones).
+        assert!(codes.iter().all(|(n, &sc)| to_mac(sc).is_some() || n.is_empty()), "{codes:?}");
     }
 
     #[test]

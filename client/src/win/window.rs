@@ -956,7 +956,7 @@ impl Ui {
                 continue; // from a connection we already replaced
             }
             match ev {
-                Event::CursorShape { id, hot_x, hot_y, w, h, bgra } => {
+                Event::CursorShape { id, hot_x, hot_y, w, h, bgra, .. } => {
                     self.cursors.borrow_mut().add(
                         id,
                         Shape { w: w as u32, h: h as u32, hot_x: hot_x as u32, hot_y: hot_y as u32, bgra },
