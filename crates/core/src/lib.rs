@@ -17,6 +17,8 @@ pub mod proto;
 pub mod regions;
 pub mod session;
 pub mod session_ui;
+#[cfg(feature = "pictures")]
+pub mod srgb;
 pub mod update;
 pub mod wetype;
 pub mod work;

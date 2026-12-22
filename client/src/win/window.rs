@@ -1116,6 +1116,7 @@ impl Ui {
                     });
                     match png {
                         Ok(png) => {
+                            let png = uulan_core::srgb::as_srgb(png);
                             *slot.lock().unwrap() = Some((gen, png));
                             post(hwnd, WM_APP_CLIP_IMAGE, 0);
                         }
