@@ -191,6 +191,15 @@ public final class SampleBuilder {
         return sample
     }
 
+    /// What a stream's colours are (PROTOCOL.md), whatever it says: the host's sRGB values as they are.
+    /// Hosts write BT.709's transfer function; taken at its word, everything between black and white
+    /// was shown too light (a grey of 128 as 139).
+    private static let colours: [CFString: CFString] = [
+        kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+        kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_sRGB,
+        kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+    ]
+
     private func makeFormat(_ sets: [[UInt8]]) -> CMVideoFormatDescription? {
         var fmt: CMVideoFormatDescription?
         let bufs = sets.map { Data($0) }
@@ -204,7 +213,16 @@ public final class SampleBuilder {
                 allocator: kCFAllocatorDefault, parameterSetCount: sets.count, parameterSetPointers: ptrs,
                 parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &fmt)
         }
-        return status == noErr ? fmt : nil
+        guard status == noErr, let fmt else { return nil }
+        // Decoded pictures and the display layer take the colours from here, not from the stream.
+        var extensions = CMFormatDescriptionGetExtensions(fmt) as? [CFString: Any] ?? [:]
+        extensions.merge(Self.colours) { $1 }
+        let size = CMVideoFormatDescriptionGetDimensions(fmt)
+        var tagged: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, codecType: CMFormatDescriptionGetMediaSubType(fmt), width: size.width, height: size.height,
+            extensions: extensions as CFDictionary, formatDescriptionOut: &tagged) == noErr else { return fmt }
+        return tagged
     }
 }
 
