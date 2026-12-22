@@ -229,7 +229,7 @@ impl Capture {
     pub fn new(d: &Display) -> Result<Capture> {
         unsafe {
             let t0 = Instant::now();
-            let (adapter, output) = displays::open(d)
+            let (adapter, output) = displays::open(&d.device)
                 .ok_or_else(|| super::reason::err(format!("对方电脑的显示器「{}」断开或关掉了，换一块显示器再连", d.name)))?;
             let desc = adapter.GetDesc1()?;
             let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
@@ -337,6 +337,12 @@ impl Capture {
                 }
                 // The system host: the lock screen / UAC prompt is on another desktop.
                 super::desktop::follow();
+                // An output goes on telling what its factory saw when it was made. HDR switched on
+                // during a session is a mode change that ends up here, and it went unnoticed: the
+                // picture stayed overexposed (hdr.rs).
+                if let Some((_, output)) = displays::open(&self.gdi_name) {
+                    self.output = output;
+                }
                 if let Err(e) = self.duplicate() {
                     self.secure_desktop = e.is::<SecureDesktop>();
                     if !self.lost_logged {
@@ -881,5 +887,36 @@ impl Capture {
             }
         }
         Ok(Vp { _en: en, vp, in_size, out_size, format, rotated, input: input.unwrap(), outs, next: 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+    /// As after a mode change: a picture again, from the output as it is now.
+    #[test]
+    #[ignore = "needs a GPU and the desktop of whoever is signed in"]
+    fn gpu_capture_comes_back() -> Result<()> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let monitors = displays::all();
+        assert!(!monitors.is_empty());
+        for d in &monitors {
+            let mut c = Capture::new(d)?;
+            let native = c.native;
+            for _ in 0..3 {
+                let before = c.output.clone();
+                c.dup = None;
+                let t = Instant::now();
+                assert!((0..200).any(|_| matches!(c.acquire(10), Ok(Some(_)))), "no picture of {} any more", d.name);
+                assert!(c.output != before, "{} is still the output of before", d.name);
+                assert_eq!(c.native, native);
+                println!("{} ({}): back after {:.0} ms, HDR {}", d.name, d.device, t.elapsed().as_secs_f64() * 1e3, super::super::hdr::active(&c.output));
+            }
+        }
+        Ok(())
     }
 }

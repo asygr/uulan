@@ -223,6 +223,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
   照它做色彩管理，黑白之间都会偏亮（灰 128 显示成 139）。Apple 控制端因此在格式描述里换成 sRGB；Windows 和 Android 转成 RGB 就直接显示，不看传递函数。
 - macOS 采集 444v 时只用 BT.601 矩阵，要求 BT.709 也没用（macOS 27.3 实测），420v 才按要求来。所以 Mac 被控端把 444v 放进图集时自己换成 BT.709。
   整幅 4:4:4 由 VideoToolbox 换：交给它之前标明 BT.601，并去掉采集自带的色彩空间，否则它连传递函数也一起转，画面偏暗。
+- Windows 的显示器开着 HDR 时，桌面按 scRGB（FP16）采集，把 SDR 白换算回 1.0 再转成 sRGB，更亮的部分截掉。
 
 ## 局部更新（UHR2 / UHR3）
 

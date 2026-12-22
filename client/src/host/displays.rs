@@ -106,8 +106,9 @@ pub fn choose(v: &[Display], id: u32) -> Option<Display> {
     v.iter().find(|d| d.id == id).or_else(|| v.iter().find(|d| d.main)).or(v.first()).cloned()
 }
 
-/// Finds the adapter and output of `d` again (COM objects stay on the thread that uses them).
-pub fn open(d: &Display) -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
+/// Finds the adapter and output of `device` (`\\.\DISPLAYN`) again (COM objects stay on the thread
+/// that uses them).
+pub fn open(device: &str) -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
     unsafe {
         let f = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
         for a in 0.. {
@@ -115,7 +116,7 @@ pub fn open(d: &Display) -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
             for o in 0.. {
                 let Ok(output) = ad.EnumOutputs(o) else { break };
                 let Ok(desc) = output.GetDesc() else { continue };
-                if wide(&desc.DeviceName) == d.device {
+                if wide(&desc.DeviceName) == device {
                     return Some((ad, windows::core::Interface::cast(&output).ok()?));
                 }
             }
