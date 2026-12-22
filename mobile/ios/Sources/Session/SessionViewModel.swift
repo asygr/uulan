@@ -712,24 +712,21 @@ final class SessionViewModel: ObservableObject {
         showToast("隐私屏图片已更新（开启隐私屏时将在对方电脑显示）")
     }
 
+    /// At most 4K, and in sRGB: a photo is often in Display P3, and a Windows host doesn't look at the
+    /// profile that says so (it came out pale there).
     static func encodePrivacyJPEG(_ data: Data) -> Data? {
         guard let img = UIImage(data: data) else { return nil }
         let maxSide: CGFloat = 3840
         let pxW = img.size.width * img.scale
         let pxH = img.size.height * img.scale
-        let target: UIImage
-        if max(pxW, pxH) > maxSide {
-            let k = maxSide / max(pxW, pxH)
-            let size = CGSize(width: max(1, (pxW * k).rounded()), height: max(1, (pxH * k).rounded()))
-            let fmt = UIGraphicsImageRendererFormat()
-            fmt.scale = 1
-            target = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
-                img.draw(in: CGRect(origin: .zero, size: size))
-            }
-        } else {
-            target = img
+        let k = min(1, maxSide / max(pxW, pxH, 1))
+        let size = CGSize(width: max(1, (pxW * k).rounded()), height: max(1, (pxH * k).rounded()))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        fmt.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: size, format: fmt).jpegData(withCompressionQuality: 0.9) { _ in
+            img.draw(in: CGRect(origin: .zero, size: size))
         }
-        return target.jpegData(compressionQuality: 0.9)
     }
 
     func requestKeyframe() {

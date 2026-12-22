@@ -7718,6 +7718,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "moxcms",
  "tray-icon",
  "uulan-core",
 ]

@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -1277,7 +1278,10 @@ class SessionEngine private constructor(context: Context) {
     fun setPrivacyImageFromUri(uri: Uri) {
         scope.launch {
             val jpeg = runCatching {
-                val bmp = appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                // As sRGB: a photo is often in Display P3, and a Windows host doesn't look at the
+                // profile that says so.
+                val srgb = BitmapFactory.Options().apply { inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) }
+                val bmp = appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, srgb) }
                     ?: return@runCatching null
                 val maxSide = 3840
                 val scaled = if (bmp.width > maxSide || bmp.height > maxSide) {
