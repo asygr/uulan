@@ -8,6 +8,7 @@
 //!
 //! - [`hello`]: the handshake, the feature flags a host grants and its capability bits.
 //! - [`udp`]: video/audio out (paced, NACK repair, small packets), input/ping/telemetry in.
+//! - `inject`: the viewer's input, injected on a thread of its own.
 //! - [`adapt`]: pacing, frame rate / bitrate and resolution steps from the viewer's reports.
 //! - [`regions`]: region updates: what each capture becomes and which encoder gets it.
 //! - [`screens`]: which display the picture comes from while displays come and go.
@@ -19,6 +20,7 @@
 
 pub mod adapt;
 pub mod hello;
+mod inject;
 pub mod platform;
 mod privacy;
 pub mod reason;

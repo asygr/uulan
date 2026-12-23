@@ -33,6 +33,8 @@ struct FakeHost {
     caps: u32,
     /// None: the session stays on one display.
     desk: Option<Arc<Desk>>,
+    /// How long the system takes over an injected move.
+    move_takes: Duration,
 }
 
 /// The fake host's only monitor, and where the picture comes from.
@@ -60,7 +62,7 @@ impl Host for FakeHost {
     fn open(&self, _req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
         self.seen.lock().unwrap().privacy.push("open");
         let kept = Mutex::new(kept.map(|k| k.downcast::<FakeKept>().unwrap()));
-        Ok(Box::new(FakeSession { seen: self.seen.clone(), link, desk: self.desk.clone(), video: Mutex::new(None), kept }))
+        Ok(Box::new(FakeSession { seen: self.seen.clone(), link, desk: self.desk.clone(), video: Mutex::new(None), kept, move_takes: self.move_takes }))
     }
 }
 
@@ -70,6 +72,7 @@ struct FakeSession {
     desk: Option<Arc<Desk>>,
     video: Mutex<Option<Arc<FakeVideo>>>,
     kept: Mutex<Option<Box<FakeKept>>>,
+    move_takes: Duration,
 }
 
 impl HostSession for FakeSession {
@@ -119,7 +122,7 @@ impl HostSession for FakeSession {
         Ok(v)
     }
     fn input(&self) -> Option<Arc<dyn Input>> {
-        Some(Arc::new(FakeInput(self.seen.clone())))
+        Some(Arc::new(FakeInput(self.seen.clone(), self.move_takes)))
     }
     fn start_clipboard(&self, _files: bool) -> Option<Arc<dyn Clipboard>> {
         Some(Arc::new(FakeClipboard(self.seen.clone())))
@@ -184,7 +187,7 @@ impl Video for FakeVideo {
     }
 }
 
-struct FakeInput(Arc<Mutex<Seen>>);
+struct FakeInput(Arc<Mutex<Seen>>, Duration);
 
 impl Input for FakeInput {
     fn key(&self, sc: u16, down: bool, _repeat: bool) {
@@ -195,6 +198,7 @@ impl Input for FakeInput {
         self.0.lock().unwrap().scrolls.push((dx, dy, kind));
     }
     fn mouse_move(&self, x: u16, y: u16) {
+        std::thread::sleep(self.1);
         self.0.lock().unwrap().moves.push((x, y));
     }
     fn mouse_rel(&self, _: i16, _: i16) {}
@@ -401,6 +405,36 @@ fn viewer_and_engine_over_loopback() {
     assert!(events.iter().any(|e| e == "interval"), "{events:?}");
     assert!(events.iter().any(|e| e == "stream_resize"), "{events:?}");
     let _ = std::fs::remove_file(&tlog);
+}
+
+/// The system takes longer over each move than the mouse sends them apart (issue #34): the pointer
+/// is where the viewer put it all the same, and nothing else waits behind the old moves.
+#[test]
+fn a_slow_system_does_not_hold_up_the_session() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let host = FakeHost { seen: seen.clone(), move_takes: Duration::from_millis(5), ..Default::default() };
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(host), opts).unwrap();
+    let client = net::connect("127.0.0.1", server.port(), &params("pw")).unwrap();
+    client.signal_video_ready();
+    // A mouse at 1000 Hz, for a second and a half: 7.5 s of work, one by one.
+    let mut worst_rtt = 0;
+    for n in 1..=1500u16 {
+        client.input.mouse_move(n, n);
+        std::thread::sleep(Duration::from_millis(1));
+        if n > 500 {
+            worst_rtt = worst_rtt.max(client.stats.rtt_us.load(Relaxed));
+        }
+    }
+    client.input.key(0x1E, true);
+    let t = Instant::now();
+    wait_for("the last move and the key", || {
+        let s = seen.lock().unwrap();
+        s.moves.last() == Some(&(1500, 1500)) && !s.keys.is_empty()
+    });
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?} behind", t.elapsed());
+    assert!((1..200_000).contains(&worst_rtt), "round trip {worst_rtt} µs");
+    server.disconnect();
 }
 
 /// The host's only monitor is unplugged mid-session: the stream goes on with a virtual display (the

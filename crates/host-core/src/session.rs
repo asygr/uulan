@@ -5,6 +5,7 @@
 
 use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceController};
 use crate::hello::{self, Hello, HelloAck, HelloError};
+use crate::inject::InputQueue;
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
@@ -249,7 +250,7 @@ pub struct Session {
     /// Files copied here, for the viewer to paste.
     shelf: Arc<Shelf>,
     file_clip_bidir: AtomicBool,
-    input: Mutex<Option<Arc<dyn Input>>>,
+    input: Mutex<Option<Arc<Watched>>>,
     clipboard: Mutex<Option<Arc<dyn Clipboard>>>,
     cursor: Mutex<Option<Box<dyn Cursor>>>,
     audio: Mutex<Option<Box<dyn Service>>>,
@@ -400,8 +401,9 @@ impl Session {
         self.files_cv.notify_all();
         self.shelf.clear();
         self.udp.end_session(self.link.token);
-        if let Some(i) = self.input.lock().unwrap().take() {
-            i.release_all();
+        let input = self.input.lock().unwrap().take();
+        if let Some(i) = input {
+            i.input.end();
         }
         let open = {
             let mut stage = self.stage.lock().unwrap();
@@ -772,7 +774,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         return refuse(&mut rd, 3, &reason::replaced(who));
     }
     let motion = Arc::new(Motion::default());
-    let input = platform.input().map(|i| Arc::new(Watched { input: i, motion: motion.clone() }) as Arc<dyn Input>);
+    let input = platform.input().map(|i| Arc::new(Watched { input: InputQueue::new(i), motion: motion.clone() }));
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
@@ -1484,11 +1486,11 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
 
 /// The platform's input, watched on the way for drags and scrolls ([`Motion`]).
 struct Watched {
-    input: Arc<dyn Input>,
+    input: InputQueue,
     motion: Arc<Motion>,
 }
 
-impl Input for Watched {
+impl Watched {
     fn key(&self, scancode: u16, down: bool, repeat: bool) {
         self.input.key(scancode, down, repeat);
     }

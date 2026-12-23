@@ -25,7 +25,8 @@ pub const DEFAULT_PACE_MBPS: u64 = 750;
 /// `VideoEncoder.backlogLimitUs` in Swift): a slow link gets the freshest capture once it drains.
 pub const BACKLOG_HOLD_US: u64 = 25_000;
 
-/// Per-session callbacks for input that arrives over UDP.
+/// Per-session callbacks for input that arrives over UDP. They run on the receiving thread, which
+/// pings, reports and NACKs wait for too: none may take long.
 pub struct Handlers {
     pub mouse_move: Box<dyn Fn(u16, u16) + Send + Sync>,
     pub mouse_rel: Box<dyn Fn(i16, i16) + Send + Sync>,
