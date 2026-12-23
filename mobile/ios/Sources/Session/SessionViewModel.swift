@@ -33,6 +33,8 @@ final class SessionViewModel: ObservableObject {
         }
     }
     @Published var inputMode: TouchInputMode
+    /// 仅观看: the picture goes on, nothing is sent to the host.
+    @Published private(set) var viewOnly = false
     @Published var showStats: Bool {
         didSet { onSettingsChanged(settings, showStats) }
     }
@@ -47,7 +49,6 @@ final class SessionViewModel: ObservableObject {
     /// 超级屏: the index (see MobileBridge.superScreens) that is on, or -1.
     @Published private(set) var superScreen = -1
     @Published var gameMode = false
-    @Published var showVirtualMouse = false
     @Published var hasPrivacyImage: Bool = MobileBridge.hasPrivacyImage()
     @Published private(set) var toastMessage: String?
     @Published private(set) var transferRows: [TransferRowModel] = []
@@ -55,8 +56,9 @@ final class SessionViewModel: ObservableObject {
     @Published var zoomScale: CGFloat = 1.0
 
     @Published var showControlPanel = false
+    /// The keyboard dock at the bottom, on one of its two tabs.
     @Published var showKeyboard = false
-    @Published var showModifierBar = false
+    @Published var keyboardTab: KeyboardTab = .ime
     @Published var stickyModifiers: Set<UInt16> = []
     @Published var showRemoteFilesSheet = false
     @Published var showDocumentPicker = false
@@ -64,12 +66,13 @@ final class SessionViewModel: ObservableObject {
 
     /// Callback invoked whenever the remote cursor shape or selection updates.
     var onCursorUpdated: ((RemoteCursorShape?, CGSize) -> Void)?
-    /// Callback invoked to reset zoom/pan on the video view.
-    var onResetZoom: (() -> Void)?
-    /// Virtual mouse callbacks routed to RemoteDisplayUIView.
-    var onVirtualMouseMove: ((CGPoint, CFTimeInterval) -> Void)?
-    var onVirtualMouseButton: ((UInt8, Bool) -> Void)?
-    var onVirtualMouseWheel: ((Int16) -> Void)?
+    /// 完整显示 / 铺满屏幕 on the video view.
+    var onShowWhole: (() -> Void)?
+    var onFillScreen: (() -> Void)?
+    /// The on-screen mouse buttons, routed to RemoteDisplayUIView (it knows where the pointer is).
+    var onMouseMove: ((CGPoint, CFTimeInterval) -> Void)?
+    var onMouseButton: ((UInt8, Bool) -> Void)?
+    var onMouseWheel: ((Int16) -> Void)?
 
     let renderer: VideoRenderer
     private(set) var session: ViewerSession
@@ -109,6 +112,12 @@ final class SessionViewModel: ObservableObject {
     private let onMobilePrefsChanged: (MobileControlPrefs) -> Void
     private let onClosed: (String?) -> Void
     private var closeReason: String?
+
+    /// Where the user's own input goes: nowhere while only watching.
+    var input: ViewerSession? { viewOnly ? nil : session }
+
+    /// Zoomed in past the whole picture.
+    var isZoomed: Bool { zoomScale > 1.02 }
 
     var swapCmdCtrl: Bool {
         settings.swapCtrlCmd && info.hostOS == P.osWindows
@@ -306,6 +315,7 @@ final class SessionViewModel: ObservableObject {
         toastTimer = nil
         UIApplication.shared.isIdleTimerDisabled = false
         cleanupStagedSendURLs()
+        ScreenOrientation.reset()
         _ = detachCurrentSession(comingBack: false)
         onClosed(closeReason)
     }
@@ -572,16 +582,26 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    func toggleViewOnly() {
+        guard !isClosed else { return }
+        if !viewOnly {
+            showKeyboard = false
+            releaseStickyModifiersAndAllKeys()
+        }
+        viewOnly.toggle()
+        showToast(viewOnly ? "仅观看：不会操作对方电脑" : "已恢复操作")
+    }
+
+    /// "显示屏 1（XG27UCGR）"
+    func displayLabel(_ displayId: UInt32) -> String {
+        guard let idx = info.displays.firstIndex(where: { $0.id == displayId }) else { return "显示屏 \(displayId)" }
+        let name = info.displays[idx].name
+        return name.isEmpty ? "显示屏 \(idx + 1)" : "显示屏 \(idx + 1)（\(name)）"
+    }
+
     func switchDisplay(to displayId: UInt32) {
         guard displayId != info.displayId, !isReconnecting else { return }
-        let idx = info.displays.firstIndex(where: { $0.id == displayId })
-        let d = idx.map { info.displays[$0] }
-        let label: String
-        if let d, let idx {
-            label = d.name.isEmpty ? "显示屏 \(idx + 1)" : "显示屏 \(idx + 1) (\(d.name))"
-        } else {
-            label = "显示屏 \(displayId)"
-        }
+        let label = displayLabel(displayId)
         applySettings(
             settings,
             displayId: displayId,
@@ -617,7 +637,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func sendKeySequence(_ scancodes: [UInt16]) {
-        guard !isClosed, !scancodes.isEmpty else { return }
+        guard !isClosed, !viewOnly, !scancodes.isEmpty else { return }
         releaseStickyModifiersAndAllKeys()
         for sc in scancodes {
             session.key(sc, down: true)
@@ -722,6 +742,12 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    /// 释放所有按键: for a key or button the host thinks is still down.
+    func releaseAllInput() {
+        releaseStickyModifiersAndAllKeys()
+        showToast("已释放所有按键")
+    }
+
     func requestKeyframe() {
         session.requestKeyframe()
         showToast("已刷新画面")
@@ -730,7 +756,7 @@ final class SessionViewModel: ObservableObject {
     // MARK: - Keyboard, Combos & Modifiers
 
     func sendCombo(_ combo: UulanRemoteCombo) {
-        guard !isClosed, !combo.scancodes.isEmpty else { return }
+        guard !isClosed, !viewOnly, !combo.scancodes.isEmpty else { return }
         releaseStickyModifiersAndAllKeys()
         for sc in combo.scancodes {
             session.key(sc, down: true)
@@ -742,6 +768,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func toggleStickyModifier(_ scancode: UInt16) {
+        guard !viewOnly else { return }
         if stickyModifiers.contains(scancode) {
             stickyModifiers.remove(scancode)
             session.key(scancode, down: false)
@@ -753,6 +780,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func sendSpecialKey(_ scancode: UInt16) {
+        guard !viewOnly else { return }
         let mapped = swapCmdCtrl ? UulanScancode.swapCmdCtrl(scancode) : scancode
         session.key(mapped, down: true)
         session.key(mapped, down: false)
@@ -778,7 +806,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func sendCommittedText(_ text: String) {
-        guard !text.isEmpty else { return }
+        guard !viewOnly, !text.isEmpty else { return }
         if text.allSatisfy({ MobileBridge.scancode(for: $0) != nil }) {
             for ch in text {
                 sendSoftCharacter(ch)
@@ -885,7 +913,7 @@ final class SessionViewModel: ObservableObject {
             pullRemoteCopiedFiles(quiet: true)
             showToast("正在接收对方复制的\(label)…")
         } else {
-            showToast("对方复制了\(label)（较大），可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
+            showToast("对方复制了\(label)（较大），可在「操作 › 更多 › 文件传输」中接收", duration: 4.5)
         }
     }
 

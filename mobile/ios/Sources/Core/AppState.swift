@@ -6,29 +6,39 @@ import UulanAppleCore
 // MARK: - Mobile Control Preferences
 
 enum TouchInputMode: String, CaseIterable, Codable, Identifiable {
-    case trackpad
     case directTouch
+    case trackpad
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .trackpad: return "触控板模式"
-        case .directTouch: return "直触模式"
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
-        case .trackpad: return "触控板"
-        case .directTouch: return "直触"
+        case .directTouch: return "屏幕触控"
+        case .trackpad: return "鼠标指针"
         }
     }
 
     var description: String {
         switch self {
-        case .trackpad: return "单指移动光标、轻点左键、长按后拖动、双指轻点右键、双指滚轮、三指中键"
-        case .directTouch: return "手指点击位置直接作为鼠标左键位置，适合快速点击按钮与表单"
+        case .directTouch: return "点哪里就是哪里：轻点左键，长按右键，按住拖动，双指滑动滚动"
+        case .trackpad: return "屏幕当触控板：单指移动指针，轻点左键，双指轻点右键，长按后拖动，双指滑动滚动"
+        }
+    }
+}
+
+/// 自动隐藏工具栏: when the session's quick rail folds into a small tab on the edge.
+enum ToolbarHiding: String, CaseIterable, Codable, Identifiable {
+    case never
+    case inGameMode
+    case always
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: return "始终显示"
+        case .inGameMode: return "游戏模式时隐藏"
+        case .always: return "一直收起"
         }
     }
 }
@@ -64,13 +74,39 @@ struct MobileControlPrefs: Equatable, Codable {
     var hapticFeedback: Bool = true
     var keepScreenAwake: Bool = true
     var showTouchCursor: Bool = true
+    /// 显示鼠标按键: the left / right / middle buttons and the wheel over the picture (鼠标指针 only).
+    var showMouseButtons: Bool = true
+    var toolbarHiding: ToolbarHiding = .never
 
     private static let storageKey = "uulan.mobile.controlPrefs"
+    /// Versions before the four-button rail kept "folded" here.
+    private static let oldCollapsedKey = "quickRailCollapsed"
+
+    init() {}
+
+    /// A preference an older version didn't save keeps its default (and the others their values).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MobileControlPrefs()
+        defaultInputMode = (try? c.decode(TouchInputMode.self, forKey: .defaultInputMode)) ?? d.defaultInputMode
+        pointerSensitivity = (try? c.decode(Double.self, forKey: .pointerSensitivity)) ?? d.pointerSensitivity
+        naturalScroll = (try? c.decode(Bool.self, forKey: .naturalScroll)) ?? d.naturalScroll
+        hapticFeedback = (try? c.decode(Bool.self, forKey: .hapticFeedback)) ?? d.hapticFeedback
+        keepScreenAwake = (try? c.decode(Bool.self, forKey: .keepScreenAwake)) ?? d.keepScreenAwake
+        showTouchCursor = (try? c.decode(Bool.self, forKey: .showTouchCursor)) ?? d.showTouchCursor
+        showMouseButtons = (try? c.decode(Bool.self, forKey: .showMouseButtons)) ?? d.showMouseButtons
+        toolbarHiding = (try? c.decode(ToolbarHiding.self, forKey: .toolbarHiding)) ?? d.toolbarHiding
+    }
 
     static func load() -> MobileControlPrefs {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let prefs = try? JSONDecoder().decode(MobileControlPrefs.self, from: data)
-        else { return MobileControlPrefs() }
+        let defaults = UserDefaults.standard
+        var prefs = defaults.data(forKey: storageKey)
+            .flatMap { try? JSONDecoder().decode(MobileControlPrefs.self, from: $0) } ?? MobileControlPrefs()
+        if defaults.object(forKey: oldCollapsedKey) != nil {
+            if defaults.bool(forKey: oldCollapsedKey) { prefs.toolbarHiding = .always }
+            defaults.removeObject(forKey: oldCollapsedKey)
+            prefs.save()
+        }
         return prefs
     }
 
@@ -318,7 +354,8 @@ final class AppState: ObservableObject {
             port: parsed.port,
             password: password,
             displayId: displayId,
-            nativeSize: resolvedNative
+            nativeSize: resolvedNative,
+            viewport: ScreenOrientation.windowPixels
         )
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
