@@ -320,6 +320,7 @@ impl Settings {
             viewport: None,
             screen: None,
             regions: self.composes_regions(),
+            resume_privacy: false,
         }
     }
 }

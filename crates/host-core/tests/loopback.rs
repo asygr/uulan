@@ -11,6 +11,8 @@ use uulan_host_core::*;
 
 const NATIVE: (u32, u32) = (2560, 1440);
 
+type Hotkey = Box<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct Seen {
     keys: Vec<(u16, bool)>,
@@ -19,6 +21,7 @@ struct Seen {
     rates: Vec<(u32, u32)>,
     resizes: Vec<(u32, u32)>,
     privacy: Vec<&'static str>,
+    hotkey: Option<Hotkey>,
     texts: Vec<String>,
     stopped: bool,
 }
@@ -28,7 +31,18 @@ struct FakeHost {
     seen: Arc<Mutex<Seen>>,
     /// More than the ones below.
     caps: u32,
+    /// None: the session stays on one display.
+    desk: Option<Arc<Desk>>,
 }
+
+/// The fake host's only monitor, and where the picture comes from.
+struct Desk {
+    plugged_in: AtomicBool,
+    on: Mutex<Place>,
+}
+
+/// The size of the virtual display standing in for it.
+const STAND_IN: (u32, u32) = (1920, 1200);
 
 impl Host for FakeHost {
     fn os(&self) -> u8 {
@@ -43,14 +57,19 @@ impl Host for FakeHost {
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![DisplayInfo { id: 1, width: NATIVE.0 as u16, height: NATIVE.1 as u16, main: true, name: "Fake".into() }]
     }
-    fn open(&self, _req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
-        Ok(Box::new(FakeSession { seen: self.seen.clone(), link }))
+    fn open(&self, _req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
+        self.seen.lock().unwrap().privacy.push("open");
+        let kept = Mutex::new(kept.map(|k| k.downcast::<FakeKept>().unwrap()));
+        Ok(Box::new(FakeSession { seen: self.seen.clone(), link, desk: self.desk.clone(), video: Mutex::new(None), kept }))
     }
 }
 
 struct FakeSession {
     seen: Arc<Mutex<Seen>>,
     link: Arc<SessionLink>,
+    desk: Option<Arc<Desk>>,
+    video: Mutex<Option<Arc<FakeVideo>>>,
+    kept: Mutex<Option<Box<FakeKept>>>,
 }
 
 impl HostSession for FakeSession {
@@ -82,6 +101,7 @@ impl HostSession for FakeSession {
             encoded: AtomicU32::new(0),
             seen: self.seen.clone(),
         });
+        *self.video.lock().unwrap() = Some(v.clone());
         let (v2, link) = (v.clone(), self.link.clone());
         std::thread::spawn(move || {
             while !v2.stop.load(Relaxed) && !link.stopped() {
@@ -105,7 +125,21 @@ impl HostSession for FakeSession {
         Some(Arc::new(FakeClipboard(self.seen.clone())))
     }
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
-        Some(Box::new(FakePrivacy(self.seen.clone())))
+        Some(Box::new(FakePrivacy { seen: self.seen.clone(), kept: self.kept.lock().unwrap().take() }))
+    }
+    fn look(&self) -> Option<uulan_host_core::Seen> {
+        let desk = self.desk.as_ref()?;
+        let (there, on) = (desk.plugged_in.load(Relaxed), *desk.on.lock().unwrap());
+        Some(uulan_host_core::Seen { on: (there || on == Place::Virtual).then_some(on), home: there, real: there })
+    }
+    fn go_to(&self, to: Place) -> anyhow::Result<()> {
+        *self.desk.as_ref().unwrap().on.lock().unwrap() = to;
+        let v = self.video.lock().unwrap().clone().unwrap();
+        let size = if to == Place::Virtual { STAND_IN } else { NATIVE };
+        let info = VideoInfo { native: size, base: size, size, ..v.info() };
+        *v.info.lock().unwrap() = info.clone();
+        self.link.video_switched(info, v.next_id.load(Relaxed), false);
+        Ok(())
     }
     fn stop(&self) {
         self.seen.lock().unwrap().stopped = true;
@@ -183,15 +217,36 @@ impl Clipboard for FakeClipboard {
     fn stop(&self) {}
 }
 
-struct FakePrivacy(Arc<Mutex<Seen>>);
+struct FakePrivacy {
+    seen: Arc<Mutex<Seen>>,
+    kept: Option<Box<FakeKept>>,
+}
+
+/// The cover, up between two sessions.
+struct FakeKept(Arc<Mutex<Seen>>);
+
+impl Drop for FakeKept {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().privacy.push("uncover");
+    }
+}
 
 impl Privacy for FakePrivacy {
-    fn cover(&mut self, _: Option<Vec<u8>>, _: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
-        self.0.lock().unwrap().privacy.push("cover");
+    fn cover(&mut self, _: Option<Vec<u8>>, hotkey: Hotkey) -> anyhow::Result<String> {
+        self.kept = Some(Box::new(FakeKept(self.seen.clone())));
+        let mut s = self.seen.lock().unwrap();
+        s.privacy.push("cover");
+        s.hotkey = Some(hotkey);
         Ok("fake".into())
     }
     fn uncover(&mut self) {
-        self.0.lock().unwrap().privacy.push("uncover");
+        self.kept = None;
+    }
+    fn keep(&mut self) -> Option<Kept> {
+        Some(self.kept.take()?)
+    }
+    fn on(&self) -> (bool, bool) {
+        (self.kept.is_some(), false)
     }
     fn set_image(&mut self, _: Option<Vec<u8>>) {}
     fn displays_off(&mut self, _: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
@@ -218,6 +273,7 @@ fn params(password: &str) -> Params {
         viewport: None,
         screen: None,
         regions: false,
+        resume_privacy: false,
     }
 }
 
@@ -232,7 +288,7 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 #[test]
 fn viewer_and_engine_over_loopback() {
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let host = Arc::new(FakeHost { seen: seen.clone(), caps: 0 });
+    let host = Arc::new(FakeHost { seen: seen.clone(), ..Default::default() });
     let tlog = std::env::temp_dir().join(format!("uulan-loopback-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&tlog);
     let opts = Options { port: 0, password: "pw".into(), discovery: false, telemetry_log: Some(tlog.clone()), ..Default::default() };
@@ -345,6 +401,95 @@ fn viewer_and_engine_over_loopback() {
     assert!(events.iter().any(|e| e == "interval"), "{events:?}");
     assert!(events.iter().any(|e| e == "stream_resize"), "{events:?}");
     let _ = std::fs::remove_file(&tlog);
+}
+
+/// The host's only monitor is unplugged mid-session: the stream goes on with a virtual display (the
+/// viewer hears of its size before the first frame), and back once the monitor is.
+#[test]
+fn the_picture_follows_the_displays() {
+    let desk = Arc::new(Desk { plugged_in: AtomicBool::new(true), on: Mutex::new(Place::Home) });
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(FakeHost { desk: Some(desk.clone()), ..Default::default() }), opts).unwrap();
+    let client = net::connect("127.0.0.1", server.port(), &params("pw")).unwrap();
+    client.signal_video_ready();
+    for (plugged_in, on, size) in [(false, Place::Virtual, STAND_IN), (true, Place::Home, NATIVE)] {
+        desk.plugged_in.store(plugged_in, Relaxed);
+        wait_for("the picture to move", || *desk.on.lock().unwrap() == on);
+        wait_for("the viewer to hear", || client.stats.pending_size.load(Relaxed) >> 32 == ((size.0 as u64) << 16 | size.1 as u64));
+        let first = client.stats.pending_size.load(Relaxed) as u32;
+        wait_for("a frame of it", || client.frames.try_iter().any(|f| f.id >= first));
+    }
+}
+
+/// A viewer that connects again (new settings, a broken network) finds its privacy screen as it
+/// was: the displays don't show in between. Everybody else finds them as they were before it.
+#[test]
+fn the_privacy_screen_waits_for_a_viewer_that_comes_back() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(FakeHost { seen: seen.clone(), ..Default::default() }), opts).unwrap();
+    let connect = |resume_privacy| net::connect("127.0.0.1", server.port(), &Params { resume_privacy, ..params("pw") }).unwrap();
+    let privacy = |c: &net::Client| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            if let Ok(Event::Privacy(state, _)) = c.events.recv_timeout(Duration::from_millis(100)) {
+                return state;
+            }
+        }
+        panic!("the viewer hears nothing of its privacy screen");
+    };
+    // What happened since the last look.
+    let new = || std::mem::take(&mut seen.lock().unwrap().privacy);
+    let covered = |resume| {
+        let c = connect(resume);
+        c.input.privacy(PRIVACY_MODE_COVER, None);
+        assert_eq!(privacy(&c), PRIVACY_ON);
+        c
+    };
+
+    // It says that it is coming back.
+    let c = covered(false);
+    c.closer.coming_back();
+    let c = connect(true);
+    assert_eq!(privacy(&c), PRIVACY_ON, "told without asking");
+    assert_eq!(new(), ["open", "cover", "open"]);
+    // Its old connection was not even closed (a broken network, which only the viewer noticed).
+    let c2 = connect(true);
+    assert_eq!(privacy(&c2), PRIVACY_ON);
+    drop(c);
+    c2.input.privacy(PRIVACY_MODE_OFF, None);
+    assert_eq!(privacy(&c2), PRIVACY_OFF);
+    assert_eq!(new(), ["open", "uncover"]);
+    drop(c2);
+
+    // Just closed: at once, whoever comes next.
+    drop(covered(false));
+    wait_for("the cover to come down", || seen.lock().unwrap().privacy.contains(&"uncover"));
+    new();
+    // Coming back, but another one is first: the displays are back before it looks at them.
+    covered(false).closer.coming_back();
+    drop(connect(false));
+    assert_eq!(new(), ["open", "cover", "uncover", "open"]);
+    // One takes over from a viewer that stays connected.
+    let c = covered(false);
+    drop(connect(false));
+    drop(c);
+    assert_eq!(new(), ["open", "cover", "uncover", "open"]);
+
+    // Not back yet, and the person at the host has enough of it: the shortcut, or the host's window.
+    for by_shortcut in [true, false] {
+        covered(false).closer.coming_back();
+        wait_for("the session to end", || seen.lock().unwrap().stopped);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(new(), ["open", "cover"]);
+        if by_shortcut {
+            seen.lock().unwrap().hotkey.take().unwrap()();
+        } else {
+            server.disconnect();
+        }
+        wait_for("the cover to come down", || new() == ["uncover"]);
+        seen.lock().unwrap().stopped = false;
+    }
 }
 
 #[test]

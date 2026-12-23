@@ -122,7 +122,7 @@ struct Conn {
     info: SessionInfo,
     input: Arc<InputSender>,
     stats: Arc<Stats>,
-    _closer: Closer,
+    closer: Closer,
 }
 
 struct Ui {
@@ -760,7 +760,7 @@ impl Ui {
         *self.host_error.borrow_mut() = None;
         self.last_mouse.set(None);
         if let Some(mode) = self.privacy.get().reapply() {
-            input.privacy(mode, self.privacy.get().screen); // the host turned it off with the old session
+            input.privacy(mode, self.privacy.get().screen); // an older host turned it off with the old session
         }
         *self.ctl.host_os.lock().unwrap() = Some(info.host_os);
         self.ctl.notify();
@@ -769,16 +769,18 @@ impl Ui {
             self.last_privacy_rev.set(rev);
             input.sync_privacy_image();
         }
-        *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
+        *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, closer });
         self.sync_local_files_if_needed();
         self.refresh_cursor();
         self.update_title();
         self.update_bar();
     }
 
+    /// Closes the connection, to connect again right away.
     fn drop_conn(&self) {
         if let Some(c) = self.conn.borrow_mut().take() {
             c.input.release_all();
+            c.closer.coming_back();
         }
         if let Some((_, l)) = self.files.borrow_mut().take() {
             l.close(); // belongs to the old session's token
@@ -815,6 +817,7 @@ impl Ui {
         if let Some(s) = place::window_screen(self.hwnd) {
             params.screen = Some(s);
         }
+        params.resume_privacy = self.privacy.get().reapply().is_some();
         let gen = self.gen.get() + 1;
         self.gen.set(gen);
         self.pending.set(true);
@@ -869,7 +872,7 @@ impl Ui {
         match result {
             Ok(client) => {
                 if self.again.replace(false) {
-                    drop(client);
+                    client.closer.coming_back();
                     self.start_connect(1);
                     return;
                 }

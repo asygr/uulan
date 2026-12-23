@@ -83,8 +83,6 @@ final class SessionViewModel: ObservableObject {
 
     private var cursorShapes: [UInt32: RemoteCursorShape] = [:]
     private var cursorId: UInt32?
-    /// The privacy mode to ask for again after a reconnect (P.privacyMode*).
-    private var privacyDesired = P.privacyModeOff
     private var isClosed = false
     private var statsTimer: Timer?
     private var toastTimer: Timer?
@@ -248,7 +246,8 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
-    private func detachCurrentSession() {
+    /// `comingBack`: for a reconnect, which goes on with what this returns.
+    private func detachCurrentSession(comingBack: Bool) -> String? {
         let old = session
         old.onFrame = nil
         old.onEvent = nil
@@ -258,7 +257,9 @@ final class SessionViewModel: ObservableObject {
         let vid = viewerId
         fileLinkToken = 0
         fileQueue.async { ViewerSession.closeViewerFileLink(viewerId: vid) }
+        if comingBack { return old.leave() }
         old.close()
+        return nil
     }
 
     private func attachNewSession(_ next: ViewerSession) {
@@ -288,9 +289,6 @@ final class SessionViewModel: ObservableObject {
         if next.info.fileBrowse || next.info.fileClip {
             ensureFileLinkAsync()
         }
-        if privacyDesired != P.privacyModeOff {
-            next.privacy(privacyDesired)
-        }
         if currentViewportPixels.0 > 0, currentViewportPixels.1 > 0 {
             updateViewportPixels(width: currentViewportPixels.0, height: currentViewportPixels.1)
         }
@@ -308,7 +306,7 @@ final class SessionViewModel: ObservableObject {
         toastTimer = nil
         UIApplication.shared.isIdleTimerDisabled = false
         cleanupStagedSendURLs()
-        detachCurrentSession()
+        _ = detachCurrentSession(comingBack: false)
         onClosed(closeReason)
     }
 
@@ -335,11 +333,6 @@ final class SessionViewModel: ObservableObject {
             privacyState = state
             privacySupported = (state != P.privacyUnsupported)
             superScreen = session.superScreenCurrent
-            switch state {
-            case P.privacyOn: privacyDesired = P.privacyModeCover
-            case P.privacyDisplaysOff: privacyDesired = P.privacyModeDisplaysOff
-            default: privacyDesired = P.privacyModeOff
-            }
             // The note comes from the shared Rust code (it also falls back for older hosts).
             if !note.isEmpty { showToast(note, duration: min(max(Double(note.count) * 0.15, 3.5), 10.0)) }
         case let .notice(text):
@@ -404,7 +397,7 @@ final class SessionViewModel: ObservableObject {
             tries: 3,
             screen: ViewerSession.localScreen,
             viewport: vp,
-            detachCurrent: { [weak self] in self?.detachCurrentSession() },
+            detachCurrent: { [weak self] in self?.detachCurrentSession(comingBack: true) },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] _ in
                 guard let self else { return }
@@ -540,7 +533,7 @@ final class SessionViewModel: ObservableObject {
         reconnectCoordinator.reconnect(
             to: newParams,
             viewport: vp,
-            detachCurrent: { [weak self] in self?.detachCurrentSession() },
+            detachCurrent: { [weak self] in self?.detachCurrentSession(comingBack: true) },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] newInfo in
                 guard let self else { return }

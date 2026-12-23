@@ -333,6 +333,7 @@ enum MobileBridge {
             takeString(uulan_net_super_screen_pick(h, UInt32(max(index, 0)))) ?? ""
         }
         ffi.superScreenCurrent = { h in Int(uulan_net_super_screen_current(h)) }
+        ffi.leave = { h in takeString(uulan_net_leave(h)) }
         return ffi
     }
 
