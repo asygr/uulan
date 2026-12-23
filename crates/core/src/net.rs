@@ -67,6 +67,8 @@ pub struct Params {
     pub regions: bool,
     /// Ask for the pointer's shapes in full detail (`regions::CAP_SHARP_POINTER`).
     pub sharp_pointer: bool,
+    /// A reconnect with the host's privacy screen on: it stays as it is (`Closer::coming_back`).
+    pub resume_privacy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -175,11 +177,35 @@ pub enum Event {
 pub struct Closer {
     stop: Arc<AtomicBool>,
     tcp: TcpStream,
+    tcp_tx: Sender<Vec<u8>>,
+    coming_back: bool,
+}
+
+impl Closer {
+    /// Closes it to connect again right away: until then the host leaves the privacy screen as it is.
+    pub fn coming_back(mut self) {
+        self.coming_back = true;
+    }
 }
 
 impl Drop for Closer {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+        if self.coming_back {
+            let _ = self.tcp_tx.send(frame_msg(T_BYE, &[BYE_COMING_BACK]));
+            let _ = self.tcp_tx.send(Vec::new()); // the end
+            // Closed for good a little later: at once, what the host still sends would reset the
+            // connection, and that can overtake the last message.
+            if let Ok(tcp) = self.tcp.try_clone() {
+                let late = move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = tcp.shutdown(std::net::Shutdown::Both);
+                };
+                if std::thread::Builder::new().name("tcp-close".into()).spawn(late).is_ok() {
+                    return;
+                }
+            }
+        }
         let _ = self.tcp.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -891,7 +917,9 @@ const HELLO_ACK_TIMEOUT: &str = "等了 15 秒被控端还没有回应：对方�
 const HELLO_ACK_CLOSED: &str = "被控端没有回应就断开了连接：对方的 uulan 可能太旧，请两边都更新到最新版后再试";
 
 /// The Hello message. After the password, optional and in this order (older hosts stop reading
-/// early): the window's video area (0×0 = none), then the screen it is shown on.
+/// early): the window's video area (0×0 = none), then the screen it is shown on, then `stream_trailer`
+/// (the HelloAck then ends with what was granted). One that is there needs those before it, zeros if
+/// need be.
 fn hello(p: &Params) -> Vec<u8> {
     let pw = p.password.as_bytes();
     let flags = if p.cursor_in_video { F_CURSOR_IN_VIDEO } else { 0 }
@@ -917,26 +945,32 @@ fn hello(p: &Params) -> Vec<u8> {
         .bytes(pw);
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    let stream = p.regions || p.sharp_pointer;
-    if viewport.is_some() || screen.is_some() || stream {
+    let stream = stream_trailer(p);
+    if viewport.is_some() || screen.is_some() || stream != 0 {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    if screen.is_some() || stream {
+    if screen.is_some() || stream != 0 {
         let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
         w.u16(sw).u16(sh).u16(scale);
     }
-    // The stream trailer: the HelloAck then ends with what was granted.
-    if stream {
-        use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_H264_TOO, CAP_REGIONS, CAP_SHARP_POINTER, CAP_TIERS};
-        let regions = CAP_REGIONS
-            | CAP_TIERS
-            | CAP_DUAL_ATLAS
-            | if p.chroma_444 { CAP_444 } else { 0 }
-            | if p.hevc && p.prefer_hevc { CAP_H264_TOO } else { 0 };
-        w.u32(if p.regions { regions } else { 0 } | if p.sharp_pointer { CAP_SHARP_POINTER } else { 0 });
+    if stream != 0 {
+        w.u32(stream);
     }
     w.0
+}
+
+/// What the viewer takes of the stream and the pointer, and HELLO_RESUME_PRIVACY.
+fn stream_trailer(p: &Params) -> u32 {
+    use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_H264_TOO, CAP_REGIONS, CAP_SHARP_POINTER, CAP_TIERS};
+    let regions = CAP_REGIONS
+        | CAP_TIERS
+        | CAP_DUAL_ATLAS
+        | if p.chroma_444 { CAP_444 } else { 0 }
+        | if p.hevc && p.prefer_hevc { CAP_H264_TOO } else { 0 };
+    (if p.regions { regions } else { 0 })
+        | if p.resume_privacy { HELLO_RESUME_PRIVACY } else { 0 }
+        | if p.sharp_pointer { CAP_SHARP_POINTER } else { 0 }
 }
 
 /// A stream by its parts, in logs and test reports: "HEVC 4:4:4 regions".
@@ -996,7 +1030,7 @@ impl SessionInfo {
             info.host_name = r.str8()?;
             info.host_os = r.u8().unwrap_or(OS_MAC);
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
-            let stream = if p.regions || p.sharp_pointer { r.u32().unwrap_or(0) } else { 0 };
+            let stream = if stream_trailer(p) != 0 { r.u32().unwrap_or(0) } else { 0 };
             info.host_id = r.str8().unwrap_or_default();
             use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
             let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
@@ -1094,12 +1128,16 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let stats = info.new_stats();
     let audio = Arc::new(AudioQueue::default());
     let stop = Arc::new(AtomicBool::new(false));
-    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()? };
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
+    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()?, tcp_tx: tcp_tx.clone(), coming_back: false };
     {
         let mut w = tcp.try_clone()?;
         std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
             while let Ok(msg) = tcp_rx.recv() {
+                if msg.is_empty() {
+                    let _ = w.shutdown(std::net::Shutdown::Write);
+                    break;
+                }
                 let t0 = Instant::now();
                 if w.write_all(&msg).is_err() {
                     // Wake tcp-rx immediately instead of leaving it blocked on silent link loss.
@@ -2455,6 +2493,7 @@ mod tests {
             screen: None,
             regions: false,
             sharp_pointer: false,
+            resume_privacy: false,
         }
     }
 
@@ -2478,7 +2517,7 @@ mod tests {
         assert!(tail(&p).is_empty());
         p.screen = None;
         p.sharp_pointer = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 2048, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 1 << 14, 0]);
         p.sharp_pointer = false;
         p.regions = true;
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
@@ -2489,6 +2528,11 @@ mod tests {
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
         p.prefer_hevc = true;
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024, 0]);
+        // Back for its privacy screen, whatever it takes of the stream.
+        p.resume_privacy = true;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | 2048, 0]);
+        p.regions = false;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 2048, 0]);
     }
 
     #[test]

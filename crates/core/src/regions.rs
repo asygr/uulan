@@ -20,6 +20,9 @@
 //! lower, the chroma plane a byte of Cb per pixel), or plain 4:2:0. Whole pictures are 4:2:0. What went
 //! without its full chroma is sent again with it like any other blurred block (the host's refinement).
 //!
+//! Every picture sent is BT.709 in studio range, of sRGB values. macOS captures 4:4:4 in BT.601 only:
+//! [`put`] converts it on the way ([`BiPlanar::bt601`]).
+//!
 //! Wire format of a region packet (a video frame with `VIDEO_F_REGION`), little endian:
 //! `"UHR2"`, base frame id u32, canvas w u16, h u16, moves u16, copies u16, route u8,
 //! flags u8 (bit 0: the atlas picture is an IDR, bits 1-3: atlas tier 1..=7, bit 4: the atlas or
@@ -49,7 +52,7 @@ pub const CAP_444: u32 = 1 << 9;
 pub const CAP_H264_TOO: u32 = 1 << 10;
 /// In the Hello only, and without the others too: the viewer shows the picture larger than it is
 /// sent (a phone) and wants the pointer's shapes in full detail (`net::Event::CursorShape`).
-pub const CAP_SHARP_POINTER: u32 = 1 << 11;
+pub const CAP_SHARP_POINTER: u32 = 1 << 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -493,6 +496,7 @@ impl Noise {
 #[derive(Clone, Copy)]
 pub struct BiPlanar<'a> {
     chroma_444: bool,
+    bt601: bool,
     y: &'a [u8],
     uv: &'a [u8],
     ys: usize,
@@ -521,6 +525,7 @@ impl<'a> BiPlanar<'a> {
         }
         Some(Self {
             chroma_444,
+            bt601: false,
             y,
             uv,
             ys,
@@ -528,6 +533,12 @@ impl<'a> BiPlanar<'a> {
             width,
             height,
         })
+    }
+
+    /// Whether this 4:4:4 picture was made with BT.601's matrix, not BT.709's as every picture sent
+    /// (and any other captured) is. Pictures are compared as they are, and converted when packed.
+    pub fn bt601(self, yes: bool) -> Self {
+        Self { bt601: yes && self.chroma_444, ..self }
     }
 
     /// The bytes of a row of the chroma plane, and its rows.
@@ -1615,22 +1626,46 @@ pub struct Planes<'a> {
     pub uvs: usize,
 }
 
-/// The pixels `m.dst` of `image` at (`m.src_x`, `m.src_y`) of the picture `out`: as 4:2:0, or with full
-/// chroma if `cr` is where the Cr half of the luma plane starts (a row). The only place where the
-/// two formats differ for the host.
+/// A pixel's luma from BT.601 to BT.709, both in studio range. In 16 bits: the compiler does many
+/// pixels at once. At most 1 off the exact value, as [`chroma_709`]; greys stay what they are.
+#[inline(always)]
+fn luma_709(y: u8, cb: u8, cr: u8) -> u8 {
+    let (cb, cr) = (cb as i16 - 128, cr as i16 - 128);
+    (y as i16 - ((59 * cb + 106 * cr + 256) >> 9)).clamp(0, 255) as u8
+}
+
+/// Its Cb and Cr.
+#[inline(always)]
+fn chroma_709(cb: u8, cr: u8) -> (u8, u8) {
+    let (b, r) = (cb as i16 - 128, cr as i16 - 128);
+    let more = |v: u8, by: i16| (v as i16 + ((by + 512) >> 10)).clamp(0, 255) as u8;
+    (more(cb, 19 * b + 117 * r), more(cr, 77 * b + 26 * r))
+}
+
+/// The pixels `m.dst` of `image` at (`m.src_x`, `m.src_y`) of the picture `out`, in BT.709: as 4:2:0, or
+/// with full chroma if `cr` is where the Cr half of the luma plane starts (a row). The only place where
+/// the two formats differ for the host.
 fn put(image: BiPlanar, m: &Move, out: &mut Planes, cr: Option<usize>) {
     let (w, h) = (m.dst.w as usize, m.dst.h as usize);
     let (x, y) = (m.dst.x as usize, m.dst.y as usize);
     let (to_x, to_y) = (m.src_x as usize, m.src_y as usize);
-    for row in 0..h {
-        let to = (to_y + row) * out.ys + to_x;
-        out.y[to..to + w].copy_from_slice(&image.y[(y + row) * image.ys + x..][..w]);
-    }
     let (bytes, rows) = BiPlanar::chroma_size(w, h, image.chroma_444);
     let chroma = |row: usize| {
         let (x, y) = BiPlanar::chroma_size(x, y, image.chroma_444);
         &image.uv[(y + row) * image.uvs + x..][..bytes]
     };
+    let colour = |cb: u8, cr: u8| if image.bt601 { chroma_709(cb, cr) } else { (cb, cr) };
+    for row in 0..h {
+        let to = &mut out.y[(to_y + row) * out.ys + to_x..][..w];
+        let from = &image.y[(y + row) * image.ys + x..][..w];
+        if image.bt601 {
+            for ((to, y), pair) in to.iter_mut().zip(from).zip(chroma(row).chunks_exact(2)) {
+                *to = luma_709(*y, pair[0], pair[1]);
+            }
+        } else {
+            to.copy_from_slice(from);
+        }
+    }
     match cr {
         Some(cr) => {
             for row in 0..rows {
@@ -1639,7 +1674,7 @@ fn put(image: BiPlanar, m: &Move, out: &mut Planes, cr: Option<usize>) {
                     &mut out.y[(cr + to_y + row) * out.ys + to_x..][..w],
                 );
                 for ((pair, cb), cr) in chroma(row).chunks_exact(2).zip(cb).zip(cr) {
-                    (*cb, *cr) = (pair[0], pair[1]);
+                    (*cb, *cr) = colour(pair[0], pair[1]);
                 }
             }
         }
@@ -1653,7 +1688,7 @@ fn put(image: BiPlanar, m: &Move, out: &mut Planes, cr: Option<usize>) {
                 let (a, b) = (chroma(2 * row), chroma(2 * row + 1));
                 for ((to, a), b) in to.chunks_exact_mut(2).zip(a.chunks_exact(4)).zip(b.chunks_exact(4)) {
                     let mean = |i: usize| ((a[i] as u16 + a[i + 2] as u16 + b[i] as u16 + b[i + 2] as u16 + 2) / 4) as u8;
-                    (to[0], to[1]) = (mean(0), mean(1));
+                    (to[0], to[1]) = colour(mean(0), mean(1));
                 }
             }
         }
@@ -1692,7 +1727,7 @@ pub fn pack(plan: &Plan, image: BiPlanar, mut out: Planes) -> Option<()> {
     scatter(plan, image, size, &mut out)
 }
 
-/// The whole of a 4:4:4 picture as 4:2:0, for the full-size encoder.
+/// The whole of a 4:4:4 picture as 4:2:0 (in BT.709), for the full-size encoder.
 pub fn halve(image: BiPlanar, out: Planes) -> Option<()> {
     let (w, h) = (image.width, image.height);
     if out.y.len() < span(w, h, out.ys)? || out.uv.len() < span(w, h / 2, out.uvs)? {

@@ -199,8 +199,8 @@ impl Privacy {
         (self.asked, "正在切换到超级屏（要几秒）…")
     }
 
-    /// The mode to ask for again after an in-place reconnect (the host turns it off at every
-    /// session end), if any.
+    /// The mode to ask for again after an in-place reconnect, if any. (A host that leaves it on
+    /// meanwhile, `net::Params::resume_privacy`, changes nothing then.)
     pub fn reapply(&self) -> Option<u8> {
         use crate::proto::*;
         match self.state {
@@ -505,6 +505,7 @@ mod tests {
             screen: None,
             regions: false,
             sharp_pointer: false,
+            resume_privacy: false,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();

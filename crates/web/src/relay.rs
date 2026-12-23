@@ -4,7 +4,7 @@
 use crate::cert::{Certs, QUIC_RENEWAL};
 use crate::http::{on_site, same_origin};
 use anyhow::{bail, ensure, Context, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::json;
 use std::any::Any;
 use std::cell::RefCell;
@@ -20,9 +20,12 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use uulan_core::discovery;
+use uulan_core::net::frame_msg;
+use uulan_core::proto::{BYE_COMING_BACK, T_BYE};
 use uulan_core::tunnel::{next_packet, push_packet, Joiner, Splitter, STREAM_CONTROL, STREAM_FILES, STREAM_PACKETS};
 use uulan_host_core::{log, Server, Tunnel};
 use wtransport::endpoint::endpoint_side;
+use wtransport::error::ConnectionError;
 use wtransport::quinn::congestion::{Controller, ControllerFactory};
 use wtransport::quinn::TransportConfig;
 use wtransport::{Endpoint, Identity, ServerConfig};
@@ -32,6 +35,8 @@ const UDP_BUFFER: usize = 4 << 20;
 /// What one WebSocket message may carry of the packets that are waiting.
 const BATCH: usize = 48 * 1024;
 const CONNECT: Duration = Duration::from_secs(5);
+/// The host may take this long to close a connection that a page has closed.
+const GOODBYE: Duration = Duration::from_millis(500);
 
 /// The host a page wants.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,13 +236,23 @@ impl Relay {
 
         let mut streams = Tasks::default();
         loop {
-            let (tx, mut rx) = c.accept_bi().await?;
-            let (me, way, udp) = (self.clone(), way.clone(), udp.clone());
+            let (tx, mut rx) = match c.accept_bi().await {
+                Ok(s) => s,
+                Err(e) => {
+                    // Time for `both_ways` to tell the host.
+                    if matches!(e, ConnectionError::TimedOut) {
+                        tokio::time::sleep(GOODBYE).await;
+                    }
+                    return Err(e.into());
+                }
+            };
+            let (me, way, udp, c) = (self.clone(), way.clone(), udp.clone(), c.clone());
             streams.spawn(async move {
                 match rx.read_u8().await? {
-                    STREAM_CONTROL | STREAM_FILES => {
+                    kind @ (STREAM_CONTROL | STREAM_FILES) => {
                         let (tcp, _tunnel) = me.connect(&way, viewer).await?;
-                        both_ways(tcp, rx, tx).await
+                        let lost = || kind == STREAM_CONTROL && matches!(c.closed().now_or_never(), Some(ConnectionError::TimedOut));
+                        both_ways(tcp, rx, tx, lost).await
                     }
                     STREAM_PACKETS => {
                         let mut waiting = Vec::new();
@@ -377,24 +392,34 @@ fn room_to_receive(s: &socket2::Socket) {
     let _ = [UDP_BUFFER, UDP_BUFFER / 2, UDP_BUFFER / 4].iter().any(|&size| s.set_recv_buffer_size(size).is_ok());
 }
 
-/// Until either side closes: then the other is closed too.
-async fn both_ways(tcp: TcpStream, mut rx: impl AsyncRead + Unpin, mut tx: impl AsyncWrite + Unpin) -> Result<()> {
+/// Until either side closes: then the other is closed too. `lost`: whether the page did not close
+/// its end, but went silent (a phone out of the Wi-Fi's reach). It will try again: the host is told,
+/// as a viewer's own connection shows it, and leaves the privacy screen on for a while.
+async fn both_ways(tcp: TcpStream, mut rx: impl AsyncRead + Unpin, mut tx: impl AsyncWrite + Unpin, lost: impl Fn() -> bool) -> Result<()> {
     let (mut from, mut to) = tcp.into_split();
     let up = async {
-        let r = copy(&mut rx, &mut to).await;
+        let mut at = Messages::default();
+        let r = copy(&mut rx, &mut to, |b| at.pass(b)).await;
+        if r.is_err() && at.between() && lost() {
+            let _ = to.write_all(&frame_msg(T_BYE, &[BYE_COMING_BACK])).await;
+        }
         // The host sees the end of it now, not once the last bytes to the page are gone.
         let _ = to.shutdown().await;
         r
     };
     let down = async {
-        let r = copy(&mut from, &mut tx).await;
+        let r = copy(&mut from, &mut tx, |_| {}).await;
         let _ = tx.shutdown().await;
         r
     };
-    tokio::select! { r = up => r, r = down => r }
+    let r = tokio::select! { r = up => r, r = down => return r };
+    // The host closes it next. Before that, what it still sends would reset the connection, which
+    // can overtake the page's last message.
+    let _ = tokio::time::timeout(GOODBYE, copy(&mut from, &mut tokio::io::sink(), |_| {})).await;
+    r
 }
 
-async fn copy(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+async fn copy(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), mut look: impl FnMut(&[u8])) -> Result<()> {
     let mut buf = vec![0; 64 * 1024];
     loop {
         let n = from.read(&mut buf).await?;
@@ -402,6 +427,40 @@ async fn copy(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + U
             return Ok(());
         }
         to.write_all(&buf[..n]).await?;
+        look(&buf[..n]);
+    }
+}
+
+/// Where the messages end in a control connection's bytes (u32 length, then that many).
+#[derive(Default)]
+struct Messages {
+    /// Of a length, what is there of it.
+    head: Vec<u8>,
+    /// Of a message, what is still to come.
+    left: usize,
+}
+
+impl Messages {
+    fn pass(&mut self, mut b: &[u8]) {
+        while !b.is_empty() {
+            if self.left > 0 {
+                let n = self.left.min(b.len());
+                self.left -= n;
+                b = &b[n..];
+                continue;
+            }
+            let n = (4 - self.head.len()).min(b.len());
+            self.head.extend_from_slice(&b[..n]);
+            b = &b[n..];
+            if let Ok(len) = <[u8; 4]>::try_from(&self.head[..]) {
+                self.left = u32::from_le_bytes(len) as usize;
+                self.head.clear();
+            }
+        }
+    }
+
+    fn between(&self) -> bool {
+        self.left == 0 && self.head.is_empty()
     }
 }
 
@@ -491,6 +550,20 @@ impl Controller for HostPaced {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_messages_end() {
+        let all = [frame_msg(3, &[1, 2, 3]), frame_msg(9, &[]), frame_msg(4, &[0; 300])].concat();
+        let ends = [0, 8, 13, all.len()];
+        for size in [1, 3, 7, all.len()] {
+            let (mut m, mut at) = (Messages::default(), 0);
+            for b in all.chunks(size) {
+                m.pass(b);
+                at += b.len();
+                assert_eq!(m.between(), ends.contains(&at), "at {at}, {size} at a time");
+            }
+        }
+    }
 
     #[test]
     fn targets() {

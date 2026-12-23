@@ -373,6 +373,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
     let port = int("port", DEFAULT_PORT as u64) as u16;
     let (vw, vh) = (int("viewport_w", 0) as u16, int("viewport_h", 0) as u16);
     let (hevc, regions) = (flag("hevc"), flag("regions"));
+    let privacy = resumed(&v);
     let p = Params {
         width: int("width", 0) as u16,
         height: int("height", 0) as u16,
@@ -395,19 +396,23 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         // Region updates: a viewer that composes them (the Mac one; they need no 4:4:4 decoder).
         regions,
         sharp_pointer: false,
+        resume_privacy: privacy.reapply().is_some(),
     };
     let mut c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     // 4:4:4 granted without region updates (a Windows host, or one that couldn't make them) on a
     // viewer that can't decode it: once more in 4:2:0, as the Windows viewer does.
     if c.info.chroma_444 && !c.info.regions && p.regions && !flag("decodes_444") {
         log("viewer: 4:4:4 granted without region updates, can't decode it here: again in 4:2:0");
-        drop(c);
+        c.closer.coming_back();
         c = net::connect(&host, port, &Params { chroma_444: false, ..p }).map_err(|e| format!("{e:#}"))?;
     }
     #[cfg(unix)]
     let tcp_fd = c.tcp_fd();
     #[cfg(not(unix))]
     let tcp_fd = -1;
+    if let Some(mode) = privacy.reapply() {
+        c.input.privacy(mode, privacy.screen); // an older host turned it off with the old session
+    }
     Ok(Box::new(NetSession {
         info: c.info,
         tcp_fd,
@@ -418,8 +423,17 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         rx: Mutex::new(Some((c.frame_sink, c.events))),
         totals: Mutex::new(Totals::default()),
         event_tx: Arc::new(Mutex::new(None)),
-        privacy: Arc::default(),
+        privacy: Arc::new(Mutex::new(privacy)),
     }))
+}
+
+/// `resume` in the parameters: what `net_leave_impl` left of the connection before.
+fn resumed(params: &Value) -> uulan_core::session::Privacy {
+    let left: Value = params["resume"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    let mut privacy = uulan_core::session::Privacy::default();
+    privacy.state = left["privacy"].as_u64().unwrap_or(0) as u8;
+    privacy.screen = serde_json::from_value(left["screen"].clone()).ok();
+    privacy
 }
 
 #[no_mangle]
@@ -624,6 +638,23 @@ pub unsafe extern "C" fn uulan_net_close(h: *const NetSession) {
     if !h.is_null() {
         net_close_impl(&*h);
     }
+}
+
+pub(crate) fn net_leave_impl(s: &NetSession) -> String {
+    let privacy = *s.privacy.lock().unwrap();
+    if let Some(c) = s.closer.lock().unwrap().take() {
+        c.coming_back();
+    }
+    net_close_impl(s);
+    privacy.reapply().map_or(Value::Null, |_| json!({ "privacy": privacy.state, "screen": privacy.screen })).to_string()
+}
+
+/// Ends the session like uulan_net_close, to connect again right away: the host's privacy screen
+/// stays as it is meanwhile. Returns `resume` for that connection's parameters (free with
+/// uulan_free_string).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_leave(h: *const NetSession) -> *mut c_char {
+    c_string(&if h.is_null() { String::new() } else { net_leave_impl(&*h) })
 }
 
 #[no_mangle]

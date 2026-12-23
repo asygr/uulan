@@ -76,6 +76,8 @@ public struct ViewerParams: Equatable, Sendable {
     /// Ask for region updates (composed here: ViewerRegions.swift; they bring 4:4:4 without a
     /// 4:4:4 decoder).
     public var regions: Bool
+    /// An in-place reconnect goes on with this of the connection before (`ViewerSession.leave`).
+    public var resume: String?
 
     public init(
         host: String,
@@ -241,6 +243,8 @@ public struct UulanViewerFFI {
     public var info: (_ handle: OpaquePointer) -> String?
     public var start: (_ handle: OpaquePointer, _ ctx: UnsafeMutableRawPointer, _ onFrame: @escaping FrameCallback, _ onEvent: @escaping EventCallback, _ onRelease: @escaping ReleaseCallback) -> Void
     public var close: (_ handle: OpaquePointer) -> Void
+    /// Closes it to connect again right away: `ViewerParams.resume` for that.
+    public var leave: (_ handle: OpaquePointer) -> String? = { _ in nil }
     public var freeHandle: (_ handle: OpaquePointer) -> Void
 
     public var key: (_ handle: OpaquePointer, _ scancode: UInt16, _ down: Bool) -> Void
@@ -444,6 +448,7 @@ public struct UulanViewerFFI {
             takeCString(uulan_net_super_screen_pick(h, UInt32(max(index, 0)))) ?? ""
         }
         ffi.superScreenCurrent = { h in Int(uulan_net_super_screen_current(h)) }
+        ffi.leave = { h in takeCString(uulan_net_leave(h)) }
         return ffi
     }()
     #endif
@@ -596,6 +601,7 @@ public final class ViewerSession {
             req["screen_h"] = sc.height
             req["screen_scale"] = max(100, sc.scale)
         }
+        if let r = p.resume { req["resume"] = r }
         guard let data = try? JSONSerialization.data(withJSONObject: req),
               let json = String(data: data, encoding: .utf8) else { throw ViewerError("参数无效") }
         let handle: OpaquePointer
@@ -673,15 +679,27 @@ public final class ViewerSession {
 
     /// Ends the session: the host sees the TCP connection close at once. No `.closed` event follows.
     public func close() {
+        guard stop() else { return }
+        ffi.close(h)
+    }
+
+    /// The same, to connect again right away: the host's privacy screen stays as it is meanwhile.
+    /// Returns `ViewerParams.resume` for that. (Also after `.closed`.)
+    public func leave() -> String? {
+        _ = stop()
+        return ffi.leave(h)
+    }
+
+    /// False: it had ended already.
+    private func stop() -> Bool {
         lock.lock()
         let was = stopped
         stopped = true
         let hold = sessionHold
         sessionHold = nil
         lock.unlock()
-        guard !was else { return }
         hold?()
-        ffi.close(h)
+        return !was
     }
 
     fileprivate func deliver(_ ev: ViewerEvent, closeRawFlags: UInt32 = 0) {

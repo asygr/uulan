@@ -749,12 +749,14 @@ final class RegionEncoder: FrameEncoder {
     }
 
     private static func planes(_ pb: CVPixelBuffer) -> UulanBiPlanar {
-        UulanBiPlanar(
+        let full = CVPixelBufferGetPixelFormatType(pb) == yuv444
+        return UulanBiPlanar(
             y: CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt8.self),
             y_stride: CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
             uv: CVPixelBufferGetBaseAddressOfPlane(pb, 1)?.assumingMemoryBound(to: UInt8.self),
             uv_stride: CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-            chroma_444: CVPixelBufferGetPixelFormatType(pb) == yuv444)
+            chroma_444: full,
+            bt601: full)   // (ScreenCapture.matrix)
     }
 
     // MARK: atlases

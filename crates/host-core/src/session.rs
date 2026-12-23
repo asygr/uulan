@@ -5,6 +5,7 @@
 
 use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceController};
 use crate::hello::{self, Hello, HelloAck, HelloError};
+use crate::inject::InputQueue;
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
@@ -85,7 +86,8 @@ pub struct SessionLink {
     sharp_pointer: AtomicBool,
     pointer_display_w: AtomicU32,
     secure_desktop: AtomicBool,
-    fail: Mutex<Option<String>>,
+    /// Why the session failed, and whether the viewer reconnects.
+    fail: Mutex<Option<(String, bool)>>,
     ctl: Mutex<Option<Sender<Cmd>>>,
     session: OnceLock<Weak<Session>>,
 }
@@ -187,7 +189,7 @@ impl SessionLink {
     /// `fail`; `retry`: whether the viewer should offer to reconnect (not when the person at the
     /// host stopped the sharing on purpose).
     pub fn fail_with(&self, why: String, for_viewer: String, retry: bool) {
-        *self.fail.lock().unwrap() = Some(why);
+        *self.fail.lock().unwrap() = Some((why, retry));
         if self.hello_sent.load(Relaxed) {
             let mut b = vec![if retry { HOST_ERROR_RETRY } else { 0 }];
             b.extend_from_slice(for_viewer.as_bytes());
@@ -209,6 +211,14 @@ impl SessionLink {
         }
         self.last_keyframe_us.store(0, Relaxed);
         self.request_keyframe();
+    }
+
+    /// The displays may have changed (the capture was cut off, or is back): the engine looks at them
+    /// (`HostSession::look`) now rather than within a second.
+    pub fn displays_changed(&self) {
+        if let Some(p) = self.session.get().and_then(Weak::upgrade).as_ref().and_then(|s| s.privacy.get()) {
+            p.look_now();
+        }
     }
 
     /// The encoder fell back to 4:2:0 (or got 4:4:4) mid-stream.
@@ -271,7 +281,7 @@ pub struct Session {
     /// Files copied here, for the viewer to paste.
     shelf: Arc<Shelf>,
     file_clip_bidir: AtomicBool,
-    input: Mutex<Option<Arc<dyn Input>>>,
+    input: Mutex<Option<Arc<Watched>>>,
     clipboard: Mutex<Option<Arc<dyn Clipboard>>>,
     cursor: Mutex<Option<Box<dyn Cursor>>>,
     audio: Mutex<Option<Box<dyn Service>>>,
@@ -279,6 +289,55 @@ pub struct Session {
     inbox: Mutex<TelemetryInbox>,
     pub(crate) started: AtomicBool,
     pub(crate) stopped: AtomicBool,
+    stage: Mutex<Stage>,
+    /// It has let go of the displays: the next session can have them.
+    pub(crate) over: Arc<Over>,
+}
+
+/// Who lets go of what the platform opened for a session.
+enum Stage {
+    /// `Host::open` is still at it.
+    Opening,
+    /// Stopped meanwhile (true: its viewer is coming back): `run` does once that is done.
+    Overtaken(bool),
+    /// `Session::stop` does.
+    Open,
+}
+
+/// Something others wait for, but not forever.
+#[derive(Default)]
+pub(crate) struct Over(Mutex<OverState>, Condvar);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OverState {
+    #[default]
+    NotYet,
+    Yes,
+    /// Nobody waits for it any more.
+    GivenUp,
+}
+
+impl Over {
+    pub fn set(&self) {
+        let mut s = self.0.lock().unwrap();
+        if *s == OverState::NotYet {
+            *s = OverState::Yes;
+        }
+        self.1.notify_all();
+    }
+
+    /// False: it took too long.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let mut s = self.1.wait_timeout_while(self.0.lock().unwrap(), timeout, |s| *s == OverState::NotYet).unwrap().0;
+        if *s == OverState::NotYet {
+            *s = OverState::GivenUp;
+        }
+        *s == OverState::Yes
+    }
+
+    pub fn given_up(&self) -> bool {
+        *self.0.lock().unwrap() == OverState::GivenUp
+    }
 }
 
 /// Runs its function once both parties are done, on the thread of the second.
@@ -310,10 +369,6 @@ impl Session {
         self.link.token
     }
 
-    pub(crate) fn blocks_display_setup(&self, req: &DisplayRequest) -> bool {
-        self.privacy.get().is_some_and(|p| p.is_dark()) || self.platform.get().is_some_and(|p| p.blocks_display_setup(req))
-    }
-
     fn wait_file_link(&self, timeout: Duration) -> Option<FileLink> {
         let deadline = Instant::now() + timeout;
         let mut g = self.files.lock().unwrap();
@@ -337,7 +392,36 @@ impl Session {
         Arc::new(move |t| weak.upgrade().and_then(|s| s.wait_file_link(t)))
     }
 
-    pub fn stop(&self, why: &str, bye: u8) {
+    /// `Host::open` is done, and `stop` lets go of what it opened from now on. Some: the session was
+    /// stopped meanwhile (true: its viewer is coming back), so the caller does.
+    fn opened(&self) -> Option<bool> {
+        let mut stage = self.stage.lock().unwrap();
+        if let Stage::Overtaken(keep) = *stage {
+            return Some(keep);
+        }
+        *stage = Stage::Open;
+        None
+    }
+
+    /// The displays come back on if they were dark (熄屏) and the cover comes down, or (`keep`) the
+    /// server gets both for the next session; then `then`.
+    fn end_privacy(&self, wait: bool, keep: bool, then: impl FnOnce() + Send + 'static) {
+        let Some(p) = self.privacy.get() else { return then() };
+        let (server, over) = (self.server.upgrade(), self.over.clone());
+        p.end(
+            wait,
+            keep,
+            Box::new(move |left| {
+                if let (Some(left), Some(server)) = (left, server) {
+                    server.hold(left, &over);
+                }
+                then();
+            }),
+        );
+    }
+
+    /// `keep`: the viewer is coming back (or connected again already): its privacy screen stays.
+    pub fn stop(&self, why: &str, bye: u8, keep: bool) {
         if self.stopped.swap(true, Relaxed) {
             return;
         }
@@ -348,25 +432,31 @@ impl Session {
         self.files_cv.notify_all();
         self.shelf.clear();
         self.udp.end_session(self.link.token);
-        if let Some(i) = self.input.lock().unwrap().take() {
-            i.release_all();
+        let input = self.input.lock().unwrap().take();
+        if let Some(i) = input {
+            i.input.end();
         }
-        // The displays come back on here if they were dark (熄屏), and the cover comes down. If
-        // that is still going up on its thread and this thread may not wait for it (a Mac's main
-        // thread: the cover needs it), it comes down there after; the platform's session, which
-        // it needs till then, goes last either way.
-        let platform = self.platform.get().cloned();
-        let may_wait = platform.as_ref().is_none_or(|p| p.may_wait_here());
-        let let_go = Arc::new(AfterBoth::new(move || {
-            if let Some(p) = platform {
-                p.stop();
+        let open = {
+            let mut stage = self.stage.lock().unwrap();
+            let open = matches!(*stage, Stage::Open);
+            if !open {
+                *stage = Stage::Overtaken(keep);
             }
-        }));
-        let privacy_down = let_go.clone();
-        match self.privacy.get() {
-            Some(p) => p.end(may_wait, Box::new(move || privacy_down.done())),
-            None => privacy_down.done(),
-        }
+            open
+        };
+        // If the cover is still going up on its thread and this thread may not wait for it (a Mac's
+        // main thread: the cover needs it), it comes down there after; the platform's session,
+        // which it needs till then, goes last either way.
+        let let_go = self.platform.get().filter(|_| open).cloned().map(|platform| {
+            let (may_wait, over) = (platform.may_wait_here(), self.over.clone());
+            let let_go = Arc::new(AfterBoth::new(move || {
+                platform.stop();
+                over.set();
+            }));
+            let privacy_down = let_go.clone();
+            self.end_privacy(may_wait, keep, move || privacy_down.done());
+            let_go
+        });
         if let Some(f) = self.files.lock().unwrap().take() {
             f.close();
         }
@@ -382,7 +472,9 @@ impl Session {
         if let Some(v) = self.link.video.lock().unwrap().take() {
             v.stop();
         }
-        let_go.done();
+        if let Some(l) = let_go {
+            l.done();
+        }
         let started = self.started.load(Relaxed);
         if bye != 0 && started {
             self.link.send(T_BYE, &[bye]);
@@ -415,10 +507,6 @@ impl Session {
         }
         if let Some(v) = self.link.video.lock().unwrap().take() {
             v.stop();
-        }
-        // Nothing was asked of it yet (and the platform's session is stopped already).
-        if let Some(p) = self.privacy.get() {
-            p.end(true, Box::new(|| {}));
         }
         if let Some(tx) = self.link.ctl.lock().unwrap().take() {
             let _ = tx.send(Cmd::Stop);
@@ -669,9 +757,6 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let fps = hello.fps.clamp(10, server.opts.max_fps);
     let kbps = hello.kbps.clamp(2_000, server.opts.max_kbps);
     let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen };
-    // If the outgoing session has its displays dark, or holds a virtual display of another
-    // size, end it first so this one sees the real displays or can make its own.
-    server.release_before_display_setup(&req);
 
     let mut granted = hello::grant(hello.flags, host.files().is_some());
     let telemetry = granted & F_TELEMETRY != 0;
@@ -697,29 +782,36 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         inbox: Mutex::new(TelemetryInbox::default()),
         started: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
+        stage: Mutex::new(Stage::Opening),
+        over: Arc::default(),
     });
     let _ = link.session.set(Arc::downgrade(&session));
-    server.activate(&session);
+    // The old session ends first: this one may need the displays it has (dark, or a virtual one).
+    let (kept, on) = server.take_over(&session, hello.resume_privacy()).map_or((None, None), |l| (Some(l.kept), Some(l.on)));
 
-    let end = |session: &Arc<Session>, why: &str| {
-        session.stop(why, 0);
+    let end = |session: &Arc<Session>, why: &str, keep: bool| {
+        session.stop(why, 0, keep);
         server.finished(session);
     };
-    let platform: Arc<dyn HostSession> = match host.open(&req, link.clone()) {
+    let platform: Arc<dyn HostSession> = match host.open(&req, link.clone(), kept) {
         Ok(p) => Arc::from(p),
         Err(r) => {
             log(format!("failed to start: {}", r.why));
+            session.over.set();
             refuse(&mut rd, r.status, &r.why);
-            return end(&session, "start failed");
+            return end(&session, "start failed", false);
         }
     };
+    let _ = session.privacy.set(PrivacyCtl::new(platform.privacy(), on, &link));
     let _ = session.platform.set(platform.clone());
-    if session.stopped.load(Relaxed) {
+    if let Some(keep) = session.opened() {
+        session.end_privacy(true, keep, || {});
         platform.stop();
+        session.over.set();
         return refuse(&mut rd, 3, &reason::replaced(who));
     }
     let motion = Arc::new(Motion::default());
-    let input = platform.input().map(|i| Arc::new(Watched { input: i, motion: motion.clone() }) as Arc<dyn Input>);
+    let input = platform.input().map(|i| Arc::new(Watched { input: InputQueue::new(i), motion: motion.clone() }));
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
@@ -781,13 +873,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             } else {
                 refuse(&mut rd, 3, &host.explain(&e, "开始推流时"));
             }
-            return end(&session, "start failed");
+            return end(&session, "start failed", false);
         }
     };
     if session.stopped.load(Relaxed) {
         video.stop();
         refuse(&mut rd, 3, &reason::replaced(who));
-        return end(&session, "replaced while starting");
+        return end(&session, "replaced while starting", false);
     }
     *link.video.lock().unwrap() = Some(video.clone());
     let info = video.info();
@@ -866,7 +958,9 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
 
     // Messages the adapters send (pointer shapes, clipboard) only after HelloAck is on the wire.
-    let _ = session.privacy.set(PrivacyCtl::new(platform.privacy(), &link));
+    if let Some(p) = session.privacy.get() {
+        p.begin(Some(platform.clone()));
+    }
     if !cursor_in_video {
         if let Some(c) = platform.start_cursor() {
             c.set_scale(pointer_scale);
@@ -904,11 +998,21 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         session.stop_late();
     }
 
-    while let Ok((ty, body)) = read_msg(&mut rd) {
-        session.dispatch(ty, &body);
-    }
-    let why = link.fail.lock().unwrap().take().unwrap_or_else(|| "connection closed".into());
-    end(&session, &why);
+    let (why, keep) = loop {
+        match read_msg(&mut rd) {
+            Ok((T_BYE, body)) if body.first() == Some(&BYE_COMING_BACK) => break ("the viewer is connecting again".into(), true),
+            Ok((ty, body)) => session.dispatch(ty, &body),
+            Err(e) => break link.fail.lock().unwrap().take().unwrap_or_else(|| ("connection closed".into(), network_gone(&e))),
+        }
+    };
+    end(&session, &why, keep);
+}
+
+/// The network broke (the viewer tries to come back), rather than that the viewer closed the
+/// connection: a reset is that as well, with something still on the way to it.
+fn network_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(e.kind(), TimedOut | HostUnreachable | NetworkUnreachable | NetworkDown | ConnectionAborted)
 }
 
 /// The 5 s log line's sums.
@@ -1419,11 +1523,11 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
 
 /// The platform's input, watched on the way for drags and scrolls ([`Motion`]).
 struct Watched {
-    input: Arc<dyn Input>,
+    input: InputQueue,
     motion: Arc<Motion>,
 }
 
-impl Input for Watched {
+impl Watched {
     fn key(&self, scancode: u16, down: bool, repeat: bool) {
         self.input.key(scancode, down, repeat);
     }

@@ -321,6 +321,7 @@ impl Settings {
             screen: None,
             regions: self.composes_regions(),
             sharp_pointer: false,
+            resume_privacy: false,
         }
     }
 }

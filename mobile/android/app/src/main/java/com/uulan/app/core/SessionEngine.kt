@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -516,6 +517,7 @@ class SessionEngine private constructor(context: Context) {
         viewportW: Int,
         viewportH: Int,
         cursorInVideoOverride: Boolean? = null,
+        resume: String? = null,
     ): Result<Pair<Long, SessionInfo>> = runCatching {
         val hevc444Avail = hevc444Supported()
         val effectiveSettings = sanitizeSettings(settings, hevc444Avail, hevcAvailable)
@@ -556,6 +558,7 @@ class SessionEngine private constructor(context: Context) {
                 put("screen_h", h)
                 put("screen_scale", scale)
             }
+            resume?.let { put("resume", it) }
         }
         val handle = UulanNative.netConnect(merged.toString())
         val infoRaw = UulanNative.netInfo(handle)
@@ -863,11 +866,6 @@ class SessionEngine private constructor(context: Context) {
             return
         }
         lastAutoReconnectAtMs = now
-        val privacyMode = when {
-            current.privacyOn -> UulanNative.PRIVACY_MODE_COVER
-            current.displaysOff -> UulanNative.PRIVACY_MODE_DISPLAYS_OFF
-            else -> UulanNative.PRIVACY_MODE_OFF
-        }
         val rcEpoch = ++reconnectEpoch
         _state.update { s ->
             val sess = s.session ?: return@update s
@@ -876,7 +874,7 @@ class SessionEngine private constructor(context: Context) {
 
         scope.launch {
             intentionalClose = true
-            teardownMediaAndNet()
+            val resume = teardownMediaAndNet(comingBack = true)
             if (reconnectEpoch != rcEpoch) return@launch
             val hevcAvail = _state.value.codecSummary?.hevcAvailable ?: DeviceCodecs.hasHardwareHevc()
             var lastErr = "连接失败"
@@ -895,6 +893,7 @@ class SessionEngine private constructor(context: Context) {
                     viewportW = viewportWidth,
                     viewportH = viewportHeight,
                     cursorInVideoOverride = current.settings.cursorInVideo || current.gameMode,
+                    resume = resume,
                 )
                 val pair = res.getOrNull()
                 if (pair != null) {
@@ -917,9 +916,6 @@ class SessionEngine private constructor(context: Context) {
                         combos = combos,
                         gameMode = current.gameMode,
                     )
-                    if (privacyMode != UulanNative.PRIVACY_MODE_OFF) {
-                        UulanNative.netPrivacyMode(newHandle, privacyMode)
-                    }
                     showNotice("已重新连接")
                     return@launch
                 }
@@ -962,11 +958,6 @@ class SessionEngine private constructor(context: Context) {
         val targetSettings = sanitizeSettings(newSettings ?: prevSettings)
         val targetDisplayId = newDisplayId ?: prevDisplayId
         val targetGameMode = newGameMode ?: prevGameMode
-        val privacyMode = when {
-            current.privacyOn -> UulanNative.PRIVACY_MODE_COVER
-            current.displaysOff -> UulanNative.PRIVACY_MODE_DISPLAYS_OFF
-            else -> UulanNative.PRIVACY_MODE_OFF
-        }
         val rcEpoch = ++reconnectEpoch
 
         _state.update { s ->
@@ -976,7 +967,7 @@ class SessionEngine private constructor(context: Context) {
 
         scope.launch {
             intentionalClose = true
-            teardownMediaAndNet()
+            val resume = teardownMediaAndNet(comingBack = true)
             if (reconnectEpoch != rcEpoch) return@launch
             val hevcAvail = _state.value.codecSummary?.hevcAvailable ?: DeviceCodecs.hasHardwareHevc()
             val res = openConnection(
@@ -991,6 +982,7 @@ class SessionEngine private constructor(context: Context) {
                 viewportW = viewportWidth,
                 viewportH = viewportHeight,
                 cursorInVideoOverride = targetSettings.cursorInVideo || targetGameMode,
+                resume = resume,
             )
             res.fold(
                 onSuccess = { (newHandle, newInfo) ->
@@ -1022,9 +1014,6 @@ class SessionEngine private constructor(context: Context) {
                         combos = combos,
                         gameMode = targetGameMode,
                     )
-                    if (privacyMode != UulanNative.PRIVACY_MODE_OFF) {
-                        UulanNative.netPrivacyMode(newHandle, privacyMode)
-                    }
                     showNotice(doneNotice)
                 },
                 onFailure = {
@@ -1042,6 +1031,7 @@ class SessionEngine private constructor(context: Context) {
                         viewportW = viewportWidth,
                         viewportH = viewportHeight,
                         cursorInVideoOverride = prevSettings.cursorInVideo || prevGameMode,
+                        resume = resume,
                     )
                     rollback.fold(
                         onSuccess = { (rbHandle, rbInfo) ->
@@ -1063,7 +1053,6 @@ class SessionEngine private constructor(context: Context) {
                                 combos = combos,
                                 gameMode = prevGameMode,
                             )
-                            if (privacyMode != UulanNative.PRIVACY_MODE_OFF) UulanNative.netPrivacyMode(rbHandle, privacyMode)
                             showNotice("新设置无法生效，已恢复原设置")
                         },
                         onFailure = { err ->
@@ -1097,7 +1086,9 @@ class SessionEngine private constructor(context: Context) {
         }
     }
 
-    private fun teardownMediaAndNet() {
+    /** [comingBack]: for a reconnect, which goes on with what this returns (UulanNative.netLeave). */
+    private fun teardownMediaAndNet(comingBack: Boolean = false): String? {
+        var resume: String? = null
         statsJob?.cancel()
         statsJob = null
         val h = handleRef.getAndSet(0L)
@@ -1112,10 +1103,12 @@ class SessionEngine private constructor(context: Context) {
             runCatching { UulanNative.viewerFileClose(vid) }
         }
         if (h != 0L) {
+            if (comingBack) resume = runCatching { UulanNative.netLeave(h) }.getOrNull()
             runCatching { UulanNative.netClose(h) }
             runCatching { UulanNative.netFree(h) }
         }
         cleanStagedSendFiles()
+        return resume
     }
 
     // ---- Foreground / visibility / viewport ----
@@ -1277,7 +1270,10 @@ class SessionEngine private constructor(context: Context) {
     fun setPrivacyImageFromUri(uri: Uri) {
         scope.launch {
             val jpeg = runCatching {
-                val bmp = appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                // As sRGB: a photo is often in Display P3, and a Windows host doesn't look at the
+                // profile that says so.
+                val srgb = BitmapFactory.Options().apply { inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB) }
+                val bmp = appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, srgb) }
                     ?: return@runCatching null
                 val maxSide = 3840
                 val scaled = if (bmp.width > maxSide || bmp.height > maxSide) {

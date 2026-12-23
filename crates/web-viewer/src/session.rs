@@ -236,6 +236,7 @@ impl Web {
         // A phone shows the picture larger than it comes.
         p.sharp_pointer = true;
         p.viewport = self.viewport;
+        p.resume_privacy = self.privacy.reapply().is_some();
         p
     }
 
@@ -243,11 +244,20 @@ impl Web {
         // The host's name stands in for its address: the page doesn't know what it resolves to.
         let host = SocketAddr::from((self.req.addr.parse().unwrap_or(std::net::Ipv4Addr::LOCALHOST), self.req.port));
         self.drop_files();
+        self.coming_back();
         self.page.event(json!({ "event": "connect" }));
         let out = self.page.clone();
         self.link = Some(Carried::new(self.params(), host, Arc::new(move |p| out.packet(p))));
         (self.bye, self.host_error) = (None, None);
         self.phase = Phase::Connecting { why, since: now_us() };
+        self.pump();
+    }
+
+    /// Before a connection is closed to make the next: the host leaves the privacy screen as it is.
+    fn coming_back(&mut self) {
+        if let Some(l) = &self.link {
+            l.coming_back();
+        }
         self.pump();
     }
 
@@ -430,7 +440,7 @@ impl Web {
             l.session().unwrap().input.set_visible(false);
         }
         if let Some(mode) = self.privacy.reapply() {
-            // The host turned it off with the old session.
+            // An older host turned it off with the old session.
             l.session().unwrap().input.privacy(mode, self.privacy.screen);
         }
 
@@ -512,6 +522,7 @@ impl Web {
         // At once, then more and more seldom.
         let gone = now.saturating_sub(since);
         let pause = if gone < 100_000 { 0 } else { (gone / 4).clamp(500_000, 5_000_000) };
+        self.coming_back();
         self.hang_up();
         self.page.event(json!({ "event": "reconnecting", "text": why }));
         self.phase = Phase::Waiting { since, until: now + pause };
@@ -1254,6 +1265,7 @@ mod tests {
         let e = page.events();
         assert_eq!(names(&e), ["settings", "ui", "toast", "connect"]);
         assert_eq!(e[0]["settings"]["fps"], 60);
+        assert_eq!(page.sent(), [T_BYE, T_HELLO]);
         w.control(&ack(60));
         assert!(toasts(&page.events())[0].starts_with("已切换：1920×1080 @ 60 fps"));
 
@@ -1267,6 +1279,21 @@ mod tests {
         let e = page.events();
         assert_eq!(names(&e), ["connected", "settings", "ui", "toast"]);
         assert_eq!(toasts(&e), ["新设置无法生效，已恢复原设置"]);
+    }
+
+    #[test]
+    fn the_privacy_screen_stays_over_a_reconnect() {
+        let (page, mut w) = up();
+        assert!(!w.params().resume_privacy);
+        w.control(&frame_msg(T_PRIVACY, &[PRIVACY_ON]));
+        assert!(w.params().resume_privacy);
+        page.sent();
+        w.ask(&json!({ "do": "cmd", "id": Cmd::Fps(60).id() }));
+        assert_eq!(page.sent(), [T_BYE, T_HELLO]);
+        // Back to the old settings: there is no session to say goodbye in, and it still stays.
+        w.control_lost(Lost::Network);
+        assert_eq!(page.sent(), [T_HELLO]);
+        assert!(w.params().resume_privacy);
     }
 
     #[test]

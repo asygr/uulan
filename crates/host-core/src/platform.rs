@@ -13,6 +13,7 @@ use std::time::Duration;
 use uulan_core::files::{Browse, FileLink};
 use uulan_core::proto::{DisplayInfo, ScrollKind};
 
+pub use crate::screens::{Place, Seen};
 pub use crate::session::{FrameOut, SessionLink};
 
 /// What the viewer asked for, as far as choosing and preparing a display goes.
@@ -77,8 +78,10 @@ pub trait Host: Send + Sync + 'static {
         None
     }
     /// Prepares displays for a viewer (wakes monitors, makes a virtual one if there is none) and
-    /// picks one. `link` reaches the viewer for the whole session.
-    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal>;
+    /// picks one. `link` reaches the viewer for the whole session. The session before is over.
+    /// `kept`: what `Privacy::keep` left of it, for this one to go on with as it is (`Privacy::on`);
+    /// what of it is no use any more is put back here.
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal>;
     /// The viewer's words for an error (`when`: e.g. "开始推流时").
     fn explain(&self, e: &anyhow::Error, when: &str) -> String {
         match e.downcast_ref::<ForViewer>().or_else(|| e.chain().find_map(|c| c.downcast_ref::<ForViewer>())) {
@@ -93,10 +96,16 @@ pub trait HostSession: Send + Sync {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// The display streamed: id and name.
     fn display(&self) -> (u32, String);
-    /// A new viewer wants `req`, and this session must end before displays are set up for it
-    /// (its screens are dark, or it holds a virtual display of another size).
-    fn blocks_display_setup(&self, _req: &DisplayRequest) -> bool {
-        false
+    /// Which displays are there and which one the picture comes from: asked about once a second, so
+    /// it must be cheap. None: this platform doesn't follow them.
+    fn look(&self) -> Option<Seen> {
+        None
+    }
+    /// Moves the picture (`SessionLink::video_switched`) and the input there, and returns once the
+    /// stream shows it. `Virtual`: makes one first; the others let it go again. Never called while
+    /// the privacy screen has moved the picture, nor at the same time as any of `Privacy`.
+    fn go_to(&self, _to: Place) -> anyhow::Result<()> {
+        anyhow::bail!("this host stays on one display")
     }
     /// Opens capture + encode. Frames go to `out`.
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>>;
@@ -124,9 +133,14 @@ pub trait HostSession: Send + Sync {
     fn may_wait_here(&self) -> bool {
         true
     }
-    /// The session is over: let go of displays, virtual displays, keep-awake.
+    /// The session is over: let go of displays, virtual displays, keep-awake (not of what
+    /// `Privacy::keep` gave away).
     fn stop(&self);
 }
+
+/// The privacy screen between two sessions of a viewer that connects again: the cover up, the
+/// displays dark, as they are. Dropping it (on any thread) puts everything back.
+pub type Kept = Box<dyn Any + Send>;
 
 /// How to open the video pipeline.
 pub struct VideoSpec {
@@ -276,10 +290,26 @@ pub trait Privacy: Send {
         false
     }
     /// Displays dark. `screen`: 超级屏, the windows on a virtual display that size (OWN_SCREEN: the
-    /// viewer's); the platform moves the stream to it (`SessionLink::video_switched`).
+    /// viewer's); the platform moves the stream to it (`SessionLink::video_switched`). Also while they
+    /// are off, for another `screen`: they don't come on in between. (If that fails, `displays_on`
+    /// follows.)
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()>;
+    /// Looked at about once a second while they are off: one that came on by itself goes off again.
+    /// An error: they can't stay off (the virtual display is gone), and come back on.
+    fn keep_off(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Displays back (and the stream on the display it started on).
     fn displays_on(&mut self);
+    /// The session ends, but its viewer is coming back: gives away what is on for `Host::open` to
+    /// take over. None: it can't stay (then `displays_on` and `uncover` follow).
+    fn keep(&mut self) -> Option<Kept> {
+        None
+    }
+    /// What this session took over (`Host::open`): whether the cover is up, and the displays dark.
+    fn on(&self) -> (bool, bool) {
+        (false, false)
+    }
 }
 
 /// Files and folders on the host, for the file connection.

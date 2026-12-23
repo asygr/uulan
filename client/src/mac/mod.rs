@@ -34,6 +34,7 @@ swift! {
     fn ls_init(selftest: bool);
     fn ls_selftest(seconds: i32) -> i32;
     fn ls_host_probe();
+    fn ls_run_main_loop();
     fn ls_computer_name() -> *mut c_char;
     fn ls_interface_kinds() -> *mut c_char;
     fn ls_hevc_decode_supported() -> bool;
@@ -157,10 +158,6 @@ fn reveal(path: &std::path::Path) {
     let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
 }
 
-extern "C" {
-    fn CFRunLoopRun();
-}
-
 /// `uulan --host`: the host without the main window, until the process is killed.
 pub fn run_host_cli(port: u16, password: &str, web: bool) -> anyhow::Result<()> {
     MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_deref().unwrap_or("no session"))))?;
@@ -168,7 +165,7 @@ pub fn run_host_cli(port: u16, password: &str, web: bool) -> anyhow::Result<()> 
     if let Some(p) = host::set_web(web)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
     }
-    unsafe { CFRunLoopRun() };
+    unsafe { ls_run_main_loop() };
     Ok(())
 }
 
@@ -429,8 +426,8 @@ struct MacSession {
     saved_settings: Settings,
     /// Back to this session's own event loop (file connection results and events).
     tx: mpsc::Sender<Value>,
-    /// The host's privacy screen (re-applied after an in-place reconnect). The answers' notes and
-    /// the fallback for older hosts come from mobile-ffi's own copy.
+    /// The host's privacy screen. The answers' notes, the fallback for older hosts and what an in-place
+    /// reconnect goes on with come from mobile-ffi's own copy.
     privacy: crate::session::Privacy,
     /// Where and with which token the file connection goes (from "connected" / "reconnected").
     file_target: Option<(SocketAddr, u32)>,
@@ -608,10 +605,6 @@ impl MacSession {
         if self.file_clip_bidir {
             self.ensure_file_link();
         }
-        if let Some(mode) = self.privacy.reapply() {
-            self.viewer_cmd(&privacy_cmd(mode, self.privacy.screen)); // the host turned it off with the old session
-        }
-
         self.req.display_id = display_id;
         if let Some(d) = displays.iter().find(|d| d.id == display_id) {
             self.req.native = Some((d.width as u32, d.height as u32));

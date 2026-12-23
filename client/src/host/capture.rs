@@ -180,6 +180,12 @@ impl std::fmt::Display for SecureDesktop {
 
 impl std::error::Error for SecureDesktop {}
 
+/// How long until a capture that isn't there `since` then is tried again: often while the monitors
+/// are changing, four times a second through a lock screen or a game in exclusive fullscreen.
+pub fn retry_after(since: Instant) -> Duration {
+    Duration::from_millis(if since.elapsed() < Duration::from_secs(2) { 60 } else { 250 })
+}
+
 pub struct Capture {
     pub device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -190,6 +196,8 @@ pub struct Capture {
     pub software: bool,
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
+    /// When `dup` went, and when it is asked for again.
+    lost_at: Instant,
     retry_at: Option<Instant>,
     rotation: DXGI_MODE_ROTATION,
     /// Our copy of the newest desktop image (the duplication surface must be released quickly).
@@ -229,7 +237,7 @@ impl Capture {
     pub fn new(d: &Display) -> Result<Capture> {
         unsafe {
             let t0 = Instant::now();
-            let (adapter, output) = displays::open(d)
+            let (adapter, output) = displays::open(&d.device)
                 .ok_or_else(|| super::reason::err(format!("对方电脑的显示器「{}」断开或关掉了，换一块显示器再连", d.name)))?;
             let desc = adapter.GetDesc1()?;
             let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
@@ -258,6 +266,7 @@ impl Capture {
                 output,
                 dup: None,
                 retry_at: None,
+                lost_at: t0,
                 rotation: DXGI_MODE_ROTATION_IDENTITY,
                 src: None,
                 src_format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -330,20 +339,26 @@ impl Capture {
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<u64>> {
         unsafe {
             if self.dup.is_none() {
-                // Lost (mode change, UAC / lock screen, exclusive fullscreen): retry every 250 ms.
+                // Lost (mode change, UAC / lock screen, exclusive fullscreen): tried again until it is back.
                 if self.retry_at.is_some_and(|t| Instant::now() < t) {
                     std::thread::sleep(Duration::from_millis(timeout_ms.min(20) as u64));
                     return Ok(None);
                 }
                 // The system host: the lock screen / UAC prompt is on another desktop.
                 super::desktop::follow();
+                // An output goes on telling what its factory saw when it was made. HDR switched on
+                // during a session is a mode change that ends up here, and it went unnoticed: the
+                // picture stayed overexposed (hdr.rs).
+                if let Some((_, output)) = displays::open(&self.gdi_name) {
+                    self.output = output;
+                }
                 if let Err(e) = self.duplicate() {
                     self.secure_desktop = e.is::<SecureDesktop>();
                     if !self.lost_logged {
                         super::log(format!("capture unavailable, retrying: {e}"));
                         self.lost_logged = true;
                     }
-                    self.retry_at = Some(Instant::now() + Duration::from_millis(250));
+                    self.retry_at = Some(Instant::now() + retry_after(self.lost_at));
                     return Ok(None);
                 }
                 super::log("capture resumed");
@@ -374,6 +389,7 @@ impl Capture {
                 }
                 super::log(format!("capture lost: {e}"));
                 self.dup = None;
+                self.lost_at = Instant::now();
                 self.lost_logged = true;
                 return Ok(None);
             }
@@ -434,6 +450,11 @@ impl Capture {
 
     pub fn has_image(&self) -> bool {
         self.src.is_some()
+    }
+
+    /// No desktop duplication at the moment: `acquire` keeps trying to get it back.
+    pub fn lost(&self) -> bool {
+        self.dup.is_none()
     }
 
     /// Quarter turns clockwise needed to make `src` upright (0 when already upright or GDI snapshot).
@@ -881,5 +902,36 @@ impl Capture {
             }
         }
         Ok(Vp { _en: en, vp, in_size, out_size, format, rotated, input: input.unwrap(), outs, next: 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+    /// As after a mode change: a picture again, from the output as it is now.
+    #[test]
+    #[ignore = "needs a GPU and the desktop of whoever is signed in"]
+    fn gpu_capture_comes_back() -> Result<()> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let monitors = displays::all();
+        assert!(!monitors.is_empty());
+        for d in &monitors {
+            let mut c = Capture::new(d)?;
+            let native = c.native;
+            for _ in 0..3 {
+                let before = c.output.clone();
+                c.dup = None;
+                let t = Instant::now();
+                assert!((0..200).any(|_| matches!(c.acquire(10), Ok(Some(_)))), "no picture of {} any more", d.name);
+                assert!(c.output != before, "{} is still the output of before", d.name);
+                assert_eq!(c.native, native);
+                println!("{} ({}): back after {:.0} ms, HDR {}", d.name, d.device, t.elapsed().as_secs_f64() * 1e3, super::super::hdr::active(&c.output));
+            }
+        }
+        Ok(())
     }
 }

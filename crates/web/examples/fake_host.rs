@@ -61,14 +61,15 @@ impl Host for Fake {
     fn files(&self) -> Option<Arc<dyn Files>> {
         Some(Arc::new(Dir(self.dir.clone())))
     }
-    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
         self.here.lock().unwrap().link = Some(link.clone());
         let display = if req.display_id == 2 { 2 } else { 1 };
-        say(json!({ "open": display }));
+        say(json!({ "open": display, "covered": kept.is_some() }));
         Ok(Box::new(Session {
             host: Fake { dir: self.dir.clone(), video: self.video.clone(), size: self.size, here: self.here.clone() },
             link,
             display,
+            kept: Mutex::new(kept.map(|k| k.downcast().unwrap())),
         }))
     }
 }
@@ -77,6 +78,8 @@ struct Session {
     host: Fake,
     link: Arc<SessionLink>,
     display: u32,
+    /// The cover of the session before.
+    kept: Mutex<Option<Box<Cover>>>,
 }
 
 impl HostSession for Session {
@@ -166,7 +169,7 @@ impl HostSession for Session {
         Some(Arc::new(Print))
     }
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
-        Some(Box::new(Print))
+        Some(Box::new(Covers(self.kept.lock().unwrap().take())))
     }
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
         Ok(self.host.here.lock().unwrap().files.clone())
@@ -255,13 +258,31 @@ impl Clipboard for Print {
     fn stop(&self) {}
 }
 
-impl Privacy for Print {
+/// Up as long as it is there.
+struct Cover;
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        say(json!({ "cover": false }));
+    }
+}
+
+struct Covers(Option<Box<Cover>>);
+
+impl Privacy for Covers {
     fn cover(&mut self, image: Option<Vec<u8>>, _: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
-        say(json!({ "cover": image.map(|i| i.len()) }));
+        say(json!({ "cover": image.map_or(0, |i| i.len()) }));
+        self.0 = Some(Box::new(Cover));
         Ok("fake".into())
     }
     fn uncover(&mut self) {
-        say(json!({ "cover": false }));
+        self.0 = None;
+    }
+    fn keep(&mut self) -> Option<Kept> {
+        Some(self.0.take()?)
+    }
+    fn on(&self) -> (bool, bool) {
+        (self.0.is_some(), false)
     }
     fn set_image(&mut self, image: Option<Vec<u8>>) {
         say(json!({ "cover_image": image.map(|i| i.len()) }));

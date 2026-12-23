@@ -65,7 +65,7 @@ final class DisplayStream {
             "kCGDisplayStreamColorSpace": space,
         ]
         if !usesRGB10 {
-            properties["kCGDisplayStreamYCbCrMatrix"] = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            properties["kCGDisplayStreamYCbCrMatrix"] = ScreenCapture.matrix(of: format)
         }
         let stopped = self.stopped
         let changes = api.dropCount.map { _ in Changes() }

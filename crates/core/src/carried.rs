@@ -53,6 +53,14 @@ impl Carried {
         self.control_rx.try_recv().ok()
     }
 
+    /// Tells the host that the viewer ends this session only to make the next one
+    /// (`Params::resume_privacy`). To be taken with `take_control` before the connection closes.
+    pub fn coming_back(&self) {
+        if self.session.is_some() {
+            let _ = self.control_tx.send(frame_msg(T_BYE, &[BYE_COMING_BACK]));
+        }
+    }
+
     /// Bytes from the control connection, cut anywhere. The first call that returns with
     /// `session()` set is the one the host let the viewer in with. Err: the session can't go on;
     /// for the user.

@@ -387,8 +387,10 @@ private final class SelfTest {
         // Session D: bidirectional virtual file clipboard loopback (C->H and H->C).
         runBidirFileClipTest(hevc: hevc)
 
-        // Session E: HEVC 4:4:4 end-to-end hardware encode & decode loopback.
-        runHevc444Test(hevc: hevc)
+        // Sessions E: whole pictures of each codec, 4:2:0 and 4:4:4 (HEVC only).
+        for (codec, c444) in hevc ? [(true, true), (true, false), (false, false)] : [(false, false)] {
+            runWholePicturesTest(hevc: codec, chroma444: c444)
+        }
 
         // Sessions F: region updates composed as the viewer window does, of each codec, 4:2:0 and 4:4:4.
         for codec in hevc ? [true, false] : [false] {
@@ -400,23 +402,29 @@ private final class SelfTest {
         return finish()
     }
 
-    private func runHevc444Test(hevc: Bool) {
-        guard hevc && hevc444Supported() && EncoderTrial.hevc444 else {
-            note("HEVC 4:4:4：本机硬件不支持 HEVC 4:4:4，跳过")
+    /// How far a colour may come out of the stream from what the screen showed: rounding and the codec.
+    private static let colourLimit = 4.0
+
+    private func runWholePicturesTest(hevc: Bool, chroma444: Bool) {
+        let name = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444)
+        guard !chroma444 || hevc444Supported() && EncoderTrial.hevc444 else {
+            note("\(name)：本机硬件不支持，跳过")
             return
         }
+        let scene = DispatchQueue.main.sync { RegionScene() }
+        defer { DispatchQueue.main.sync { scene.close() } }
         var e: ViewerSession?
         do {
-            e = try ViewerSession.connect(params(hevc: true, chroma444: true))
+            e = try ViewerSession.connect(params(hevc: hevc, chroma444: chroma444))
         } catch {
-            check(false, "HEVC 4:4:4 会话连接", "\(error)")
+            check(false, "\(name) 会话连接", "\(error)")
             return
         }
         guard let se = e else { return }
         let i = se.info
-        check(i.hevc && i.chroma444, "HEVC 4:4:4 协商", "hevc=\(i.hevc) chroma444=\(i.chroma444)")
+        check(i.hevc == hevc && i.chroma444 == chroma444, "\(name) 协商", "hevc=\(i.hevc) chroma444=\(i.chroma444)")
 
-        let pe = Probe(hevc: true, chroma444: true)
+        let pe = Probe(hevc: hevc, chroma444: chroma444)
         pe.attach(se)
         se.start()
         defer {
@@ -427,9 +435,15 @@ private final class SelfTest {
         let decoded = wait(3) { pe.decoder.snapshot().decoded > 0 }
         let snap = pe.decoder.snapshot()
         let fmt444 = snap.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
-        check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && fmt444,
-              "HEVC 4:4:4 硬编硬解出帧",
+        check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && fmt444 == chroma444,
+              "\(name) 硬编硬解出帧",
               "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，4:4:4=\(fmt444)")
+        var off = 255.0
+        let same = wait(3) {
+            if let p = pe.decoder.last() { off = scene.colourError(in: p) }
+            return off <= Self.colourLimit
+        }
+        check(same, "\(name) 颜色", String(format: "和屏幕上的颜色最多差 %.1f 级", off))
     }
 
     /// A window of moving stripes and a block changing shade makes the host send region updates
@@ -503,6 +517,9 @@ private final class SelfTest {
         check(mean < 3 && worst < 16, "\(name)与关键帧一致",
               String(format: "测试窗口 %d×%d 内亮度平均差 %.2f，最差 32×32 块 %.1f（在 %d,%d）",
                      rect.width, rect.height, mean, worst, at.0, at.1))
+        let (after, whole) = (scene.colourError(in: composed), scene.colourError(in: key))
+        check(max(after, whole) <= Self.colourLimit, "\(name)颜色",
+              String(format: "和屏幕上的颜色最多差：拼合后 %.1f 级，关键帧 %.1f 级", after, whole))
         guard #available(macOS 14.4, *) else { return }
         // The layer shows it at the display's next refresh.
         var shown: CVPixelBuffer?
@@ -659,12 +676,21 @@ private final class SelfTest {
                 },
                 onError: { _ in }
             )
+            // Another session's watcher on the same pasteboard: it must not read (and so fetch) them.
+            let otherSync = ClipboardSync(
+                pasteboard: isoPb,
+                send: { _ in syncLoopCount += 1 },
+                sendFiles: { _ in syncLoopCount += 1 }
+            )
             DispatchQueue.main.sync {
                 cbSync.start()
-                isoPb.clearContents()
-                isoPb.writeObjects(offer.items)
+                otherSync.start()
+                offer.put(on: isoPb)
                 cbSync.markOwn(stagedFiles: true)
                 cbSync.checkNow()
+                otherSync.checkNow()
+                otherSync.checkExistingFilesNow()
+                otherSync.stop()
             }
             check(syncLoopCount == 0 && fetchCount == 0,
                   "剪贴板延迟承诺与防回环",
@@ -882,6 +908,7 @@ private final class SelfTestDecoder {
     private var errors = 0
     private var size = (0, 0)
     private var pixelFormat: OSType = 0
+    private var latest: CVPixelBuffer?
 
     init(hevc: Bool, chroma444: Bool = false) {
         self.chroma444 = chroma444
@@ -891,6 +918,12 @@ private final class SelfTestDecoder {
     func snapshot() -> (decoded: Int, errors: Int, w: Int, h: Int, pixelFormat: OSType) {
         lock.lock(); defer { lock.unlock() }
         return (decoded, errors, size.0, size.1, pixelFormat)
+    }
+
+    /// The last picture.
+    func last() -> CVPixelBuffer? {
+        lock.lock(); defer { lock.unlock() }
+        return latest
     }
 
     private func failed() {
@@ -929,6 +962,7 @@ private final class SelfTestDecoder {
                 decoded += 1
                 size = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
                 pixelFormat = CVPixelBufferGetPixelFormatType(image)
+                latest = image
             } else {
                 errors += 1
             }
@@ -1038,7 +1072,8 @@ private final class RegionProbe {
     }
 }
 
-/// A gray window on the main display: stripes scrolling up and a block changing shade.
+/// A gray window on the main display: stripes scrolling up, a block changing shade and a row of
+/// colours that stay.
 private final class RegionScene {
     private let window: NSWindow
     private let stripes = CALayer()
@@ -1046,6 +1081,11 @@ private final class RegionScene {
     private var timer: Timer?
     private var tick = 0
     private static let size = CGSize(width: 480, height: 320)
+    /// In sRGB. The greys show a wrong gamma, the others a wrong matrix, too.
+    private static let colours: [[Double]] = [
+        [32, 32, 32], [64, 64, 64], [128, 128, 128], [192, 192, 192], [220, 50, 40], [40, 180, 70], [40, 80, 200], [224, 172, 140],
+    ]
+    private static func place(ofColour i: Int) -> CGRect { CGRect(x: 16 + 56 * i, y: 12, width: 48, height: 32) }
 
     init() {
         let screen = NSScreen.screens[0].frame
@@ -1065,6 +1105,12 @@ private final class RegionScene {
         block.frame = CGRect(x: 320, y: 96, width: 128, height: 128)
         block.backgroundColor = CGColor(gray: 0.2, alpha: 1)
         view.layer!.addSublayer(block)
+        for (i, c) in Self.colours.enumerated() {
+            let l = CALayer()
+            l.frame = Self.place(ofColour: i)
+            l.backgroundColor = CGColor(srgbRed: c[0] / 255, green: c[1] / 255, blue: c[2] / 255, alpha: 1)
+            view.layer!.addSublayer(l)
+        }
         window.contentView = view
         window.orderFrontRegardless()
     }
@@ -1108,14 +1154,51 @@ private final class RegionScene {
 
     /// The window in stream pixels (the main display streamed at `size`), a margin left out.
     func rect(inStream size: (Int, Int)) -> (x: Int, y: Int, width: Int, height: Int) {
+        let r = place(CGRect(origin: .zero, size: Self.size), inStream: size).insetBy(dx: 8, dy: 8)
+        return (Int(r.minX.rounded()), Int(r.minY.rounded()), Int(r.width.rounded()), Int(r.height.rounded()))
+    }
+
+    /// Part of the window (in points from its bottom left) in stream pixels.
+    private func place(_ r: CGRect, inStream size: (Int, Int)) -> CGRect {
         let bounds = CGDisplayBounds(CGMainDisplayID())
-        let primary = NSScreen.screens[0].frame.height
         let f = window.frame
         let (sx, sy) = (Double(size.0) / bounds.width, Double(size.1) / bounds.height)
-        let top = primary - f.maxY - bounds.minY
-        let margin = 8.0
-        return (Int(((f.minX - bounds.minX) * sx + margin).rounded()), Int((top * sy + margin).rounded()),
-                Int((f.width * sx - 2 * margin).rounded()), Int((f.height * sy - 2 * margin).rounded()))
+        let top = NSScreen.screens[0].frame.height - f.minY - r.maxY - bounds.minY
+        return CGRect(x: (f.minX - bounds.minX + r.minX) * sx, y: top * sy, width: r.width * sx, height: r.height * sy)
+    }
+
+    /// How far the row of colours in a picture of the stream is from what it was drawn with: the
+    /// worst channel of them all, in levels of 255.
+    func colourError(in pb: CVPixelBuffer) -> Double {
+        let size = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let format = CVPixelBufferGetPixelFormatType(pb)
+        func plane(_ i: Int) -> (UnsafePointer<UInt8>, Int) {
+            let base = CVPixelBufferIsPlanar(pb) ? CVPixelBufferGetBaseAddressOfPlane(pb, i) : CVPixelBufferGetBaseAddress(pb)
+            let stride = CVPixelBufferIsPlanar(pb) ? CVPixelBufferGetBytesPerRowOfPlane(pb, i) : CVPixelBufferGetBytesPerRow(pb)
+            return (UnsafePointer(base!.assumingMemoryBound(to: UInt8.self)), stride)
+        }
+        func rgb(_ x: Int, _ y: Int) -> [Double] {
+            let (first, stride) = plane(0)
+            if format == kCVPixelFormatType_32BGRA { return (0..<3).map { Double(first[y * stride + 4 * x + 2 - $0]) } }
+            // BT.709, studio range (PROTOCOL.md).
+            let half = format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ? 1 : 2
+            let (chroma, width) = plane(1)
+            let at = y / half * width + x / half * 2
+            let l = (Double(first[y * stride + x]) - 16) / 219
+            let (cb, cr) = ((Double(chroma[at]) - 128) / 224, (Double(chroma[at + 1]) - 128) / 224)
+            return [l + 1.5748 * cr, l - 0.187324 * cb - 0.468124 * cr, l + 1.8556 * cb].map { $0 * 255 }
+        }
+        return Self.colours.enumerated().map { i, want in
+            // The mean of 8×8 pixels in the middle.
+            let r = place(Self.place(ofColour: i), inStream: size)
+            var mean = [0.0, 0.0, 0.0]
+            for p in 0..<64 {
+                for (c, v) in rgb(Int(r.midX) - 4 + p % 8, Int(r.midY) - 4 + p / 8).enumerated() { mean[c] += v / 64 }
+            }
+            return zip(mean, want).map { abs($0 - $1) }.max()!
+        }.max()!
     }
 
     private var viewer: NSWindow?

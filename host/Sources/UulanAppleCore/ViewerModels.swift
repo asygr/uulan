@@ -491,6 +491,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
 // MARK: - In-Place Reconnect Coordinator
 
 /// Coordinates in-place reconnects with automatic rollback to the last known good `ViewerParams`.
+/// (`detachCurrent` ends the session there is, `ViewerSession.leave`, and returns what that did.)
 public final class ViewerReconnectCoordinator {
     private let lock = NSLock()
     private var _lastGoodParams: ViewerParams
@@ -528,7 +529,7 @@ public final class ViewerReconnectCoordinator {
         to newParams: ViewerParams,
         viewport: (width: Int, height: Int)?,
         ffi: UulanViewerFFI = UulanViewerFFI.shared,
-        detachCurrent: () -> Void,
+        detachCurrent: () -> String?,
         attachSession: @escaping (ViewerSession) -> Void,
         onReconnected: @escaping (ViewerInfo) -> Void,
         onRollbackSucceeded: @escaping (_ errorMessage: String) -> Void,
@@ -549,7 +550,8 @@ public final class ViewerReconnectCoordinator {
             attempt.viewport = vp
             fallback.viewport = vp
         }
-        detachCurrent()
+        attempt.resume = detachCurrent()
+        fallback.resume = attempt.resume
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
@@ -602,7 +604,7 @@ public final class ViewerReconnectCoordinator {
         screen: (width: Int, height: Int, scale: Int)?,
         viewport: (width: Int, height: Int)?,
         ffi: UulanViewerFFI = UulanViewerFFI.shared,
-        detachCurrent: () -> Void,
+        detachCurrent: () -> String?,
         attachSession: @escaping (ViewerSession) -> Void,
         onReconnected: @escaping (ViewerInfo) -> Void,
         onFatalFailure: @escaping (_ errorMessage: String) -> Void
@@ -623,7 +625,7 @@ public final class ViewerReconnectCoordinator {
         if let vp = viewport, vp.width >= 64, vp.height >= 64 {
             attempt.viewport = vp
         }
-        detachCurrent()
+        attempt.resume = detachCurrent()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var lastErr = "连接失败"

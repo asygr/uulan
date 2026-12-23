@@ -36,7 +36,7 @@ void uulan_free_string(char *s);
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
 /// screen_scale, regions (ask for region updates), decodes_444 (this viewer decodes HEVC
-/// 4:4:4)}. NULL on failure, reason in *err.
+/// 4:4:4), resume (from uulan_net_leave)}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
 char *uulan_net_info(const UulanNet *h);
@@ -46,6 +46,9 @@ void uulan_net_start(const UulanNet *h, void *ctx, uulan_frame_cb on_frame, uula
                      uulan_release_cb release);
 /// Ends the session (no UULAN_EV_CLOSED follows). The handle stays valid until uulan_net_free.
 void uulan_net_close(const UulanNet *h);
+/// The same, to connect again right away: the host's privacy screen stays as it is meanwhile. Returns
+/// `resume` for that connection's `params` (free with uulan_free_string).
+char *uulan_net_leave(const UulanNet *h);
 void uulan_net_free(UulanNet *h);
 
 void uulan_net_key(const UulanNet *h, uint16_t scancode, bool down);
@@ -201,6 +204,8 @@ typedef struct {
     uint8_t *uv;
     size_t uv_stride;
     bool chroma_444;
+    /// A 444v capture: its colours are BT.601's (what is packed of it is BT.709).
+    bool bt601;
 } UulanBiPlanar;
 /// Compare cur with the newest submitted source (prev, NULL if none). One thread plans.
 /// Output callbacks may run during comparison. Finish at most two jobs in submission order.
@@ -254,7 +259,7 @@ void uulan_hs_region_refined(uint64_t id, uint64_t took_us);
 /// capture before it), for what region updates would have sent instead.
 void uulan_hs_region_estimate(uint64_t id, const UulanBiPlanar *prev, const UulanBiPlanar *cur, uint16_t w, uint16_t h);
 /// What the newest job sends of `cur`, as the NV12 picture its encoder takes: the changed blocks in an
-/// atlas (`second`: the second one's) of the planned size, or all of a 4:4:4 capture.
+/// atlas (`second`: the second one's) of the planned size, or all of a 4:4:4 capture. In BT.709.
 bool uulan_hs_region_pack(uint64_t id, const UulanBiPlanar *cur, uint16_t w, uint16_t h, const UulanBiPlanar *out, bool second);
 /// The atlas encoder couldn't be opened or packed: encode the whole capture with the full-size
 /// encoder instead; out[2] = IDR, kbps.
@@ -273,6 +278,8 @@ void uulan_hs_announce(uint64_t id, uint32_t first_id, bool chroma_444);
 /// its first frame id, the display's pixels, the stream's size and whether it is 4:4:4.
 void uulan_hs_switched(uint64_t id, uint32_t first_id, uint32_t native_w, uint32_t native_h, uint32_t w, uint32_t h,
                        bool chroma_444);
+/// Displays came, went or changed: the engine looks at them (ls_hs_look) now, not within a second.
+void uulan_hs_displays_changed(uint64_t id);
 /// A message to the viewer on the control connection (pointer shapes).
 void uulan_hs_send(uint64_t id, uint8_t type, const uint8_t *data, size_t len);
 /// A keyframe for the viewer (throttled).
@@ -286,7 +293,7 @@ void uulan_hs_copied_files(uint64_t id, const char *paths_json);
 void uulan_hs_copied_image(uint64_t id, const uint8_t *png, size_t len);
 void uulan_hs_copied_clear(uint64_t id);
 /// ⌃⌥P typed at this Mac while the privacy screen is up.
-void uulan_hs_privacy_hotkey(uint64_t id);
+void uulan_hs_privacy_hotkey(void);
 
 /// Self-test: the host on `port` (NULL, or the error: free with uulan_free_string), off, the
 /// current viewer disconnected, whether a session is up; files the viewer copies kept for

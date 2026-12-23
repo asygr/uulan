@@ -753,7 +753,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
-    private func detachCurrentSession() {
+    private func detachCurrentSession() -> String? {
         let old = session
         old.onFrame = nil
         old.onEvent = nil
@@ -765,7 +765,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         fetchedClipCache.removeAll()
         clipboard?.stop()
         clipboard = nil
-        old.close()
+        return old.leave()
     }
 
     private func attachNewSession(_ next: ViewerSession) {
@@ -1124,8 +1124,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             }
         )
         let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects(offer.items)
+        offer.put(on: pb)
         hostFiles = offer
         hostFilesChange = pb.changeCount
         clipboard?.markOwn(stagedFiles: true)

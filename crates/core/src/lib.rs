@@ -19,6 +19,8 @@ pub mod proto;
 pub mod regions;
 pub mod session;
 pub mod session_ui;
+#[cfg(feature = "pictures")]
+pub mod srgb;
 pub mod tunnel;
 pub mod update;
 #[cfg(target_arch = "wasm32")]

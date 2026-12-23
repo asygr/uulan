@@ -2940,6 +2940,16 @@ mod tests {
         (dest, srx, gtx)
     }
 
+    /// Waits until the sending side has the receiver's FILE_CANCEL. Read on before that, and on a
+    /// busy machine the whole batch may have gone by the time it is heard. Nobody reads meanwhile,
+    /// so the sender is stuck on a full socket, or has stopped already.
+    fn heard_cancel(sender: &FileLink) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while sender.0.peer_stop.lock().unwrap().is_none() && sender.0.sending.load(Relaxed) != 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// 64 MiB (sparse): far more than the loopback socket buffers hold.
     fn big_file(dir: &Path) -> PathBuf {
         let p = dir.join("big.bin");
@@ -3037,6 +3047,7 @@ mod tests {
         assert!(viewer.send(vec![src.join("tree")]));
         started.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(host.cancel(Dir::Recv));
+        heard_cancel(&viewer);
         go.send(()).unwrap();
         assert!(matches!(end_of(&hrx, Dir::Recv), FileEvent::Cancelled { by_peer: false, .. }));
         assert!(matches!(end_of(&vrx, Dir::Send), FileEvent::Cancelled { by_peer: true, .. }));
@@ -3160,6 +3171,7 @@ mod tests {
         assert_eq!(ty, FILE_BATCH);
         let id = Reader::new(&body).u32().unwrap();
         write_msg(&mut raw, FILE_CANCEL, &id.to_le_bytes()).unwrap();
+        heard_cancel(&link);
         // Keep reading so the sender is never stuck on a full socket.
         let reader = std::thread::spawn(move || loop {
             match read_msg(&mut raw) {

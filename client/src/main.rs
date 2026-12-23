@@ -531,7 +531,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             i.audio,
             i.clipboard
         );
-        return headless::run(client, &headless::HeadlessOptions { dump: cli.dump, seconds: cli.seconds });
+        let again = |resume_privacy| net::connect(&r.addr, r.port, &net::Params { resume_privacy, ..p.clone() });
+        return headless::run(client, &headless::HeadlessOptions { dump: cli.dump, seconds: cli.seconds }, again);
     }
     let _ = SessionCtl::default();
     bail!("the viewer window opens from the main window; use --headless here");

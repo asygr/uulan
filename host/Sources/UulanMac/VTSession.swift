@@ -157,6 +157,7 @@ final class VTSession {
     /// A picture in, `done` with its sample (nil: none) on one of VideoToolbox's threads, maybe before
     /// this returns. An error returned: `done` isn't called.
     func encode(_ picture: CVPixelBuffer, pts: CMTime, key: Bool, qp: Int = 0, done: @escaping (CMSampleBuffer?) -> Void) -> OSStatus {
+        Self.tag(picture)
         var options: [String: Any] = [:]
         if key { options[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true }
         // Once given, every picture of the session needs it.
@@ -172,6 +173,21 @@ final class VTSession {
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts)
         }
         return st
+    }
+
+    /// The stream carries the screen's sRGB values as they are, under BT.709's name (PROTOCOL.md), but
+    /// VideoToolbox converts a picture whose tags differ from the session's, and macOS tags a capture as
+    /// it likes: 444v and BGRA as sRGB, which came out with BT.709's gamma, too dark (a grey of 128 as
+    /// 117). So the tags are the session's, but for the matrix of 444v, which it does have to convert.
+    private static func tag(_ picture: CVPixelBuffer) {
+        CVBufferRemoveAttachment(picture, kCVImageBufferCGColorSpaceKey)
+        for (key, value) in [
+            (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+            (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
+            (kCVImageBufferYCbCrMatrixKey, ScreenCapture.matrix(of: CVPixelBufferGetPixelFormatType(picture))),
+        ] {
+            CVBufferSetAttachment(picture, key, value, .shouldPropagate)
+        }
     }
 
     /// The H.264 QP that looks like an HEVC one (the scale the engine's are on, `regions::ATLAS_QP`):
