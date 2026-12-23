@@ -1124,8 +1124,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             }
         )
         let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects(offer.items)
+        offer.put(on: pb)
         hostFiles = offer
         hostFilesChange = pb.changeCount
         clipboard?.markOwn(stagedFiles: true)

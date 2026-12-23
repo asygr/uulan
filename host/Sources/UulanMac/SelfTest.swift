@@ -676,12 +676,21 @@ private final class SelfTest {
                 },
                 onError: { _ in }
             )
+            // Another session's watcher on the same pasteboard: it must not read (and so fetch) them.
+            let otherSync = ClipboardSync(
+                pasteboard: isoPb,
+                send: { _ in syncLoopCount += 1 },
+                sendFiles: { _ in syncLoopCount += 1 }
+            )
             DispatchQueue.main.sync {
                 cbSync.start()
-                isoPb.clearContents()
-                isoPb.writeObjects(offer.items)
+                otherSync.start()
+                offer.put(on: isoPb)
                 cbSync.markOwn(stagedFiles: true)
                 cbSync.checkNow()
+                otherSync.checkNow()
+                otherSync.checkExistingFilesNow()
+                otherSync.stop()
             }
             check(syncLoopCount == 0 && fetchCount == 0,
                   "剪贴板延迟承诺与防回环",

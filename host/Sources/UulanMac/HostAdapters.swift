@@ -615,8 +615,7 @@ final class HostSessionAdapter {
                 }
             )
             let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.writeObjects(offer.items)
+            offer.put(on: pb)
             self.remoteFiles = offer
             self.remoteFilesChange = pb.changeCount
             cb.markOwn(stagedFiles: true)
