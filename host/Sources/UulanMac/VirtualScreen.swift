@@ -18,7 +18,7 @@ final class VirtualScreen {
 
         var logicalWidth: Int { hiDPI ? pixelWidth / 2 : pixelWidth }
         var logicalHeight: Int { hiDPI ? pixelHeight / 2 : pixelHeight }
-        /// macOS remembers a display's resolution and arrangement by vendor and serial: one per
+        /// macOS remembers a display's resolution and arrangement by vendor, product and serial: one per
         /// spec (distinguishing 60 / 120 / 144 Hz), so another spec's never comes back.
         var serial: UInt32 {
             let hzBits: UInt32 = hz > 120 ? 2 : (hz > 60 ? 1 : 0)
@@ -75,9 +75,13 @@ final class VirtualScreen {
     static func realOnlineDisplays() -> [CGDirectDisplayID] { DisplayWake.onlineDisplays().filter(isReal) }
 
     /// The real displays a session can stream, those asleep included: not the ones that only repeat
-    /// another.
+    /// another. (One that repeats the stand-in, once that has gone.)
     static func streamableDisplays() -> [CGDirectDisplayID] {
-        realOnlineDisplays().filter { CGDisplayIsActive($0) != 0 || CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }
+        let standIn = shared
+        return realOnlineDisplays().filter { id in
+            let master = CGDisplayMirrorsDisplay(id)
+            return CGDisplayIsActive(id) != 0 || master == kCGNullDirectDisplay || master == standIn
+        }
     }
 
     /// Not a display of the Mac's own: one this process made, or macOS's placeholder.
@@ -137,7 +141,7 @@ final class VirtualScreen {
             current = nil
             log("virtual display \(old.id) removed (remade as \(spec))")
         }
-        guard let made = VirtualScreen(spec) else { return nil }
+        guard let made = VirtualScreen(spec, .standIn) else { return nil }
         current = made
         users += 1
         return made.id
@@ -184,14 +188,18 @@ final class VirtualScreen {
     }
 
     /// A display of its own (超级屏: SuperScreen), not the one sessions share; gone with the object.
-    static func make(_ spec: Spec) -> VirtualScreen? { VirtualScreen(spec) }
+    static func make(_ spec: Spec) -> VirtualScreen? { VirtualScreen(spec, .superScreen) }
 
-    private init?(_ spec: Spec) {
+    /// Two products to macOS, which remembers what mirrored a display: the real ones do 超级屏, and
+    /// must not do the same to a stand-in when they come back. (1 was both, until 2026-12-23.)
+    private enum Product: UInt32 { case standIn = 2, superScreen }
+
+    private init?(_ spec: Spec, _ product: Product) {
         var displayId: CGDirectDisplayID = 0
         var actualHz: UInt32 = 0
         guard let handle = uulan_vd_create(
             "uulan 虚拟屏幕", UInt32(spec.pixelWidth), UInt32(spec.pixelHeight), spec.hiDPI, UInt32(spec.hz),
-            Self.vendor, spec.serial, &displayId, &actualHz
+            Self.vendor, product.rawValue, spec.serial, &displayId, &actualHz
         ) else {
             log("virtual display: could not be made (\(spec))")
             return nil

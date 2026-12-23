@@ -11,10 +11,10 @@
 /// `hidpi`. Returns a handle for uulan_vd_destroy and sets *display_id and *actual_hz (if
 /// non-NULL, the refresh rate that succeeded after 144 -> 120 -> 60 fallback); NULL if it can't
 /// be made. The display comes online asynchronously. macOS remembers a display's arrangement and
-/// resolution by vendor and serial: a different `serial` per size/rate keeps it from bringing back
-/// another mode's.
-void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool hidpi, uint32_t hz,
-                      uint32_t vendor, uint32_t serial, uint32_t *display_id, uint32_t *actual_hz);
+/// resolution by vendor, product and serial: a different `serial` per size/rate keeps it from bringing
+/// back another mode's, a different `product` per use another arrangement.
+void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool hidpi, uint32_t hz, uint32_t vendor,
+                      uint32_t product, uint32_t serial, uint32_t *display_id, uint32_t *actual_hz);
 
 /// Another size for it, in place: it stays where it is in the arrangement, with its windows and
 /// what mirrors it. False: it stays as it was. The change comes asynchronously.

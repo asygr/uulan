@@ -61,8 +61,8 @@ static BOOL apply(CGVirtualDisplay *display, uint32_t pixel_w, uint32_t pixel_h,
     return NO;
 }
 
-void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool hidpi, uint32_t hz,
-                      uint32_t vendor, uint32_t serial, uint32_t *display_id, uint32_t *actual_hz) {
+void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool hidpi, uint32_t hz, uint32_t vendor,
+                      uint32_t product, uint32_t serial, uint32_t *display_id, uint32_t *actual_hz) {
     @autoreleasepool {
         Class descClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
         Class displayClass = NSClassFromString(@"CGVirtualDisplay");
@@ -81,7 +81,7 @@ void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool
         double mmPerPixel = 25.4 / (hidpi ? 220.0 : 110.0);
         d.sizeInMillimeters = CGSizeMake(pixel_w * mmPerPixel, pixel_h * mmPerPixel);
         d.vendorID = vendor;
-        d.productID = 1;
+        d.productID = product;
         d.serialNum = serial;
         // sRGB primaries, D65.
         d.redPrimary = CGPointMake(0.64, 0.33);
