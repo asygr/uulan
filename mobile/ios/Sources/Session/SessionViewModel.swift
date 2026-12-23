@@ -396,7 +396,7 @@ final class SessionViewModel: ObservableObject {
         guard !isClosed, !isReconnecting else { return }
         let now = Clock.nowUs()
         guard lastAutoReconnectUs == 0 || now &- lastAutoReconnectUs >= 10_000_000 else {
-            disconnect(reason: "连接已断开：\(reason)")
+            disconnect(reason: reason)
             return
         }
         lastAutoReconnectUs = now
@@ -417,7 +417,7 @@ final class SessionViewModel: ObservableObject {
             onFatalFailure: { [weak self] errMsg in
                 guard let self else { return }
                 self.isReconnecting = false
-                self.disconnect(reason: "连接已断开：\(reason)\n重连失败：\(errMsg)")
+                self.disconnect(reason: "\(reason)\n重连失败：\(errMsg)")
             }
         )
     }
