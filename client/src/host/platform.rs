@@ -3,7 +3,7 @@
 //! window, the privacy overlay and 熄屏 (displays off), virtual displays and keep-awake. No
 //! protocol and no policy here: what to do when is written once in host-core.
 
-use super::capture::{Capture, SecureDesktop};
+use super::capture::{self, Capture, SecureDesktop};
 use super::clipboard::{self, Clipboard};
 use super::display_off::Dark;
 use super::displays::{self, Display, Target};
@@ -919,8 +919,9 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
     let mut enc = Some(enc);
     let mut cur = cur;
     let mut current = display;
+    let mut cold = COLD;
     loop {
-        let mut to = match video_loop(&ctl, cap.as_mut().unwrap(), &mut enc, &mut cur, &setup) {
+        let mut to = match video_loop(&ctl, cap.as_mut().unwrap(), &mut enc, &mut cur, &setup, cold) {
             Ok(None) => break,
             Ok(Some(d)) => d,
             Err(e) => {
@@ -940,11 +941,13 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
         // after a display topology change, Desktop Duplication can briefly return E_ACCESSDENIED
         // while DWM finishes switching modes, and a monitor that was just plugged in or unplugged
         // takes longer: retry.
+        cold = if ctl.lost_for().is_zero() { COLD } else { COLD_AFTER_CHANGE };
         let prev_444 = enc.as_ref().is_some_and(|e| e.chroma_444);
         enc = None;
         cap = None;
         let rate = Some((ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed)));
-        let mut deadline = Instant::now() + REOPEN;
+        let from = Instant::now();
+        let mut deadline = from + REOPEN;
         let mut told = false;
         let switched = loop {
             let e = match setup.open(&to, None, rate) {
@@ -960,7 +963,7 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
             if !std::mem::replace(&mut told, true) {
                 log(format!("video pipeline for {} waiting for display ({e:#})", to.name));
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(capture::retry_after(from));
             if let Some(newer) = ctl.switch_to.lock().unwrap().take() {
                 if newer.target != to.target {
                     deadline = Instant::now() + REOPEN;
@@ -1005,6 +1008,13 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
 /// How long a monitor may take to give a picture before the session ends with the reason.
 const REOPEN: Duration = Duration::from_secs(60);
 
+/// How long a new capture may take to give a picture before a GDI snapshot is sent instead: it gives
+/// one within 25 ms on a still desktop.
+const COLD: Duration = Duration::from_millis(300);
+/// The same after the monitors changed. That can take 2 s, and a snapshot then holds the video up for as
+/// long as Windows is busy with them (0.1 to 6.6 s measured).
+const COLD_AFTER_CHANGE: Duration = Duration::from_secs(4);
+
 /// Captures and encodes until stopped (None) or until the session moves (the display).
 fn video_loop(
     ctl: &VideoCtl,
@@ -1012,11 +1022,13 @@ fn video_loop(
     enc_slot: &mut Option<Encoder>,
     cur: &mut (u32, u32),
     setup: &Setup,
+    cold: Duration,
 ) -> Result<Option<Display>> {
     let mut pending: Option<u64> = None;
     // The pending picture was due, but the encoder had no room for it.
     let mut pending_blocked = false;
     let mut next_due = Instant::now();
+    let opened = Instant::now();
     let mut cold_snapshot_tried = false;
     while !ctl.stopped() {
         if let Some(d) = ctl.switch_to.lock().unwrap().take() {
@@ -1105,7 +1117,7 @@ fn video_loop(
             }
             pending = Some(t);
             pending_blocked = false;
-        } else if !cap.has_image() && !cold_snapshot_tried {
+        } else if !cap.has_image() && !cold_snapshot_tried && opened.elapsed() >= cold {
             cold_snapshot_tried = true;
             // GDI reads this thread's desktop: be on the input one (the lock screen, a UAC
             // prompt) so the first picture is what the screen shows.
