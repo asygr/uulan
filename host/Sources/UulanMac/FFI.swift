@@ -182,6 +182,18 @@ public func ls_permissions() -> UInt32 {
     (HostPermissions.screenRecording ? 1 : 0) | (HostPermissions.accessibility ? 2 : 0)
 }
 
+/// `uulan --host`: the main thread waits here until the process ends. In an NSApplication, like the
+/// app's: without one, changes of the displays don't reach this process (macOS 27: it goes on seeing
+/// the arrangement it knew, and the privacy screen's windows don't follow).
+@_cdecl("ls_run_main_loop")
+public func ls_run_main_loop() {
+    // (Over SSH with nobody signed in there is no window server, which AppKit insists on.)
+    guard CGSessionCopyCurrentDictionary() != nil else { return CFRunLoopRun() }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.run()
+}
+
 @_cdecl("ls_request_permissions")
 public func ls_request_permissions() { onMain { HostPermissions.request() } }
 

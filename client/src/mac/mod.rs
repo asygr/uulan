@@ -34,6 +34,7 @@ swift! {
     fn ls_init(selftest: bool);
     fn ls_selftest(seconds: i32) -> i32;
     fn ls_host_probe();
+    fn ls_run_main_loop();
     fn ls_computer_name() -> *mut c_char;
     fn ls_interface_kinds() -> *mut c_char;
     fn ls_hevc_decode_supported() -> bool;
@@ -157,15 +158,11 @@ fn reveal(path: &std::path::Path) {
     let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
 }
 
-extern "C" {
-    fn CFRunLoopRun();
-}
-
 /// `uulan --host`: the host without the main window, until the process is killed.
 pub fn run_host_cli(port: u16, password: &str) -> anyhow::Result<()> {
     MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_deref().unwrap_or("no session"))))?;
     eprintln!("uulan host listening on TCP {port}");
-    unsafe { CFRunLoopRun() };
+    unsafe { ls_run_main_loop() };
     Ok(())
 }
 

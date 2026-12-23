@@ -22,6 +22,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopAudioTap: (() -> Void)?
     private var preferDisplayStream = false
     private var filterRevision: UInt64 = 0
+    /// To be told whether the windows of the newest `setExcludedWindows` are left out.
+    private var filterDone: [(Bool) -> Void] = []
     private var streamConfig: SCStreamConfiguration?
     private let queue = DispatchQueue(label: "uulan.capture", qos: .userInteractive)
     private let configQueue = DispatchQueue(label: "uulan.capture.cfg", qos: .userInitiated)
@@ -108,50 +110,54 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The cover stays transparent until every window is excluded. A whole-display
     /// stream cannot exclude windows, so switch sources before acknowledging the cover.
-    /// Before `start`: for that.
+    /// Before `start`: for that. The next call takes over from one that is still at it: both are
+    /// `done` when that is.
     func setExcludedWindows(_ ids: [CGWindowID], done: @escaping (Bool) -> Void) {
         configQueue.async {
             self.filterRevision &+= 1
-            self.setFilter(ids, revision: self.filterRevision, attempt: 1, done: done)
+            self.filterDone.append(done)
+            self.setFilter(ids, revision: self.filterRevision, attempt: 1)
         }
     }
 
-    private func setFilter(_ ids: [CGWindowID], revision: UInt64, attempt: Int, done: @escaping (Bool) -> Void) {
-        guard revision == filterRevision else { done(false); return }
+    private func setFilter(_ ids: [CGWindowID], revision: UInt64, attempt: Int) {
+        guard revision == filterRevision else { return }
+        let done = { [self] (ok: Bool) in
+            let all = filterDone
+            filterDone = []
+            for d in all { d(ok) }
+        }
         if paused || displayID == 0 {
             excludedIDs = ids   // `resume`, or `start`, leaves them out
-            done(true)
-            return
+            return done(true)
         }
-        guard let cfg = streamConfig else { done(false); return }
-        if ids == excludedIDs { done(true); return }
-        guard let content = try? Self.shareableContent(),
-              let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            if ids.isEmpty { excludedIDs = [] }
-            done(false)
-            return
-        }
-        let windows = content.windows.filter { ids.contains($0.windowID) }
-        guard windows.count == ids.count else {
-            // A window just ordered in may take a moment to appear in shareable content.
-            guard attempt < 20 else { done(false); return }
-            configQueue.asyncAfter(deadline: .now() + 0.1) {
-                self.setFilter(ids, revision: revision, attempt: attempt + 1, done: done)
+        guard let cfg = streamConfig else { return done(false) }
+        if ids == excludedIDs { return done(true) }
+        let content = try? Self.shareableContent()
+        let windows = content?.windows.filter { ids.contains($0.windowID) } ?? []
+        if let display = content?.displays.first(where: { $0.displayID == displayID }), windows.count == ids.count {
+            let old = excludedIDs
+            excludedIDs = ids
+            do {
+                stopSources()
+                try startSources(display: display, windows: windows, cfg: cfg)
+                onResumed?()
+                return done(true)
+            } catch {
+                log("capture: filter change failed: \(error)")
+                excludedIDs = old
+                scheduleRestart()
             }
-            return
         }
-        let old = excludedIDs
-        excludedIDs = ids
-        do {
-            stopSources()
-            try startSources(display: display, windows: windows, cfg: cfg)
-            onResumed?()
-            done(true)
-        } catch {
-            log("capture: filter change failed: \(error)")
-            excludedIDs = ids.isEmpty ? [] : old
-            scheduleRestart()
-            done(false)
+        if ids.isEmpty {
+            excludedIDs = []
+            return done(false)
+        }
+        // A window just ordered in takes a moment to be listed, a display that changes may be gone from
+        // the list for one, or not to be captured.
+        guard attempt < 50 else { return done(false) }
+        configQueue.asyncAfter(deadline: .now() + 0.1) {
+            self.setFilter(ids, revision: revision, attempt: attempt + 1)
         }
     }
 

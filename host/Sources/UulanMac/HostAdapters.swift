@@ -496,7 +496,7 @@ final class HostSessionAdapter {
 
     /// The display the session is for, if it is there.
     private func homeDisplay() -> CGDirectDisplayID? {
-        if VirtualScreen.forced { return CGDisplayIsOnline(displayID) != 0 ? displayID : nil }
+        if VirtualScreen.forced { return DisplayWake.isOnline(displayID) ? displayID : nil }
         guard let home else { return nil }
         let there = VirtualScreen.streamableDisplays()
         return there.first { $0 == displayID && Self.uuid($0) == home } ?? there.first { Self.uuid($0) == home }
@@ -521,7 +521,7 @@ final class HostSessionAdapter {
                 on = .home
             } else if there.contains(now) {
                 on = .other
-            } else if VirtualScreen.isStandIn(now) && CGDisplayIsOnline(now) != 0 {
+            } else if VirtualScreen.isStandIn(now) && DisplayWake.isOnline(now) {
                 on = .virtual
             }
         }
@@ -903,12 +903,18 @@ final class HostSessionAdapter {
         return result.get()
     }
 
+    /// The capture that leaves the cover's windows out. On the main thread.
+    private static weak var coveredFrom: ScreenCapture?
+
     /// The cover's windows for a new layout are seen once `cap` leaves them out. Main thread.
     private static func leaveNewWindowsOut(of cap: ScreenCapture) {
         let ps = PrivacyScreen.shared
+        coveredFrom = cap
         ps.onLayoutChange = { ids in
             cap.setExcludedWindows(ids) { ok in
                 DispatchQueue.main.async {
+                    // (Else its session is over: the cover is off, or the next one's.)
+                    guard coveredFrom === cap else { return }
                     if ok {
                         ps.reveal()
                     } else {
@@ -924,6 +930,7 @@ final class HostSessionAdapter {
     fileprivate static func hideCover(_ cap: ScreenCapture?) {
         let ps = PrivacyScreen.shared
         ps.hide()
+        coveredFrom = nil
         ps.onLayoutChange = nil
         ps.onHotkey = nil
         cap?.setExcludedWindows([]) { _ in }
@@ -941,7 +948,9 @@ final class HostSessionAdapter {
             let ps = PrivacyScreen.shared
             guard ps.isShown else { return false }
             // (Nothing is captured meanwhile.)
+            Self.coveredFrom = nil
             ps.onLayoutChange = { _ in ps.reveal() }
+            ps.reveal()
             return true
         }
         guard covered else { return nil }
