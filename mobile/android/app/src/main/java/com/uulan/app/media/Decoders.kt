@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 
 data class CodecEntry(
     val name: String,

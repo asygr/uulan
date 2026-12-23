@@ -65,12 +65,23 @@ enum class Appearance(val id: String, val label: String) {
     }
 }
 
-enum class TouchMode(val id: String, val label: String) {
-    Trackpad("trackpad", "触控板模式"),
-    Direct("direct", "屏幕直触模式");
+enum class TouchMode(val id: String, val label: String, val note: String) {
+    Direct("direct", "屏幕触控", "点哪里就是哪里：轻点左键，长按右键，按住拖动，双指滑动滚动"),
+    Trackpad("trackpad", "鼠标指针", "屏幕当触控板：单指移动指针，轻点左键，双指轻点右键，长按后拖动，双指滑动滚动");
 
     companion object {
         fun fromId(id: String?): TouchMode = entries.firstOrNull { it.id == id } ?: Trackpad
+    }
+}
+
+/** 自动隐藏工具栏: when the session's quick rail folds into a small tab on the edge. */
+enum class ToolbarHiding(val id: String, val label: String) {
+    Never("never", "始终显示"),
+    InGameMode("in_game_mode", "游戏模式时隐藏"),
+    Always("always", "一直收起");
+
+    companion object {
+        fun fromId(id: String?): ToolbarHiding? = entries.firstOrNull { it.id == id }
     }
 }
 

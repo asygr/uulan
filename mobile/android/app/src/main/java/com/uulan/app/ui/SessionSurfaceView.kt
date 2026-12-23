@@ -1,5 +1,9 @@
 package com.uulan.app.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -35,12 +39,13 @@ import com.uulan.app.media.Renderer
 import com.uulan.app.media.VideoDecoder
 import com.uulan.app.model.TouchMode
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Combines hardware-decoded [SurfaceView] rendering ([Renderer]), local zero-latency remote cursor overlay,
- * dual-mode touch gesture state machine ([TouchGestureStateMachine]), external mouse/touchpad/keyboard capture,
- * and soft-keyboard IME bridge.
+ * dual-mode touch gesture state machine ([TouchGestureStateMachine]), on-screen mouse buttons,
+ * external mouse/touchpad/keyboard capture, and soft-keyboard IME bridge.
  */
 class SessionSurfaceView(
     context: Context,
@@ -50,6 +55,10 @@ class SessionSurfaceView(
     private val overlay = CursorOverlay(context)
     private val layout = PictureLayout()
     private val density = resources.displayMetrics.density
+    private val mouseButtons = listOf(UulanNative.BUTTON_LEFT, UulanNative.BUTTON_RIGHT, UulanNative.BUTTON_MIDDLE).map {
+        MouseButtonView(context, it, ::pressOnScreenButton, ::slideOnScreenButton)
+    }
+    private val mouseWheel = MouseWheelView(context) { sink.scroll(0, it) }
 
     private var boundDecoder: VideoDecoder? = null
     private var renderer: Renderer? = null
@@ -60,7 +69,7 @@ class SessionSurfaceView(
     private var hapticEnabled = true
     private var gameMode = false
     private var mouseInUse = false
-    private var virtualMouseOpen = false
+    private var viewOnly = false
     private var frameRate = 120
     private var softKeyboard = false
 
@@ -73,7 +82,18 @@ class SessionSurfaceView(
     private var scrollRestV = 0f
     private var scrollRestH = 0f
 
+    /** The fingers on the picture itself, in the order they came down. */
+    private val fingers = ArrayList<Int>()
+    private var twoFingers = false
+    /** The view and zoom the picture was last asked for at. */
+    private var requested = Triple(0, 0, 1f)
+    private var publishedZoom = 1f
+    private var zoomAnimator: ValueAnimator? = null
+
     var onKeyboardHiddenByHardware: () -> Unit = {}
+    /** Something was typed on the soft keyboard: modifiers held for the next key are done. */
+    var onTyped: () -> Unit = {}
+    var onZoomChanged: (Float) -> Unit = {}
 
     private val sink = object : TouchGestureStateMachine.InputSink {
         override fun movePointer(xNorm: Float, yNorm: Float) {
@@ -120,11 +140,15 @@ class SessionSurfaceView(
     )
 
     private val longPressRunnable = Runnable { gesture.onLongPress() }
+    private val requestPictureRunnable = Runnable { requestPicture() }
 
     init {
         setBackgroundColor(Color.BLACK)
         addView(surfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        val button = (BUTTON_DP * density).roundToInt()
+        for (v in mouseButtons) addView(v, LayoutParams(button, button))
+        addView(mouseWheel, LayoutParams((WHEEL_WIDTH_DP * density).roundToInt(), (WHEEL_HEIGHT_DP * density).roundToInt()))
         isFocusable = true
         isFocusableInTouchMode = true
 
@@ -183,7 +207,8 @@ class SessionSurfaceView(
         naturalScroll: Boolean,
         haptic: Boolean,
         gameMode: Boolean,
-        virtualMouseOpen: Boolean = false,
+        viewOnly: Boolean,
+        showMouseButtons: Boolean,
         cursorInVideo: Boolean,
         hostIsMac: Boolean,
         swapCtrlCmd: Boolean,
@@ -193,9 +218,9 @@ class SessionSurfaceView(
         if (pictureWidth > 0 && pictureHeight > 0 &&
             (layout.pictureWidth != pictureWidth || layout.pictureHeight != pictureHeight)
         ) {
-            layout.pictureWidth = pictureWidth
-            layout.pictureHeight = pictureHeight
+            layout.takePicture(pictureWidth, pictureHeight)
             layoutPicture()
+            zoomSettled()
         }
         if (frameRate != fps && fps > 0) {
             frameRate = fps
@@ -206,7 +231,13 @@ class SessionSurfaceView(
         gesture.naturalScroll = naturalScroll
         gesture.relativeMode = gameMode
         this.hapticEnabled = haptic
-        this.virtualMouseOpen = virtualMouseOpen
+        gesture.viewOnly = viewOnly
+        this.viewOnly = viewOnly
+        for (v in mouseButtons) {
+            v.haptic = haptic
+            v.visibility = if (showMouseButtons) VISIBLE else GONE
+        }
+        mouseWheel.visibility = if (showMouseButtons) VISIBLE else GONE
         this.cursorInVideo = cursorInVideo
         this.hostIsMac = hostIsMac
         this.swapCtrlCmd = swapCtrlCmd
@@ -218,14 +249,17 @@ class SessionSurfaceView(
         if (layout.coveredBottom != coveredBottomPx.toFloat()) {
             val growing = coveredBottomPx > layout.coveredBottom
             layout.coveredBottom = coveredBottomPx.toFloat()
-            if (growing) layout.bringIntoSight(gesture.pointerY, 48f * density)
+            if (growing) layout.bringIntoSight(gesture.pointerX, gesture.pointerY, SIGHT_MARGIN_DP * density)
             layoutDirty = true
         }
         if (layout.coveredRight != coveredRightPx.toFloat()) {
             layout.coveredRight = coveredRightPx.toFloat()
             layoutDirty = true
         }
-        if (layoutDirty) layoutPicture()
+        if (layoutDirty) {
+            layoutPicture()
+            placeMouseButtons()
+        }
         overlay.invalidate()
     }
 
@@ -234,23 +268,96 @@ class SessionSurfaceView(
         overlay.invalidate()
     }
 
-    fun nudgeFromVirtualMouse(dxPx: Float, dyPx: Float, dtMs: Long) {
-        gesture.nudgeRelativeOrPointer(dxPx, dyPx, dtMs)
-    }
-
-    fun buttonFromVirtualMouse(button: Int, down: Boolean) {
+    private fun pressOnScreenButton(button: Int, down: Boolean) {
         sink.mouseButton(button, down, gesture.pointerX, gesture.pointerY, gameMode)
     }
 
-    fun wheelFromVirtualMouse(dy: Int) {
-        sink.scroll(0, dy)
+    private fun slideOnScreenButton(dx: Float, dy: Float, dtMs: Long) {
+        gesture.nudgeRelativeOrPointer(dx, dy, dtMs)
     }
 
-    fun resetZoom() {
-        layout.zoom = 1f
-        layout.panX = 0f
-        layout.panY = 0f
-        layoutPicture()
+    /** Left and right in the middle below, the middle button and the wheel at the right, all where
+     *  nothing lies over the picture. */
+    private fun placeMouseButtons() {
+        if (width <= 0 || height <= 0) return
+        val openWidth = width - layout.coveredRight
+        val openHeight = height - layout.coveredBottom
+        val wide = width > height
+        val size = BUTTON_DP * density
+        val wheelWidth = WHEEL_WIDTH_DP * density
+        val wheelHeight = WHEEL_HEIGHT_DP * density
+        val gap = 12f * density
+        val half = size / 2 + 11f * density
+        val rowY = min(height * (if (wide) 0.73f else 0.72f), openHeight - size / 2 - 14f * density)
+        val sideY = if (wide) {
+            min(height * 0.5f, openHeight / 2)
+        } else {
+            min(rowY, openHeight - wheelHeight / 2 - 14f * density)
+        }
+        val wheelX = openWidth - wheelWidth / 2 - gap
+        val middleX = wheelX - wheelWidth / 2 - gap - size / 2
+        // Upright there is no room beside the picture's middle: all in one row.
+        val pairX = if (wide) width / 2f else min(width * 0.3f, middleX - size * 2 - 11f * density)
+        fun put(v: View, x: Float, y: Float) {
+            v.x = x - v.layoutParams.width / 2f
+            v.y = y - v.layoutParams.height / 2f
+        }
+        put(mouseButtons[0], pairX - half, rowY)
+        put(mouseButtons[1], pairX + half, rowY)
+        put(mouseButtons[2], middleX, sideY)
+        put(mouseWheel, wheelX, sideY)
+    }
+
+    // ---- Zoom, and the pixels asked for with it ----
+
+    /** 完整显示 */
+    fun showWhole() = animateZoom { layout.showWhole() }
+
+    /** 铺满屏幕: no black bars, with the pointer (or the middle) in view. */
+    fun fillScreen() = animateZoom {
+        val pointer = !gameMode && !viewOnly
+        layout.zoomAt(
+            layout.fillZoom(),
+            if (pointer) gesture.pointerX else 0.5f,
+            if (pointer) gesture.pointerY else 0.5f,
+        )
+    }
+
+    private fun animateZoom(change: () -> Unit) {
+        zoomAnimator?.cancel()
+        val from = floatArrayOf(layout.zoom, layout.panX, layout.panY)
+        change()
+        val to = floatArrayOf(layout.zoom, layout.panX, layout.panY)
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 200
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                layout.zoom = from[0] + (to[0] - from[0]) * t
+                layout.panX = from[1] + (to[1] - from[1]) * t
+                layout.panY = from[2] + (to[2] - from[2]) * t
+                layoutPicture()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) = zoomSettled()
+            })
+            start()
+        }
+    }
+
+    private fun requestPicture() {
+        removeCallbacks(requestPictureRunnable)
+        requested = Triple(width, height, layout.zoom)
+        engine.showPictureAt(width, height, layout.zoom)
+    }
+
+    /** The view and the zoom are what they will be for now. */
+    private fun zoomSettled() {
+        removeCallbacks(requestPictureRunnable)
+        val (w, h, zoom) = requested
+        val sameView = w == width && h == height
+        if (sameView && layout.zoom == zoom) return
+        val coarser = sameView && layout.zoom < zoom
+        postDelayed(requestPictureRunnable, if (coarser) 1500L else 200L)
     }
 
     fun showSoftKeyboard(show: Boolean) {
@@ -278,21 +385,18 @@ class SessionSurfaceView(
         layout.clampPan()
         renderer?.place(layout.placement())
         overlay.invalidate()
+        val zoom = layout.zoom
+        if (zoom != publishedZoom) {
+            publishedZoom = zoom
+            // (Not in the middle of a layout pass.)
+            post { onZoomChanged(zoom) }
+        }
     }
 
+    /** The picture follows the pointer; a finger that is the pointer already sees where it is. */
     private fun followPointer() {
-        if (!layout.movable()) return
-        val s = layout.shown()
-        val px = s.left + gesture.pointerX * s.width
-        val py = s.top + gesture.pointerY * s.height
-        val margin = 40f * density
-        val bottom = height - layout.coveredBottom - margin
-        var changed = false
-        if (px < margin) { layout.panX += margin - px; changed = true }
-        if (px > width - margin) { layout.panX -= px - (width - margin); changed = true }
-        if (py < margin) { layout.panY += margin - py; changed = true }
-        if (py > bottom) { layout.panY -= py - bottom; changed = true }
-        if (changed) layoutPicture()
+        if (gameMode || (gesture.mode == TouchMode.Direct && !mouseInUse)) return
+        if (layout.bringIntoSight(gesture.pointerX, gesture.pointerY, SIGHT_MARGIN_DP * density)) layoutPicture()
     }
 
     override fun onAttachedToWindow() {
@@ -305,6 +409,8 @@ class SessionSurfaceView(
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressRunnable)
+        removeCallbacks(requestPictureRunnable)
+        zoomAnimator?.cancel()
         releaseHeldInputs()
         renderer?.stop()
         renderer = null
@@ -314,10 +420,16 @@ class SessionSurfaceView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        layout.viewWidth = w
-        layout.viewHeight = h
+        zoomAnimator?.cancel()
+        layout.resize(w, h)
         layoutPicture()
-        engine.updateViewport(w, h)
+        placeMouseButtons()
+        if (oldw == 0 || oldh == 0) {
+            requestPicture()
+        } else {
+            // Turned, or a window being dragged to another size: ask once, for the last of them.
+            zoomSettled()
+        }
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -347,65 +459,68 @@ class SessionSurfaceView(
 
     // ---- Touch & external mouse handling ----
 
+    /** A real mouse is this view's; fingers go to the picture (the overlay) or an on-screen button. */
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean = fromMouse(event)
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (fromMouse(event)) return handleMouseTouch(event)
+        return true
+    }
+
+    private fun handleFingers(event: MotionEvent) {
+        fun x(finger: Int) = event.getX(event.findPointerIndex(fingers[finger]))
+        fun y(finger: Int) = event.getY(event.findPointerIndex(fingers[finger]))
+        val now = event.eventTime
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                requestFocus()
-                gesture.onDown(event.x, event.y, event.eventTime)
-                postDelayed(longPressRunnable, TouchGestureStateMachine.LONG_PRESS_MS)
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                removeCallbacks(longPressRunnable)
-                if (event.pointerCount >= 2) {
-                    gesture.onPointerDown(
-                        event.pointerCount,
-                        event.getX(0),
-                        event.getY(0),
-                        event.getX(1),
-                        event.getY(1),
-                        event.eventTime,
-                    )
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    fingers.clear()
+                    twoFingers = false
                 }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount >= 2) {
-                    removeCallbacks(longPressRunnable)
-                    gesture.onTwoFingerMove(
-                        event.getX(0),
-                        event.getY(0),
-                        event.getX(1),
-                        event.getY(1),
-                        event.eventTime,
-                    )
+                val i = event.actionIndex
+                // One on what lies over the picture (the rail, the panel) is not on the picture.
+                if (event.getX(i) > width - layout.coveredRight || event.getY(i) > height - layout.coveredBottom) return
+                fingers.add(event.getPointerId(i))
+                zoomAnimator?.cancel()
+                if (fingers.size == 1) {
+                    requestFocus()
+                    gesture.onDown(x(0), y(0), now)
+                    postDelayed(longPressRunnable, TouchGestureStateMachine.LONG_PRESS_MS)
                 } else {
-                    // A finger that moved past the slop before the long press fired keeps moving
-                    // the pointer: onLongPress ignores it.
-                    gesture.onSingleMove(event.x, event.y, event.eventTime)
+                    removeCallbacks(longPressRunnable)
+                    removeCallbacks(requestPictureRunnable)
+                    twoFingers = true
+                    gesture.onPointerDown(fingers.size, x(0), y(0), x(1), y(1), now)
                 }
+            }
+            MotionEvent.ACTION_MOVE -> when {
+                fingers.size >= 2 -> gesture.onTwoFingerMove(x(0), y(0), x(1), y(1), now)
+                // A finger that moved past the slop before the long press fired keeps moving
+                // the pointer: onLongPress ignores it.
+                fingers.size == 1 -> gesture.onSingleMove(x(0), y(0), now)
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                val stays = if (event.actionIndex == 0) 1 else 0
-                if (stays < event.pointerCount) {
-                    gesture.onPointerUp(
-                        event.pointerCount - 1,
-                        event.getX(stays),
-                        event.getY(stays),
-                        event.eventTime,
-                    )
+                val id = event.getPointerId(event.actionIndex)
+                if (id !in fingers) return
+                if (fingers.size == 1) {
+                    fingersGone(x(0), y(0), now, cancelled = false)
+                } else {
+                    fingers.remove(id)
+                    gesture.onPointerUp(fingers.size, x(0), y(0), now)
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                removeCallbacks(longPressRunnable)
-                gesture.onUp(
-                    event.x,
-                    event.y,
-                    event.eventTime,
-                    event.actionMasked == MotionEvent.ACTION_CANCEL,
-                )
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (fingers.isNotEmpty()) {
+                fingersGone(x(0), y(0), now, event.actionMasked == MotionEvent.ACTION_CANCEL)
             }
         }
-        return true
+    }
+
+    private fun fingersGone(x: Float, y: Float, now: Long, cancelled: Boolean) {
+        removeCallbacks(longPressRunnable)
+        fingers.clear()
+        gesture.onUp(x, y, now, cancelled)
+        if (twoFingers) zoomSettled()
+        twoFingers = false
     }
 
     private fun fromMouse(event: MotionEvent): Boolean =
@@ -574,6 +689,7 @@ class SessionSurfaceView(
                     engine.sendKey(Keys.DELETE, true)
                     engine.sendKey(Keys.DELETE, false)
                 }
+                onTyped()
                 return true
             }
 
@@ -585,12 +701,16 @@ class SessionSurfaceView(
             override fun performEditorAction(actionCode: Int): Boolean {
                 engine.sendKey(Keys.ENTER, true)
                 engine.sendKey(Keys.ENTER, false)
+                onTyped()
                 return true
             }
         }
     }
 
     private fun sendCommittedText(text: String) {
+        // Keys go with the modifiers held for them; what is pasted instead must not.
+        val typed = text.all { it == '\n' || Keys.forChar(it) != null }
+        if (!typed) onTyped()
         val lines = text.split('\n')
         lines.forEachIndexed { i, line ->
             if (line.isNotEmpty()) engine.sendText(line)
@@ -599,6 +719,7 @@ class SessionSurfaceView(
                 engine.sendKey(Keys.ENTER, false)
             }
         }
+        if (typed) onTyped()
     }
 
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean =
@@ -687,6 +808,7 @@ class SessionSurfaceView(
             event.keyCode !in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9
         ) {
             engine.sendKey(code, down)
+            if (!down) onTyped()
             return true
         }
         if (down && event.unicodeChar != 0) {
@@ -712,9 +834,15 @@ class SessionSurfaceView(
             setWillNotDraw(false)
         }
 
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            handleFingers(event)
+            return true
+        }
+
         override fun onDraw(canvas: Canvas) {
-            if (cursorInVideo || gameMode) return
-            if (gesture.mode != TouchMode.Trackpad && !mouseInUse && !virtualMouseOpen) return
+            if (cursorInVideo || gameMode || viewOnly) return
+            if (gesture.mode != TouchMode.Trackpad && !mouseInUse) return
             val s = layout.shown()
             if (s.width <= 0f || s.height <= 0f) return
             val px = s.left + gesture.pointerX * s.width
@@ -754,6 +882,13 @@ class SessionSurfaceView(
 
     companion object {
         private const val RIGHT_AS_BACK_MS = 300L
+
+        /** Room kept around the pointer when the picture moves with it. */
+        private const val SIGHT_MARGIN_DP = 48f
+
+        private const val BUTTON_DP = 52f
+        private const val WHEEL_WIDTH_DP = 30f
+        private const val WHEEL_HEIGHT_DP = 114f
 
         private val BUTTON_MAP = listOf(
             MotionEvent.BUTTON_PRIMARY to UulanNative.BUTTON_LEFT,
