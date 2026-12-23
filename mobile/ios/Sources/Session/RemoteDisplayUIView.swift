@@ -64,7 +64,9 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     private let cursorLayer = CALayer()
     let softKeyboardProxy = SoftKeyboardProxyView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
 
-    private var streamSize: CGSize
+    private var streamSize: CGSize {
+        didSet { if streamSize != oldValue { setNeedsLayout() } }
+    }
     private var currentCursor: RemoteCursorShape?
     /// Normalized remote pointer position in 0...65535.
     private var cursorNormalized = CGPoint(x: 32768, y: 32768)
