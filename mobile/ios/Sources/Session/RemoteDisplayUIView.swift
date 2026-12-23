@@ -311,8 +311,11 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     // MARK: - What the host is asked for
 
+    /// The pixels the picture takes at this zoom: the view's own, times the zoom. The host sends the
+    /// smallest stream that fills them and never more than its screen has. With the view's own alone,
+    /// a phone held upright got a 1080-wide picture and enlarged that when zoomed in: a blur.
     private var wantedViewport: (Int, Int) {
-        let k = window?.screen.scale ?? UIScreen.main.scale
+        let k = (window?.screen.scale ?? UIScreen.main.scale) * max(zoomScale, 1)
         return (Int((bounds.width * k).rounded()), Int((bounds.height * k).rounded()))
     }
 
