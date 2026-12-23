@@ -66,8 +66,9 @@ usage: uulan                      open the main window
   --seconds N         with --headless: exit after N seconds
   --discover          list uulan hosts on the LAN and exit
 
-       uulan --host --password PW [--port N]
+       uulan --host --password PW [--port N] [--web]
                       share this computer's screen without the main window
+                      (--web: also to browsers, at https://ADDRESS:PORT+3/)
        uulan --install-service | --uninstall-service [--quiet]
                       (Windows, as administrator) the system service that lets the viewer
                       see and use the lock screen, the sign-in screen and UAC prompts
@@ -463,20 +464,21 @@ fn service_command(args: &[String]) -> Option<Result<()>> {
 /// Command-line host on macOS: the same Swift host as the app's (with file transfer), no window.
 #[cfg(target_os = "macos")]
 fn run_host(args: &[String]) -> Result<()> {
-    let (mut port, mut password) = (proto::DEFAULT_PORT, String::new());
+    let (mut port, mut password, mut web) = (proto::DEFAULT_PORT, String::new(), false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
         match a.as_str() {
             "--port" => port = val("--port")?.parse()?,
             "--password" => password = val("--password")?,
+            "--web" => web = true,
             x => bail!("unknown host option {x}\n\n{USAGE}"),
         }
     }
     if password.is_empty() {
         bail!("--host needs --password");
     }
-    mac::run_host_cli(port, &password)
+    mac::run_host_cli(port, &password, web)
 }
 
 #[cfg(windows)]
@@ -488,6 +490,7 @@ fn run_host(args: &[String]) -> Result<()> {
         match a.as_str() {
             "--port" => o.port = val("--port")?.parse()?,
             "--password" => o.password = val("--password")?,
+            "--web" => o.web = true,
             "--max-fps" => o.max_fps = val("--max-fps")?.parse()?,
             "--debug" => std::env::set_var("UULAN_ENC_DEBUG", "1"),
             x => bail!("unknown host option {x}\n\n{USAGE}"),

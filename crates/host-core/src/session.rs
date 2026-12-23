@@ -10,13 +10,13 @@ use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
 use crate::server::{Server, Status};
-use crate::stream::{effective_kbps, hidden_kbps, Geometry, RegionRates};
+use crate::stream::{effective_kbps, hidden_kbps, sharp_pointer_scale, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
 use crate::udp::{Handlers, Udp};
 use crate::{log, reason};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -75,11 +75,16 @@ enum Cmd {
 pub struct SessionLink {
     token: u32,
     tcp: Mutex<TcpStream>,
+    /// The viewer behind a tunnel (`Server::tunnel`): its address, and a socket on the way there.
+    behind: Option<(SocketAddr, UdpSocket)>,
     hello_sent: AtomicBool,
     stopped: AtomicBool,
     last_keyframe_us: AtomicU64,
     video: Mutex<Option<Arc<dyn Video>>>,
     cursor_scale: AtomicU32,
+    /// The viewer wants the pointer in full detail: the display's width in its pixels (else 0).
+    sharp_pointer: AtomicBool,
+    pointer_display_w: AtomicU32,
     secure_desktop: AtomicBool,
     /// Why the session failed, and whether the viewer reconnects.
     fail: Mutex<Option<(String, bool)>>,
@@ -88,15 +93,23 @@ pub struct SessionLink {
 }
 
 impl SessionLink {
-    pub(crate) fn new(tcp: TcpStream, token: u32) -> Arc<Self> {
+    pub(crate) fn new(tcp: TcpStream, token: u32, behind: Option<SocketAddr>) -> Arc<Self> {
         Arc::new(SessionLink {
             token,
             tcp: Mutex::new(tcp),
+            behind: behind.and_then(|to| {
+                let any: IpAddr = if to.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+                let s = UdpSocket::bind((any, 0)).ok()?;
+                s.connect(to).ok()?;
+                Some((to, s))
+            }),
             hello_sent: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             last_keyframe_us: AtomicU64::new(0),
             video: Mutex::new(None),
             cursor_scale: AtomicU32::new(1f32.to_bits()),
+            sharp_pointer: AtomicBool::new(false),
+            pointer_display_w: AtomicU32::new(0),
             secure_desktop: AtomicBool::new(false),
             fail: Mutex::new(None),
             ctl: Mutex::new(None),
@@ -115,13 +128,25 @@ impl SessionLink {
 
     /// A message to the viewer on the control connection.
     pub fn send(&self, ty: u8, payload: &[u8]) -> bool {
+        let display_w = self.pointer_display_w.load(Relaxed);
         let mut s = self.tcp.lock().unwrap();
+        if ty == T_CURSOR_SHAPE && display_w != 0 {
+            return write_msg(&mut s, ty, &[payload, &display_w.to_le_bytes()].concat()).is_ok();
+        }
         write_msg(&mut s, ty, payload).is_ok()
     }
 
-    /// Stream pixels per display pixel (the pointer's size).
+    /// The pointer's pixels per display pixel: the stream's, or more for a viewer that asked.
     pub fn cursor_scale(&self) -> f32 {
         f32::from_bits(self.cursor_scale.load(Relaxed))
+    }
+
+    fn set_cursor_scale(&self, g: &Geometry) -> f32 {
+        let sharp = self.sharp_pointer.load(Relaxed);
+        let s = if sharp { sharp_pointer_scale(g.native.0) } else { g.cursor_scale() };
+        self.pointer_display_w.store(if sharp { (g.native.0 as f32 * s).round() as u32 } else { 0 }, Relaxed);
+        self.cursor_scale.store(s.to_bits(), Relaxed);
+        s
     }
 
     /// A keyframe for the viewer; at most one forced keyframe per 400 ms (they are large, and
@@ -202,15 +227,21 @@ impl SessionLink {
     }
 
     /// The viewer's address.
-    pub fn peer(&self) -> Option<std::net::SocketAddr> {
-        self.tcp.lock().unwrap().peer_addr().ok()
+    pub fn peer(&self) -> Option<SocketAddr> {
+        match &self.behind {
+            Some((viewer, _)) => Some(*viewer),
+            None => self.tcp.lock().unwrap().peer_addr().ok(),
+        }
     }
 
-    /// The control connection's socket (for the platform to look at its interface).
+    /// A socket connected to the viewer, for the platform to look at its interface.
     #[cfg(unix)]
     pub fn raw_fd(&self) -> i32 {
         use std::os::fd::AsRawFd;
-        self.tcp.lock().unwrap().as_raw_fd()
+        match &self.behind {
+            Some((_, s)) => s.as_raw_fd(),
+            None => self.tcp.lock().unwrap().as_raw_fd(),
+        }
     }
 
     /// The session's file connection, waiting up to `timeout` for the viewer to open it.
@@ -684,7 +715,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let Ok(peer) = stream.peer_addr() else { return };
     let IpAddr::V4(ip) = peer.ip() else { return };
     let _ = stream.set_nodelay(true);
-    log(format!("TCP connection from {peer}"));
+    let behind = server.behind(peer);
+    // Whom it is for: in the log and to the person at the host.
+    let viewer = match behind {
+        Some(v) => format!("{}（网页）", v.ip()),
+        None => ip.to_string(),
+    };
+    log(format!("TCP connection from {peer}{}", behind.map(|v| format!(", a web page at {v}")).unwrap_or_default()));
     let Ok(mut rd) = stream.try_clone() else { return };
     let _ = rd.set_read_timeout(Some(Duration::from_secs(10)));
     let Ok((ty, body)) = read_msg(&mut rd) else { return };
@@ -712,7 +749,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         }
     };
     if !server.password_matches(&hello.password) {
-        log(format!("wrong password from {ip}"));
+        log(format!("wrong password from {viewer}"));
         return refuse(&mut rd, 1, "");
     }
     // A viewer whose network died must not hold the send lock (and so the disconnect) for long.
@@ -725,7 +762,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let telemetry = granted & F_TELEMETRY != 0;
     let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     let token = random_token();
-    let link = SessionLink::new(stream, token);
+    let link = SessionLink::new(stream, token, behind);
     let session = Arc::new(Session {
         link: link.clone(),
         ip,
@@ -868,7 +905,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         device_id: uulan_core::device::id().to_string(),
     };
     let geometry = Geometry::new(info.native, info.base, info.size, hello.viewport);
-    link.cursor_scale.store(geometry.cursor_scale().to_bits(), Relaxed);
+    link.sharp_pointer.store(hello.stream.unwrap_or(0) & uulan_core::regions::CAP_SHARP_POINTER != 0, Relaxed);
+    let pointer_scale = link.set_cursor_scale(&geometry);
     link.send(T_HELLO_ACK, &ack.encode());
     if telemetry {
         link.send(T_STREAM_TARGETS, &hello::stream_targets(REASON_INIT, ctrl.fps(), ctrl.kbps(), ctrl.revision()));
@@ -876,7 +914,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     link.hello_sent.store(true, Relaxed);
     session.started.store(true, Relaxed);
     let status = Status {
-        peer: ip.to_string(),
+        peer: viewer.clone(),
         size: info.size,
         fps: ctrl.fps(),
         kbps: ctrl.kbps(),
@@ -885,7 +923,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         audio: granted & F_AUDIO != 0,
     };
     log(format!(
-        "session started for {ip}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
+        "session started for {viewer}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
         info.size.0,
         info.size.1,
         ctrl.fps(),
@@ -903,7 +941,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         t.event(
             "session_start",
             json!({
-                "peer": ip.to_string(),
+                "peer": viewer,
                 "display": display_name,
                 "width": info.size.0,
                 "height": info.size.1,
@@ -925,7 +963,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
     if !cursor_in_video {
         if let Some(c) = platform.start_cursor() {
-            c.set_scale(geometry.cursor_scale());
+            c.set_scale(pointer_scale);
             *session.cursor.lock().unwrap() = Some(c);
         }
     }
@@ -1110,8 +1148,7 @@ impl Control {
     }
 
     fn cursor_scale(&self) {
-        let s = self.geometry.cursor_scale();
-        self.link().cursor_scale.store(s.to_bits(), Relaxed);
+        let s = self.link().set_cursor_scale(&self.geometry);
         if let Some(c) = self.session.cursor.lock().unwrap().as_ref() {
             c.set_scale(s);
         }

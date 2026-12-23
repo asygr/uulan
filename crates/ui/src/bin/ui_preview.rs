@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| ".".into());
+    // What is clicked here must not end up in the settings of the uulan on this computer.
+    uulan_core::config::set_config_dir(out.clone().into());
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(uulan_ui::AppAssets),
@@ -46,8 +48,8 @@ fn main() {
         name: "studio-mac".into(),
         password: "246810".into(),
         display_id: 1,
-        last_used: 0,
         os: Some(OS_MAC),
+        ..Default::default()
     });
     cfg.hosts.push(SavedHost {
         addr: "192.168.1.30".into(),
@@ -145,6 +147,19 @@ fn main() {
     let path = format!("{out}/ui-host-custom-password-dark.png");
     img.save(&path).expect("save png");
     println!("{path}");
+    // 网页控制, switched on with a click and off again.
+    for (on, name) in [(true, "on"), (false, "off")] {
+        cx.update_window(tall, |_, window, cx| window.click("host-web", cx)).unwrap();
+        cx.run_until_parked();
+        let (web, port) = cx.update(|cx| (state.read(cx).cfg.host.web, state.read(cx).host_web));
+        assert_eq!((web, port), (on, on.then_some(47803)), "the switch for the web page");
+        cx.update_window(tall, |_, window, cx| window.render_frame(cx)).unwrap();
+        let img = cx.capture_screenshot(tall).expect("offscreen rendering");
+        let path = format!("{out}/ui-host-web-{name}-dark.png");
+        img.save(&path).expect("save png");
+        println!("{path}");
+    }
+
     cx.update_window(tall, |_, window, _| window.remove_window()).unwrap();
     cx.run_until_parked();
 
@@ -280,6 +295,12 @@ impl uulan_ui::HostBackend for FakeHost {
     fn stop(&self) {}
     fn disconnect(&self) {}
     fn set_password(&self, _: &str) {}
+    fn has_web(&self) -> bool {
+        true
+    }
+    fn set_web(&self, on: bool) -> Result<Option<u16>, String> {
+        Ok(on.then_some(47803))
+    }
     fn permissions(&self) -> Vec<uulan_ui::Permission> {
         if WINDOWS_NO_MONITOR.load(std::sync::atomic::Ordering::Relaxed) {
             return vec![

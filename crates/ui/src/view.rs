@@ -1364,6 +1364,7 @@ impl MainView {
         let (perm_top, perm_bottom) =
             if needs_perm || warning.is_some() { (perm_block, None) } else { (None, perm_block) };
         let privacy = self.privacy_block(cx);
+        let web = self.web_block(cx);
         v_flex()
             .gap_5()
             .child(page_header("本机", "让其他设备控制这台电脑", None, &theme))
@@ -1406,6 +1407,7 @@ impl MainView {
                         .child(info_row("密码", pw_row, false, &theme)),
                 ),
             )
+            .children(web)
             .child(privacy)
             .children(perm_bottom)
             .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(windows) {
@@ -1414,6 +1416,63 @@ impl MainView {
                 "对方连不上时，检查 系统设置 › 网络 › 防火墙 是否阻止了传入连接。"
             }))
             .into_any_element()
+    }
+
+    /// 网页控制: the switch, and where to go with a browser while it is on.
+    fn web_block(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let s = self.state.read(cx);
+        if !s.platform.host.as_ref().is_some_and(|h| h.has_web()) {
+            return None;
+        }
+        let (wanted, port, error, host_on) = (s.cfg.host.web, s.host_web, s.host_web_error.clone(), s.host_on);
+        let mut g = group(&theme).child(setting_row(
+            "允许用浏览器控制这台电脑",
+            Some("手机、平板或别的电脑不用装 uulan，在浏览器里打开网址、输入上面的密码就能控制。打开网页的设备还能经过这台电脑，连接同一局域网里其他开着 uulan 的电脑（同样要输入那台的密码）。".into()),
+            Switch::new("host-web").checked(wanted).on_click(cx.listener(|this, c: &bool, _, cx| {
+                let c = *c;
+                this.state.update(cx, |s, cx| s.set_host_web(c, cx));
+            })),
+            true,
+            &theme,
+        ));
+        if let Some(port) = port {
+            let urls = s.local_addresses().into_iter().map(|(a, kind)| (format!("https://{a}:{port}"), kind)).collect::<Vec<_>>();
+            let rows = urls.into_iter().enumerate().map(|(i, (url, kind))| {
+                let copied = url.clone();
+                h_flex()
+                    .gap_2()
+                    .child(div().font_family(theme.mono_font_family.clone()).text_sm().child(url))
+                    .when(!kind.is_empty(), |d| d.child(tag(kind, &theme)))
+                    .child(
+                        Button::new(("web-copy", i))
+                            .icon(IconName::Copy)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("复制网址")
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))),
+                    )
+            });
+            g = g.child(info_row("网址", v_flex().gap_1().children(rows), false, &theme)).child(
+                div().px_4().py_3().border_t_1().border_color(theme.border).text_sm().text_color(theme.muted_foreground).child(
+                    "第一次打开时，浏览器会说连接不安全：证书是这台电脑自己生成的，没有机构担保。点「高级」，再选继续访问即可；画面和操作都是加密传输的。",
+                ),
+            );
+        } else if let Some(why) = error {
+            g = g.child(div().px_4().py_3().border_t_1().border_color(theme.border).text_sm().text_color(theme.danger).child(why));
+        } else if wanted && !host_on {
+            g = g.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("先打开上面的「允许其他设备控制这台电脑」。"),
+            );
+        }
+        Some(v_flex().gap_2().child(section("网页控制", &theme)).child(g).into_any_element())
     }
 
     fn settings_page(&mut self, cx: &mut Context<Self>) -> AnyElement {

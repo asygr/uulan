@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -16,7 +17,7 @@ pub(super) struct Shape {
     pub bgra: Vec<u8>,
 }
 
-/// `scale` holds the f32 bits of stream pixels per desktop pixel. `send(type, payload)`.
+/// `scale` holds the f32 bits of the pointer's pixels per desktop pixel. `send(type, payload)`.
 pub fn run(stop: &AtomicBool, scale: &AtomicU32, send: impl Fn(u8, Vec<u8>)) {
     let mut last_key = (usize::MAX, 0u32);
     let mut last_id = 0u32;
@@ -90,8 +91,9 @@ pub(super) unsafe fn render(h: HCURSOR, scale: f32, stroke: u32) -> Option<Shape
     }
     let (sw, sh) = (sw as u32, sh as u32);
     let scale = if scale.is_finite() && scale > 0.05 { scale } else { 1.0 };
-    let tw = ((sw as f32 * scale).round() as u32).clamp(8, 128);
-    let th = ((sh as f32 * scale).round() as u32).clamp(8, 128);
+    let limit = (64.0 * scale).max(128.0) as u32;
+    let tw = ((sw as f32 * scale).round() as u32).clamp(8, limit);
+    let th = ((sh as f32 * scale).round() as u32).clamp(8, limit);
     let (own, invert) = picture(h, sw, sh)?;
     let bgra = if invert.contains(&true) {
         // Not left to GDI: made smaller by it, the text pointer loses its one-pixel lines, all
@@ -100,7 +102,13 @@ pub(super) unsafe fn render(h: HCURSOR, scale: f32, stroke: u32) -> Option<Shape
     } else if (tw, th) == (sw, sh) {
         own
     } else {
-        picture(h, tw, th)?.0
+        // Larger than it is: from its file, where that has a larger one.
+        let larger = if tw > sw { CopyImage(HANDLE(h.0), IMAGE_CURSOR, tw as i32, th as i32, LR_COPYFROMRESOURCE).ok() } else { None };
+        let drawn = picture(larger.map_or(h, |l| HCURSOR(l.0)), tw, th);
+        if let Some(l) = larger {
+            let _ = DestroyCursor(HCURSOR(l.0));
+        }
+        drawn?.0
     };
     let hot = (
         (ii.xHotspot as f32 * tw as f32 / sw as f32) as u32,
@@ -177,8 +185,8 @@ mod tests {
 
     #[test]
     fn the_text_pointer_is_seen_at_every_scale() {
-        // A 1440p desktop sent as 1080p, a 4K one as 1080p and 720p.
-        for scale in [1.0, 0.75, 0.5, 1.0 / 3.0] {
+        // A 1440p desktop sent as 1080p, a 4K one as 1080p and 720p; in full detail for a phone.
+        for scale in [1.0, 0.75, 0.5, 1.0 / 3.0, 2.0, 4.0] {
             for (name, id) in [("text", IDC_IBEAM), ("cross", IDC_CROSS), ("arrow", IDC_ARROW)] {
                 let s = unsafe { render(LoadCursorW(None, id).unwrap(), scale, 1) }.unwrap();
                 let dark = s.bgra.chunks_exact(4).filter(|p| p[3] > 128 && p[1] < 128).count();

@@ -199,6 +199,9 @@ pub struct AppState {
     /// The host backend's Permission::warning, while that permission is missing (watched).
     perm_warning: Option<PermissionWarning>,
     pub host_error: Option<String>,
+    /// The web viewer's port while it is on; why it couldn't be turned on.
+    pub host_web: Option<u16>,
+    pub host_web_error: Option<String>,
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     pub log_export: LogExport,
@@ -317,6 +320,8 @@ impl AppState {
             host_peer: None,
             perm_warning: None,
             host_error: None,
+            host_web: None,
+            host_web_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
@@ -350,6 +355,8 @@ impl AppState {
             host_peer: None,
             perm_warning: None,
             host_error: None,
+            host_web: None,
+            host_web_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
@@ -956,6 +963,7 @@ impl AppState {
             Ok(()) => {
                 self.host_on = true;
                 self.host_error = None;
+                self.apply_host_web();
             }
             Err(e) => {
                 self.host_on = false;
@@ -985,9 +993,28 @@ impl AppState {
             self.host_on = false;
             self.host_peer = None;
             self.host_error = None;
+            self.apply_host_web();
             self.cfg.host.enabled = false;
         }
         self.cfg.save();
+        cx.notify();
+    }
+
+    /// 允许网页控制 as the switch says.
+    fn apply_host_web(&mut self) {
+        let on = self.cfg.host.web && self.host_on;
+        let r = self.host().map_or(Ok(None), |h| h.set_web(on));
+        (self.host_web, self.host_web_error) = match r {
+            Ok(port) => (port, None),
+            Err(why) => (None, Some(why)),
+        };
+    }
+
+    pub fn set_host_web(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.cfg.host.web = on;
+        // The Windows system host takes it from the saved config.
+        self.cfg.save();
+        self.apply_host_web();
         cx.notify();
     }
 

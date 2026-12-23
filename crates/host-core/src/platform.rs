@@ -239,7 +239,7 @@ pub trait Input: Send + Sync {
 }
 
 pub trait Cursor: Send {
-    /// Stream pixels per display pixel: how big the pointer is drawn.
+    /// The pointer's pixels per display pixel: how big it is drawn.
     fn set_scale(&self, scale: f32);
     fn stop(&self);
 }

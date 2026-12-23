@@ -1,6 +1,6 @@
-//! The in-session toolbar, menus, hotkeys and key combos, defined once for both viewers
+//! The in-session toolbar, menus, hotkeys and key combos, defined once for all viewers
 //! (UI_SPEC.md). Windows (client/src/win) draws them with Win32, the Mac viewer with AppKit
-//! (the Mac glue sends `to_json` of these to the Swift side). Command ids are stable: Windows
+//! (the Mac glue sends `to_json` of these to the Swift side), the web viewer with HTML (same JSON). Command ids are stable: Windows
 //! uses them as menu ids, the Mac viewer as NSMenuItem tags and in its events.
 
 use crate::config::{CodecPref, Quality, Resolution, Settings, FPS_CHOICES};
@@ -14,14 +14,27 @@ use serde_json::{json, Value};
 pub enum Viewer {
     Windows,
     Mac,
+    /// In a browser. `mac`: with Apple's keys; `regions`: it can compose region updates,
+    /// `regions_444`: with full chroma too.
+    Web { mac: bool, regions: bool, regions_444: bool },
 }
 
 impl Viewer {
+    /// Whose keys it has.
     fn os(self) -> u8 {
         match self {
-            Viewer::Windows => OS_WINDOWS,
-            Viewer::Mac => OS_MAC,
+            Viewer::Windows | Viewer::Web { mac: false, .. } => OS_WINDOWS,
+            Viewer::Mac | Viewer::Web { mac: true, .. } => OS_MAC,
         }
+    }
+
+    fn composes_regions(self) -> bool {
+        !matches!(self, Viewer::Web { regions: false, .. })
+    }
+
+    /// Region updates bring it full chroma whatever its decoder.
+    fn composes_444(self) -> bool {
+        !matches!(self, Viewer::Web { regions_444: false, .. })
     }
 }
 
@@ -65,7 +78,8 @@ pub enum Cmd {
     PullFiles,
     /// Stop the file transfers under way, both directions.
     CancelFiles,
-    /// Pick folders and send them to the host (Windows: its picker does files or folders).
+    /// Pick folders and send them to the host (Windows and browsers: their picker does files or
+    /// folders).
     SendFolder,
     /// Browse the host's files and download what is picked.
     BrowseFiles,
@@ -185,9 +199,10 @@ pub fn hotkey(letter: char) -> Option<Action> {
 }
 
 fn hotkey_text(viewer: Viewer, k: char) -> String {
-    match viewer {
-        Viewer::Windows => format!("Ctrl+Alt+Shift+{k}"),
-        Viewer::Mac => format!("⌃⌥⇧{k}"),
+    if viewer.os() == OS_MAC {
+        format!("⌃⌥⇧{k}")
+    } else {
+        format!("Ctrl+Alt+Shift+{k}")
     }
 }
 
@@ -327,9 +342,10 @@ impl State<'_> {
     }
 
     fn swap_label(&self) -> &'static str {
-        match self.viewer {
-            Viewer::Windows => "Ctrl 与 Command 互换",
-            Viewer::Mac => "⌘ 与 Control 互换",
+        if self.viewer.os() == OS_MAC {
+            "⌘ 与 Control 互换"
+        } else {
+            "Ctrl 与 Command 互换"
         }
     }
 
@@ -344,7 +360,7 @@ impl State<'_> {
 
     /// The host sends region updates of a stream in this codec (assumed as in [`Self::can`]).
     fn sends_regions(&self, hevc: bool) -> bool {
-        self.stream.is_none_or(|s| proto::sends_regions(s.caps, hevc))
+        self.viewer.composes_regions() && self.stream.is_none_or(|s| proto::sends_regions(s.caps, hevc))
     }
 
     /// The codec with region updates or 4:4:4 on: HEVC unless H.264 was picked or is all there is.
@@ -506,7 +522,8 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
         .iter()
         .map(|q| {
             let label = if *q == Quality::Custom {
-                format!("自定义（{} Mbit/s，在主窗口「设备」页修改）", s.custom_mbps)
+                let place = if matches!(st.viewer, Viewer::Web { .. }) { "连接页" } else { "主窗口「设备」页" };
+                format!("自定义（{} Mbit/s，在{place}修改）", s.custom_mbps)
             } else {
                 s.quality_label(*q, native)
             };
@@ -522,6 +539,7 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
                 let note = match st.viewer {
                     Viewer::Windows => "（显卡不支持 HEVC 解码）",
                     Viewer::Mac => "（这台 Mac 不能硬件解码）",
+                    Viewer::Web { .. } => "（这个浏览器不能解码 HEVC）",
                 };
                 Entry::cmd(format!("{}{note}", c.label()), Cmd::Codec(*c), s.codec == *c).disabled()
             } else {
@@ -547,7 +565,7 @@ fn max_resolution_entry(st: &State, icon: Option<Icon>) -> Entry {
 fn combo_items(st: &State, out: &mut Vec<Entry>) {
     let mac_host = st.host_os() == OS_MAC;
     for (k, c) in combos(st.host_os()).iter().enumerate() {
-        let keys = if mac_host && st.viewer == Viewer::Windows { mac_keys_for_windows(c.keys) } else { c.keys.to_string() };
+        let keys = if mac_host && st.viewer.os() == OS_WINDOWS { mac_keys_for_windows(c.keys) } else { c.keys.to_string() };
         out.push(Entry::Item { label: c.label.into(), cmd: Some(Cmd::Combo(k)), checked: false, enabled: true, keys: Some(keys), icon: None });
     }
 }
@@ -556,7 +574,7 @@ fn combo_items(st: &State, out: &mut Vec<Entry>) {
 /// download some, take what is copied over there, stop what is under way.
 fn file_items(st: &State) -> Vec<Entry> {
     let mut out = vec![Entry::cmd("发送文件…", Cmd::SendFiles, false)];
-    if st.viewer == Viewer::Windows {
+    if st.viewer != Viewer::Mac {
         out.push(Entry::cmd("发送文件夹…", Cmd::SendFolder, false));
     }
     out.push(Entry::cmd("从对方下载…", Cmd::BrowseFiles, false));
@@ -577,7 +595,7 @@ pub fn codec_name(hevc: bool, chroma_444: bool, regions: bool) -> String {
 fn chroma_444_entry(st: &State) -> Entry {
     const NAME: &str = "4:4:4 清晰文字（办公/代码）";
     // Region updates come as 4:2:0 video whatever the canvas' chroma: any codec and decoder will do.
-    let regions = st.sends_regions(st.hevc());
+    let regions = st.sends_regions(st.hevc()) && st.viewer.composes_444();
     let why = match st.hevc() {
         _ if regions && st.settings.regions => None,
         false => Some("仅 H.265 支持 4:4:4"),
@@ -598,7 +616,9 @@ fn regions_entry(st: &State) -> Entry {
     if st.sends_regions(st.hevc()) {
         return Entry::cmd(NAME, Cmd::Regions, st.settings.regions);
     }
-    let why = if st.sends_regions(true) { "对方的版本只支持 H.265" } else { "需要新版 Mac 被控端" };
+    let why = if !st.viewer.composes_regions() {
+        "这个浏览器的显卡接口不够用"
+    } else if st.sends_regions(true) { "对方的版本只支持 H.265" } else { "需要新版 Mac 被控端" };
     Entry::cmd(format!("{NAME}（{why}）"), Cmd::Regions, false).disabled()
 }
 
@@ -709,7 +729,9 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             let (fs, fs_icon) =
                 if st.fullscreen { ("退出全屏", Icon::ExitFullscreen) } else { ("全屏", Icon::Fullscreen) };
             out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(v).with_icon(fs_icon));
-            out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
+            if !matches!(v, Viewer::Web { .. }) {
+                out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
+            }
             out.push(Entry::cmd("断开连接", Cmd::Disconnect, false).with_icon(Icon::Disconnect));
         }
     }
@@ -894,7 +916,7 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
     })
 }
 
-// ---- JSON for the Mac viewer ----
+// ---- JSON for the Mac and web viewers ----
 
 pub fn entries_json(entries: &[Entry]) -> Value {
     Value::Array(
@@ -953,7 +975,7 @@ pub fn stream_options_json() -> Value {
     })
 }
 
-/// Everything the Mac viewer draws: menus, toolbar, combos (with scancodes), local settings.
+/// Everything the Mac and web viewers draw: menus, toolbar, combos (with scancodes), local settings.
 pub fn ui_json(st: &State) -> Value {
     let tools = Value::Array(
         toolbar(st)

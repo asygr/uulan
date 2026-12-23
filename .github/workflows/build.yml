@@ -48,10 +48,10 @@ jobs:
           xcodebuild -version
           swift --version
 
-      # x86_64: the app for Intel Macs, built here too.
+      # x86_64: the app for Intel Macs, built here too. wasm32: the web viewer (crates/web/build.rs).
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin
+          targets: x86_64-apple-darwin, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-xcode27.2
@@ -147,6 +147,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows

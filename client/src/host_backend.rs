@@ -90,6 +90,21 @@ impl uulan_ui::HostBackend for WinHost {
         }
     }
 
+    fn set_web(&self, on: bool) -> Result<Option<u16>, String> {
+        let g = self.server.lock().unwrap();
+        let Some(s) = g.as_ref() else {
+            // The system host does as the saved settings say.
+            let port = uulan_core::config::Config::load().host.port;
+            return Ok(on.then_some(port + uulan_web::PORT_ABOVE));
+        };
+        let dir = app_dir().unwrap_or_else(std::env::temp_dir);
+        s.set_web(on, &dir).map_err(|e| format!("{e:#}"))
+    }
+
+    fn has_web(&self) -> bool {
+        uulan_web::available()
+    }
+
     fn disconnect(&self) {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
             return s.disconnect();

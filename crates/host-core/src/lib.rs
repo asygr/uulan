@@ -36,7 +36,8 @@ pub mod udp;
 pub mod wheel;
 
 pub use platform::*;
-pub use server::{Options, Server, Status};
+pub use server::{Options, Server, Status, Tunnel};
+pub use udp::raise_priority;
 
 use std::sync::OnceLock;
 
