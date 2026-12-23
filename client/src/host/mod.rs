@@ -17,6 +17,7 @@ mod input;
 mod mouse;
 pub(crate) use input::self_elevated;
 mod nvenc;
+mod places;
 mod platform;
 mod qsv;
 mod qsv_sys;

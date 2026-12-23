@@ -9,6 +9,7 @@
 
 use super::displays::{self, Display, Target};
 use super::log;
+use super::places::Places;
 use super::vdisplay::{self, Spec};
 use anyhow::{anyhow, bail, Result};
 use std::time::{Duration, Instant};
@@ -158,6 +159,7 @@ pub struct Dark {
     saved: Option<Layout>,
     /// Plugged in, but not on the desktop when it began: they stay off after it, too.
     off: Vec<Target>,
+    places: Places,
     /// The virtual monitor, and what it was asked to be.
     hold: Option<vdisplay::Hold>,
     pub spec: Spec,
@@ -180,12 +182,13 @@ impl Dark {
         // The system host: the display layout is set from the input desktop.
         super::desktop::follow();
         // As it is now: for the virtual ones, Windows may move the others, and turn on what is off.
-        let (off, saved) = (displays::left_out(), real_ones(None));
+        let (off, saved, places) = (displays::left_out(), real_ones(None), Places::note());
         let hold = vdisplay::acquire(spec, own, true)?;
         // (Another program's that was on already is one of them, but not one to turn off.)
         let saved = saved.filter(|l| l.paths.iter().any(|p| displays::target_of(p) != hold.target()));
-        let dark = Dark { saved, off, hold: Some(hold), spec, again: Vec::new(), failing: None };
+        let dark = Dark { saved, off, places, hold: Some(hold), spec, again: Vec::new(), failing: None };
         let on = dark.alone()?;
+        dark.places.keep_open();
         if let Some(l) = &dark.saved {
             log(format!("displays off: {} monitor(s), streaming the virtual one", l.paths.len()));
         }
@@ -292,6 +295,9 @@ impl Dark {
         }
         // Before the virtual monitor goes: there must always be one left.
         let back = wait_for(Duration::from_secs(5), |_| real_on()).is_some();
+        if back {
+            self.places.put_back();
+        }
         log(if back { "displays back on" } else { "displays back: no real monitor after 5 s" });
         back
     }
