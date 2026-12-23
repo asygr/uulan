@@ -34,6 +34,7 @@ import com.uulan.app.core.SessionEngine
 import com.uulan.app.core.UulanNative
 import com.uulan.app.input.Keys
 import com.uulan.app.input.PictureLayout
+import com.uulan.app.input.PictureRequest
 import com.uulan.app.input.TouchGestureStateMachine
 import com.uulan.app.media.Renderer
 import com.uulan.app.media.VideoDecoder
@@ -85,7 +86,7 @@ class SessionSurfaceView(
     /** The fingers on the picture itself, in the order they came down. */
     private val fingers = ArrayList<Int>()
     private var twoFingers = false
-    /** The view and zoom the picture was last asked for at. */
+    /** The view and zoom the picture was last asked for at (see PictureRequest). */
     private var requested = Triple(0, 0, 1f)
     private var publishedZoom = 1f
     private var zoomAnimator: ValueAnimator? = null
@@ -357,7 +358,7 @@ class SessionSurfaceView(
         val sameView = w == width && h == height
         if (sameView && layout.zoom == zoom) return
         val coarser = sameView && layout.zoom < zoom
-        postDelayed(requestPictureRunnable, if (coarser) 1500L else 200L)
+        postDelayed(requestPictureRunnable, if (coarser) PictureRequest.COARSER_AFTER_MS else PictureRequest.SHARPER_AFTER_MS)
     }
 
     fun showSoftKeyboard(show: Boolean) {

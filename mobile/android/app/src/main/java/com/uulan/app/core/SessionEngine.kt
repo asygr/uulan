@@ -20,6 +20,7 @@ import android.provider.OpenableColumns
 import android.view.Display
 import com.uulan.app.input.DisplaySwitcher
 import com.uulan.app.input.Keys
+import com.uulan.app.input.PictureRequest
 import com.uulan.app.media.AudioPlayer
 import com.uulan.app.media.DeviceCodecSummary
 import com.uulan.app.media.DeviceCodecs
@@ -156,7 +157,7 @@ class SessionEngine private constructor(context: Context) {
     private val hostClipGen = java.util.concurrent.atomic.AtomicLong(0)
     /** The picture copied on the host that we put on the clipboard / the last one sent: not sent (again). */
     @Volatile private var lastClipImageUri: Uri? = null
-    /** What the picture is asked for at : kept for the next connection too. */
+    /** What the picture is asked for at (PictureRequest): kept for the next connection too. */
     @Volatile private var viewportWidth: Int = 0
     @Volatile private var viewportHeight: Int = 0
     /** Where it is shown: the view and its zoom. */
@@ -1185,7 +1186,11 @@ class SessionEngine private constructor(context: Context) {
 
     private fun requestPictureSize(info: SessionInfo?) {
         val (w, h) = viewSize
-        val (pw, ph) = w to h
+        val display = info?.displays?.find { it.id == info.displayId }
+        val mime = if (info?.hevc == true) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val (pw, ph) = PictureRequest.size(w, h, viewZoom, display?.width ?: 0, display?.height ?: 0) { sw, sh ->
+            DeviceCodecs.decodesInTime(mime, sw, sh, info?.fps ?: 60)
+        }
         if (pw <= 0 || ph <= 0 || (pw == viewportWidth && ph == viewportHeight)) return
         viewportWidth = pw
         viewportHeight = ph

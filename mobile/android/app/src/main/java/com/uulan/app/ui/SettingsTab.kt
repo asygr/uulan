@@ -177,7 +177,7 @@ fun SettingsTab(
                     )
                     WindowDropdownPreference(
                         title = "传输分辨率上限",
-                        summary = "默认按手机屏幕的大小传。对方显卡编码太慢、帧率上不去时可以限制",
+                        summary = "默认按手机屏幕的大小传，放大时自动更清楚。对方显卡编码太慢、帧率上不去时可以限制",
                         items = Resolution.entries.map { it.label },
                         selectedIndex = Resolution.entries.indexOf(settings.maxResolution).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
