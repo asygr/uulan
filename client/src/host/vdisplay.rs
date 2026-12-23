@@ -520,7 +520,17 @@ pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
         if !comp.is_null() {
             remember(VDD_INF, Some(&comp.to_string().unwrap_or_default()));
         }
-        let there = find()?.1.ours.len();
+        // Installing it once more would turn every one of them on and off again, monitors and all, for ten
+        // seconds: enough for NVIDIA's background programs to crash.
+        let version = std::fs::read(&inf).ok().and_then(|b| inf_version(&b));
+        let (set, found) = find()?;
+        let there = found.ours.len();
+        if version.is_some() && there >= DEVICES && found.ours.iter().all(|d| problem_code(&d.data).is_none() && driver_version(&set, &d.data) == version) {
+            for d in found.on() {
+                set_state(&set, &d.data, false)?;
+            }
+            return Ok(());
+        }
         for _ in there..DEVICES {
             let list = DevSet(SetupDiCreateDeviceInfoList(Some(&GUID_DEVCLASS_DISPLAY), HWND::default())?);
             let mut d = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
@@ -557,6 +567,28 @@ pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The version in a driver package's INF (`DriverVer = 12/03/2026,26.12.3.103`).
+fn inf_version(inf: &[u8]) -> Option<String> {
+    let text = match inf {
+        [0xff, 0xfe, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        _ => String::from_utf8_lossy(inf).into_owned(),
+    };
+    let value = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case("DriverVer"))?.1;
+    let version = value.split(';').next()?.split_once(',')?.1.trim();
+    (!version.is_empty()).then(|| version.into())
+}
+
+/// The version of the driver installed on a device. None: there is none.
+unsafe fn driver_version(set: &DevSet, d: &SP_DEVINFO_DATA) -> Option<String> {
+    let key = SetupDiOpenDevRegKey(set.0, d, DICS_FLAG_GLOBAL.0, 0, DIREG_DRV, KEY_READ.0).ok()?;
+    let mut buf = [0u16; 64];
+    let mut len = (buf.len() * 2) as u32;
+    let r = RegQueryValueExW(key, windows::core::w!("DriverVersion"), None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut len));
+    let _ = RegCloseKey(key);
+    r.ok().ok()?;
+    Some(String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]))
 }
 
 unsafe fn remove_devices() -> Result<()> {
@@ -1191,6 +1223,15 @@ mod tests {
         assert_eq!(closest(&[m(1920, 1080, 30), m(1920, 1080, 90), m(1920, 1080, 240)], m(1920, 1080, 60)), Some(m(1920, 1080, 90)));
         assert_eq!(closest(&[m(1920, 1080, 30), m(1920, 1080, 50)], m(1920, 1080, 60)), Some(m(1920, 1080, 50)));
         assert_eq!(closest(&[], m(1920, 1080, 60)), None);
+    }
+
+    #[test]
+    fn the_drivers_version_in_its_package() {
+        let inf = "; MttVDD.inf\r\n[Version]\r\nCatalogFile=MttVDD.cat\r\nDriverVer = 12/03/2026,26.12.3.103 ; stamped\r\n";
+        let wide: Vec<u8> = [0xff, 0xfe].into_iter().chain(inf.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(inf_version(&wide).as_deref(), Some("26.12.3.103"));
+        assert_eq!(inf_version(inf.as_bytes()).as_deref(), Some("26.12.3.103"));
+        assert_eq!(inf_version(b"DriverVer=12/03/2026\r\n"), None);
     }
 
     #[test]
