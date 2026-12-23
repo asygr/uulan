@@ -22,7 +22,7 @@ final class PrivacyScreen {
 
     private var windows: [CoverWindow] = []
     /// Covered whether or not a display is there now: where they were when the cover went up (one that
-    /// comes back is covered from its first picture).
+    /// comes back is covered from its first picture), or are about to be (`expect`).
     private var places: [CGRect] = []
     private var screenObserver: NSObjectProtocol?
     private var image: CGImage?
@@ -84,6 +84,20 @@ final class PrivacyScreen {
         updatePointer()
     }
 
+    /// The displays are about to change: where they will be (as CGDisplayBounds tells it) is covered
+    /// already, too. Windows that follow the change are half a second to two seconds late. `captured`:
+    /// the picture goes on meanwhile, and new windows are seen only once they are left out of it. Any
+    /// thread; returns when they are up.
+    static func expect(_ frames: [CGRect], captured: Bool = false) {
+        onMainWait(1, ()) {
+            guard shared.isShown else { return }
+            shared.places = frames
+            shared.build()
+            if !captured { shared.reveal() }
+            shared.onLayoutChange?(shared.windowIDs)
+        }
+    }
+
     private func updatePointer() {
         guard hidePointer != pointerHidden else { return }
         if hidePointer {
@@ -122,7 +136,8 @@ final class PrivacyScreen {
             return true
         }
         let was = isDark, n = darken()
-        isDark = n > 0
+        // (A Mac without a display shows nothing anyway. One plugged in later goes dark, too.)
+        isDark = n > 0 || VirtualScreen.realOnlineDisplays().isEmpty
         guard isDark else { return false }
         staysDark()
         guard !was else { return true }

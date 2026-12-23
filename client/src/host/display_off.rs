@@ -64,7 +64,7 @@ fn wait_for(d: Duration, done: impl Fn(&[Display]) -> bool) -> Option<Vec<Displa
         if Instant::now() >= end {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(30));
     }
 }
 
@@ -88,44 +88,73 @@ pub fn add(target: Target) -> Result<()> {
     apply(Some(&l), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)
 }
 
-/// Turns every monitor but `target` off, which is then at the desktop's origin. Returns how many,
-/// and the layout before.
-pub fn only(target: Target) -> Result<(usize, Layout)> {
-    let before = query(QDC_ONLY_ACTIVE_PATHS)?;
-    let mut off = before.clone();
-    let mut kept = 0;
-    for p in off.paths.iter_mut() {
-        if displays::target_of(p) == target {
-            kept += 1;
-            let i = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
-            if let Some(m) = off.modes.get_mut(i).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
-                m.Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
-            }
-        } else {
-            p.flags &= !DISPLAYCONFIG_PATH_ACTIVE;
-            p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-            p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+/// Monitor `target` alone on the desktop, at `mode`: the others are off (it may be one of those that
+/// were off so far). Returns how many went off.
+pub fn only(target: Target, mode: Spec) -> Result<usize> {
+    let all = query(QDC_ALL_PATHS)?;
+    let source = |p: &DISPLAYCONFIG_PATH_INFO| (p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart, p.sourceInfo.id);
+    let (on, off): (Vec<_>, Vec<_>) = all.paths.into_iter().partition(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0);
+    let others = on.iter().filter(|p| displays::target_of(p) != target).count();
+    let mut p = match on.iter().find(|p| displays::target_of(p) == target) {
+        Some(_) if others == 0 => return Ok(0),
+        Some(p) => *p,
+        None => {
+            let there = off.iter().filter(|p| displays::target_of(p) == target && p.targetInfo.targetAvailable.as_bool());
+            // Rather not from a source that shows something now.
+            *there.min_by_key(|p| on.iter().any(|q| source(q) == source(p))).ok_or_else(|| anyhow!("虚拟显示器没有接上"))?
         }
+    };
+    p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+    p.sourceInfo.Anonymous.modeInfoIdx = 0;
+    p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL { Numerator: mode.hz, Denominator: 1 };
+    p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+    let source = DISPLAYCONFIG_MODE_INFO {
+        infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        id: p.sourceInfo.id,
+        adapterId: p.sourceInfo.adapterId,
+        Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+            sourceMode: DISPLAYCONFIG_SOURCE_MODE {
+                width: mode.width,
+                height: mode.height,
+                pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+                position: POINTL { x: 0, y: 0 },
+            },
+        },
+    };
+    // What isn't in the list goes off.
+    let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+    let r = apply(Some(&Layout { paths: vec![p], modes: vec![source] }), flags).or_else(|e| {
+        log(format!("displays off: {e:#}; again in the mode Windows picks"));
+        p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.targetInfo.refreshRate = Default::default();
+        p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        apply(Some(&Layout { paths: vec![p], modes: Vec::new() }), flags)
+    });
+    r.map_err(|e| anyhow!("关不掉实体显示器：{e:#}"))?;
+    Ok(others)
+}
+
+/// The layout of the real monitors that are on the desktop (`virt` isn't one). None: there are none.
+fn real_ones(virt: Option<Target>) -> Option<Layout> {
+    let mut l = query(QDC_ONLY_ACTIVE_PATHS).ok()?;
+    let real: Vec<Target> = displays::active()?.iter().filter(|m| m.real(virt)).map(|m| m.target).collect();
+    l.paths.retain(|p| real.contains(&displays::target_of(p)));
+    (!l.paths.is_empty()).then_some(l)
+}
+
+/// Ours off the desktop, if a real one is on it. (Unplugged from there, Windows may refuse to let one go
+/// that a program still draws on, and takes 6 s for that.)
+pub fn real_only() -> Result<()> {
+    if !displays::active().is_some_and(|on| on.iter().any(|m| vdisplay::is_ours(&m.adapter_id))) {
+        return Ok(());
     }
-    if kept == 0 {
-        bail!("虚拟显示器没有出现在显示布局里");
-    }
-    let others = off.paths.len() - kept;
-    if others > 0 {
-        let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-        if let Err(e) = apply(Some(&off), flags) {
-            // Some drivers want the active paths only.
-            log(format!("displays off: {e:#}; trying with the virtual monitor's path alone"));
-            off.paths.retain(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0);
-            apply(Some(&off), flags).map_err(|e| anyhow!("关不掉实体显示器：{e:#}"))?;
-        }
-    }
-    Ok((others, before))
+    real_ones(None).map_or(Ok(()), |l| apply(Some(&l), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES))
 }
 
 /// The real monitors are dark while this lives.
 pub struct Dark {
-    /// The layout to put back (the real monitors, with the virtual one beside them).
+    /// The layout of the real monitors to put back (None: there were none).
     saved: Option<Layout>,
     /// Plugged in, but not on the desktop when it began: they stay off after it, too.
     off: Vec<Target>,
@@ -145,37 +174,51 @@ const FAILING: Duration = Duration::from_secs(3);
 
 impl Dark {
     /// Turns the real monitors' outputs off, leaving the virtual one (at `spec`) on its own.
-    /// Returns it, as Windows lists it once it is the only one.
-    pub fn start(spec: Spec) -> Result<(Dark, Display)> {
+    /// Returns it, as Windows lists it once it is the only one. `own`: the viewer's screen, for
+    /// `change`.
+    pub fn start(spec: Spec, own: Spec) -> Result<(Dark, Display)> {
         // The system host: the display layout is set from the input desktop.
         super::desktop::follow();
-        let hold = vdisplay::acquire(spec)?;
-        let target = hold.target;
-        let mut dark = Dark { saved: None, off: displays::left_out(), hold: Some(hold), spec, again: Vec::new(), failing: None };
-        let (real, saved) = only(target)?;
-        if real > 0 {
-            dark.saved = Some(saved);
-            log(format!("displays off: {real} other monitor(s), streaming the virtual monitor"));
+        // As it is now: for the virtual ones, Windows may move the others, and turn on what is off.
+        let (off, saved) = (displays::left_out(), real_ones(None));
+        let hold = vdisplay::acquire(spec, own, true)?;
+        // (Another program's that was on already is one of them, but not one to turn off.)
+        let saved = saved.filter(|l| l.paths.iter().any(|p| displays::target_of(p) != hold.target()));
+        let dark = Dark { saved, off, hold: Some(hold), spec, again: Vec::new(), failing: None };
+        let on = dark.alone()?;
+        if let Some(l) = &dark.saved {
+            log(format!("displays off: {} monitor(s), streaming the virtual one", l.paths.len()));
         }
-        let all = wait_for(Duration::from_secs(5), |all| all.iter().all(|d| d.target == target) && !all.is_empty())
-            .ok_or_else(|| anyhow!("实体显示器 5 秒内没有关掉"))?;
-        let v = all.into_iter().next().ok_or_else(|| anyhow!("虚拟显示器不见了"))?;
-        Ok((dark, v))
+        Ok((dark, on))
     }
 
-    /// The virtual monitor, if it is still there.
-    pub fn monitor(&self) -> Option<Display> {
+    /// The virtual monitor at `spec`, the real ones dark all the while. An error: that takes a new start.
+    pub fn change(&mut self, spec: Spec, own: Spec) -> Result<Display> {
         super::desktop::follow();
-        let target = self.hold.as_ref()?.target;
-        displays::all().into_iter().find(|d| d.target == target && !d.gone)
+        if let Some(h) = self.hold.as_ref().filter(|_| spec != self.spec) {
+            h.change(spec, own)?;
+            self.spec = spec;
+        }
+        self.alone()
+    }
+
+    /// Only the virtual one on the desktop, in its size. Returns it once Windows lists no other.
+    fn alone(&self) -> Result<Display> {
+        let hold = self.hold.as_ref().ok_or_else(|| anyhow!("虚拟显示器不见了"))?;
+        let target = hold.target();
+        only(target, hold.mode(self.spec))?;
+        wait_for(Duration::from_secs(5), |all| all.iter().all(|d| d.target == target) && !all.is_empty())
+            .ok_or_else(|| anyhow!("实体显示器 5 秒内没有关掉"))?;
+        hold.fit(self.spec, false)
     }
 
     /// Looked at about once a second: a monitor that came on by itself (plugged in, or woken up)
     /// goes off again. An error: the virtual one is gone, or they don't stay off.
     pub fn keep(&mut self) -> Result<()> {
         let (Some(h), Some(on)) = (&self.hold, displays::active()) else { return Ok(()) };
-        let there = on.iter().any(|m| m.target == h.target && !m.gone);
-        if there && on.iter().all(|m| m.target == h.target) {
+        let target = h.target();
+        let there = on.iter().any(|m| m.target == target && !m.gone);
+        if there && on.iter().all(|m| m.target == target) {
             self.failing = None;
             return Ok(());
         }
@@ -186,14 +229,14 @@ impl Dark {
                 bail!("对方的显示器自己又亮了，关不住");
             }
             self.again.push(now);
-            only(h.target)
+            self.saved = self.saved.take().or_else(|| real_ones(Some(target)));
+            only(target, h.mode(self.spec))
         } else {
             Err(anyhow!("虚拟显示器不见了"))
         };
         match off {
-            Ok((n, before)) => {
+            Ok(n) => {
                 log(format!("displays off: {n} monitor(s) came on by themselves, off again"));
-                self.saved.get_or_insert(before);
                 self.failing = None;
             }
             Err(e) if now - *self.failing.get_or_insert(now) >= FAILING => return Err(e),
@@ -202,32 +245,33 @@ impl Dark {
         Ok(())
     }
 
-    /// The real monitors back on (and the virtual one gone, or as it was): the monitor to stream
-    /// again, the one the session is for (`home`) if it is back, else the main one. No real one came
-    /// back: the virtual one stays, held by what comes with it.
+    /// The real monitors back on, and of those the one to stream again: the session's (`home`) if it is
+    /// back, else the main one. None: there is none, and the virtual one is still all there is. That
+    /// one comes with it, plugged in as it is (but another program's is the way it was before).
     pub fn end(mut self, home: Option<&Display>) -> (Option<Display>, Option<vdisplay::Hold>) {
-        let was_dark = self.saved.is_some();
-        let gone = self.hold.as_ref().filter(|h| h.is_last()).map(|h| h.target);
-        if !self.lights() {
-            return (None, self.hold.take());
+        let back = self.lights();
+        let mut hold = self.hold.take();
+        if let Some(h) = hold.take_if(|h| h.stays()) {
+            h.release_now();
+        } else if !back {
+            return (None, hold);
         }
-        self.let_go();
-        let all = if was_dark {
-            wait_for(Duration::from_secs(3), |all| !all.iter().any(|d| Some(d.target) == gone) && all.iter().any(|d| !d.virt))
-                .unwrap_or_else(displays::all)
-        } else {
-            displays::all()
-        };
+        let real = |d: &Display| !d.gone && !vdisplay::is_ours(&d.adapter_id);
+        let on = displays::active().unwrap_or_default();
+        let home = home.filter(|h| on.iter().any(|m| m.is(h)));
+        let mut all = wait_for(Duration::from_secs(3), |all| all.iter().any(|d| real(d) && home.is_none_or(|h| d.is(h))))
+            .unwrap_or_else(displays::all);
+        all.retain(real);
         let back = home.and_then(|h| all.iter().find(|d| d.is(h)).cloned());
-        (back.or_else(|| displays::choose(&all, home.map_or(0, |h| h.id))), None)
+        (back.or_else(|| displays::choose(&all, 0)), hold)
     }
 
-    /// The real monitors' outputs back on. False: none came on.
+    /// The real monitors' outputs back on. False: none is on.
     fn lights(&mut self) -> bool {
-        let Some(l) = self.saved.take() else { return true };
-        super::desktop::follow();
-        let virt = self.hold.as_ref().map(|h| h.target);
+        let virt = self.hold.as_ref().map(|h| h.target());
         let real_on = || displays::active().is_some_and(|m| m.iter().any(|m| m.real(virt)));
+        let Some(l) = self.saved.take() else { return real_on() };
+        super::desktop::follow();
         if !real_on() && displays::left_out().is_empty() {
             log("displays back: none is plugged in any more");
             return false;
@@ -251,18 +295,14 @@ impl Dark {
         log(if back { "displays back on" } else { "displays back: no real monitor after 5 s" });
         back
     }
-
-    fn let_go(&mut self) {
-        if let Some(h) = self.hold.take() {
-            h.release_now();
-        }
-    }
 }
 
 impl Drop for Dark {
     fn drop(&mut self) {
         self.lights();
-        self.let_go();
+        if let Some(h) = self.hold.take() {
+            h.release_now();
+        }
     }
 }
 

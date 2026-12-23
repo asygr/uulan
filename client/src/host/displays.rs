@@ -169,7 +169,7 @@ pub struct Monitor {
     /// Its model ("DELL U2723QE").
     name: String,
     pub target: Target,
-    adapter_id: String,
+    pub adapter_id: String,
     pub virt: bool,
     /// Its own device path, `\\?\DISPLAY#XMI27B3#5&17d37f5&0&UID4355#{...}`: the same for the same
     /// monitor on the same connector, whichever `\\.\DISPLAYN` Windows makes it.
@@ -211,8 +211,8 @@ pub fn seen(monitors: &[Monitor], on: &Display, home: Option<&Display>, virt: Op
 }
 
 /// EDID MTT 1337: \\?\DISPLAY#MTT1337#... (the Virtual Display Driver's own).
-fn is_virtual_path(device_path: &[u16]) -> bool {
-    wide(device_path).to_ascii_uppercase().contains("#MTT1337#")
+fn is_virtual_path(device_path: &str) -> bool {
+    device_path.to_ascii_uppercase().contains("#MTT1337#")
 }
 
 /// `\\?\ROOT#UULANVDD#0000#{5b45201d-...}` -> `ROOT\UULANVDD\0000`.
@@ -278,10 +278,37 @@ unsafe fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Option<windows::Win32::Dev
     (DisplayConfigGetDeviceInfo(&mut tgt.header) == 0).then_some(tgt)
 }
 
-/// Device `adapter_id` has a monitor connected, on the desktop or not.
-pub fn connected(adapter_id: &str) -> bool {
-    super::display_off::query(windows::Win32::Devices::Display::QDC_ALL_PATHS)
-        .is_ok_and(|l| l.paths.iter().any(|p| p.targetInfo.targetAvailable.as_bool() && adapter_info(p.targetInfo.adapterId).0 == adapter_id))
+/// The device a monitor (by its device path) is of. That is its adapter's too, but on some laptops
+/// whose integrated graphics are off, Windows lists a virtual monitor on the graphics card, next to
+/// the laptop's own screen. (Found out by Airhand.)
+fn owner(path: &str) -> Option<String> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS};
+    let id: Vec<u16> = instance_of(path).encode_utf16().chain(Some(0)).collect();
+    let (mut node, mut parent) = (0u32, 0u32);
+    let mut buf = [0u16; 512];
+    unsafe {
+        (CM_Locate_DevNodeW(&mut node, PCWSTR(id.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+            && CM_Get_Parent(&mut parent, node, 0) == CR_SUCCESS
+            && CM_Get_Device_IDW(parent, &mut buf, 0) == CR_SUCCESS)
+            .then(|| wide(&buf).to_ascii_uppercase())
+    }
+}
+
+/// The device a path's monitor is of, and whether it is a virtual one.
+fn device_of(p: &DISPLAYCONFIG_PATH_INFO, path: &str) -> (String, bool) {
+    let (adapter, virt) = adapter_info(p.targetInfo.adapterId);
+    if virt || !is_virtual_path(path) {
+        return (adapter, virt);
+    }
+    (owner(path).filter(|o| super::vdisplay::is_driver_of(o)).unwrap_or(adapter), true)
+}
+
+/// The monitor device `adapter_id` has connected, on the desktop or not.
+pub fn connected(adapter_id: &str) -> Option<Target> {
+    plugged_in().iter().find(|(p, _)| {
+        let path = unsafe { target_name(p) }.map(|n| wide(&n.monitorDevicePath)).unwrap_or_default();
+        device_of(p, &path).0 == adapter_id
+    }).map(|(p, _)| target_of(p))
 }
 
 /// A path of every monitor that is plugged in or on the desktop, and whether it is on it.
@@ -302,8 +329,8 @@ fn plugged_in() -> Vec<(DISPLAYCONFIG_PATH_INFO, bool)> {
 /// The monitors (no virtual ones) that are plugged in, but not on the desktop.
 pub fn left_out() -> Vec<Target> {
     let off = plugged_in().into_iter().filter(|(p, on)| {
-        !on && !adapter_info(p.targetInfo.adapterId).1
-            && unsafe { target_name(p) }.is_some_and(|n| !is_virtual_path(&n.monitorDevicePath) && !unplugged(&wide(&n.monitorDevicePath)))
+        let path = || unsafe { target_name(p) }.map(|n| wide(&n.monitorDevicePath));
+        !on && !adapter_info(p.targetInfo.adapterId).1 && path().is_some_and(|p| !is_virtual_path(&p) && !unplugged(&p))
     });
     let mut off: Vec<Target> = off.map(|(p, _)| target_of(&p)).collect();
     off.sort_unstable();
@@ -313,16 +340,16 @@ pub fn left_out() -> Vec<Target> {
 /// For 导出日志: every monitor Windows knows of, and what it is taken for.
 pub fn describe() -> Vec<String> {
     let all = plugged_in().into_iter().map(|(p, on)| {
-        let (adapter, virt) = adapter_info(p.targetInfo.adapterId);
         let name = unsafe { target_name(&p) };
         let path = name.map(|n| wide(&n.monitorDevicePath));
+        let (adapter, virt) = device_of(&p, path.as_deref().unwrap_or_default());
         format!(
             "{} {}{}，{}，在 {adapter}",
             name.map_or("（查不到）".into(), |n| format!("\"{}\"", wide(&n.monitorFriendlyDeviceName))),
             if on { "在桌面上" } else { "接着，不在桌面上" },
             if path.as_deref().is_some_and(unplugged) {
                 "（其实已经拔掉）"
-            } else if virt || name.is_some_and(|n| is_virtual_path(&n.monitorDevicePath)) {
+            } else if virt {
                 "（虚拟显示器）"
             } else {
                 ""
@@ -347,16 +374,16 @@ pub fn active() -> Option<Vec<Monitor>> {
         if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != 0 {
             continue;
         }
-        let (adapter_id, virt) = adapter_info(p.targetInfo.adapterId);
         // Windows can't say what it is: a monitor all the same.
         let tgt = unsafe { target_name(p) };
         let path = tgt.map(|t| wide(&t.monitorDevicePath));
+        let (adapter_id, virt) = device_of(p, path.as_deref().unwrap_or_default());
         all.push(Monitor {
             device: wide(&src.viewGdiDeviceName),
             name: tgt.map(|t| wide(&t.monitorFriendlyDeviceName)).unwrap_or_default(),
             target: target_of(p),
             adapter_id,
-            virt: virt || tgt.is_some_and(|t| is_virtual_path(&t.monitorDevicePath)),
+            virt,
             gone: path.as_deref().is_some_and(unplugged),
             path: path.unwrap_or_default(),
         });

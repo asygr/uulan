@@ -290,7 +290,9 @@ pub trait Privacy: Send {
         false
     }
     /// Displays dark. `screen`: 超级屏, the windows on a virtual display that size (OWN_SCREEN: the
-    /// viewer's); the platform moves the stream to it (`SessionLink::video_switched`).
+    /// viewer's); the platform moves the stream to it (`SessionLink::video_switched`). Also while they
+    /// are off, for another `screen`: they don't come on in between. (If that fails, `displays_on`
+    /// follows.)
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()>;
     /// Looked at about once a second while they are off: one that came on by itself goes off again.
     /// An error: they can't stay off (the virtual display is gone), and come back on.

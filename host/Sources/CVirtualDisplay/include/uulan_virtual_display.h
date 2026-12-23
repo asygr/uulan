@@ -16,6 +16,15 @@
 void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool hidpi, uint32_t hz,
                       uint32_t vendor, uint32_t serial, uint32_t *display_id, uint32_t *actual_hz);
 
+/// Another size for it, in place: it stays where it is in the arrangement, with its windows and
+/// what mirrors it. False: it stays as it was. The change comes asynchronously.
+///
+/// Back at the size it was made with, macOS would bring back the arrangement it had then, too: what
+/// has mirrored it since is a desktop of its own again. Not if the rate is another: at `not_hz`
+/// (0: none) it is 0.6 Hz lower (0.5 aren't enough).
+bool uulan_vd_resize(void *handle, uint32_t pixel_w, uint32_t pixel_h, bool hidpi, uint32_t hz, uint32_t not_hz,
+                     uint32_t *actual_hz);
+
 /// Removes the display.
 void uulan_vd_destroy(void *handle);
 

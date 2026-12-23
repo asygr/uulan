@@ -26,7 +26,7 @@ private final class ResultBox<T> {
 }
 
 /// Runs `f` on the main thread and waits for it, at most `timeout` s (then `fallback`).
-private func onMainWait<T>(_ timeout: Double = 3, _ fallback: T, _ f: @escaping () -> T) -> T {
+func onMainWait<T>(_ timeout: Double = 3, _ fallback: T, _ f: @escaping () -> T) -> T {
     if Thread.isMainThread { return f() }
     let box = ResultBox(fallback)
     let sem = DispatchSemaphore(value: 0)
@@ -69,6 +69,8 @@ private struct KeptPrivacy {
     /// The display the session was for, and all of them (before 超级屏).
     let display: DisplayInfo
     let displays: [DisplayInfo]
+    /// 超级屏 is on where a virtual display stands in for a real one: held on to, for after it.
+    let standIn: Bool
     let awake = DisplayAwake(label: "the viewer is connecting again")
 }
 
@@ -505,6 +507,15 @@ final class HostSessionAdapter {
     private func mainDisplay() -> CGDirectDisplayID? {
         let there = VirtualScreen.streamableDisplays()
         return there.first { CGDisplayIsMain($0) != 0 } ?? there.first
+    }
+
+    /// The virtual one this session holds in place of a real one, if it is there.
+    private func standInDisplay() -> CGDirectDisplayID? {
+        lock.lock()
+        let holds = holdsVirtualScreen
+        lock.unlock()
+        guard holds, let v = VirtualScreen.shared, DisplayWake.isOnline(v) else { return nil }
+        return v
     }
 
     /// Where the picture comes from (nil: that display is gone), and whether the display the session
@@ -955,8 +966,12 @@ final class HostSessionAdapter {
         }
         guard covered else { return nil }
         lock.lock(); defer { lock.unlock() }
-        defer { superScreen = nil }
-        return KeptPrivacy(superScreen: superScreen, home: home, display: display, displays: displays)
+        let standIn = superScreen != nil && holdsVirtualScreen
+        defer {
+            superScreen = nil
+            if standIn { holdsVirtualScreen = false }
+        }
+        return KeptPrivacy(superScreen: superScreen, home: home, display: display, displays: displays, standIn: standIn)
     }
 
     /// If the session before left its cover up: left out of `cap`, which is about to start.
@@ -984,20 +999,28 @@ final class HostSessionAdapter {
     }
 
     /// 超级屏: the real displays dark, all windows on one virtual display `size` big (pixels, scale
-    /// %; 0 × 0: the viewer's screen), streamed instead. A Mac without a display streams a virtual
-    /// one already and keeps it. When it throws everything is as before.
+    /// %; 0 × 0: the viewer's screen), streamed instead. On already: at another size now. When it
+    /// throws it is off, and the displays are lit.
     func startSuperScreen(_ size: (Int, Int, Int)) throws {
         lock.lock()
-        let cap = capture, has = holdsVirtualScreen || superScreen != nil
+        let cap = capture, old = superScreen
         lock.unlock()
-        if has { return }
         guard let cap else { throw HostError.capture("no video to move") }
+        let spec = Self.superSpec(size, viewerScreen, viewerFps)
         // Dark first: nothing of the change shows here.
         guard setDark(true) else { throw HostError.capture("the displays did not go dark") }
-        let spec = VirtualScreen.spec(screen: size.0 > 0 && size.1 > 0 ? size : viewerScreen, reqW: 0, reqH: 0, fps: viewerFps)
-        pauseVideo(cap)
         do {
-            let s = try SuperScreen(spec, size: size)
+            if let old, old.keep() {
+                let same = old.spec == spec
+                if !same { pauseVideo(cap) }
+                if old.resize(to: spec, size: size) {
+                    if !same { try moveVideo(to: old.id) }
+                    return
+                }
+            }
+            // (Its virtual display is gone, or can't be that size: another one.)
+            old?.end()
+            let s = try SuperScreen(spec, size: size) { pauseVideo(cap) }
             lock.lock()
             let late = stopped
             if !late { superScreen = s }
@@ -1009,6 +1032,10 @@ final class HostSessionAdapter {
             _ = setDark(false)
             throw error
         }
+    }
+
+    fileprivate static func superSpec(_ size: (Int, Int, Int), _ viewer: (Int, Int, Int)?, _ fps: Int) -> VirtualScreen.Spec {
+        VirtualScreen.spec(screen: size.0 > 0 && size.1 > 0 ? size : viewer, reqW: 0, reqH: 0, fps: fps)
     }
 
     /// The displays back as they were, and (`stream`: the session goes on) the video on the
@@ -1024,10 +1051,12 @@ final class HostSessionAdapter {
         s?.end()
         guard stream, cap != nil else { return }
         do {
-            if let to = homeDisplay() ?? mainDisplay() {
-                try moveVideo(to: to)
+            if let v = standInDisplay(), VirtualScreen.forced || mainDisplay() == nil {
+                // (The viewer may have come back on another screen meanwhile.)
+                VirtualScreen.fit(standIn)
+                try moveVideo(to: v)
             } else {
-                try goTo(.virtual)
+                try goTo(homeDisplay() != nil ? .home : mainDisplay() != nil ? .other : .virtual)
             }
         } catch {
             log("super screen: the session's display could not be streamed again: \(error)")
@@ -1087,16 +1116,21 @@ public func ls_hs_open(_ id: UInt64, _ token: UInt32, _ fd: Int32, _ peer: Unsaf
         return jsonCString(["display_id": Int(display.id), "displays": jsonList(displays)])
     }
     if let s = gathered, let kept {
-        let spec = VirtualScreen.spec(screen: s.size.0 > 0 ? s.size : screen, reqW: 0, reqH: 0, fps: Int(fps))
-        if s.spec == spec && s.keep() {
+        // (Another monitor of the viewer's, or another frame rate: the virtual display follows.)
+        let spec = HostSessionAdapter.superSpec(s.size, screen, Int(fps))
+        do {
+            if !s.keep() { throw HostError.capture("its virtual display is gone") }
+            if !s.resize(to: spec, size: s.size) { throw HostError.capture("its virtual display can't be \(spec)") }
             // For after it, the viewer may have picked another display.
-            let other = kept.displays.first { $0.id == displayId && CGDisplayIsOnline($0.id) != 0 }
-            return open(other ?? kept.display, kept.displays, other.map { HostSessionAdapter.uuid($0.id) } ?? kept.home, false)
+            let other = kept.displays.first { $0.id == displayId && DisplayWake.isOnline($0.id) }
+            return open(other ?? kept.display, kept.displays, other.map { HostSessionAdapter.uuid($0.id) } ?? kept.home, kept.standIn)
+        } catch {
+            log("super screen: off, \(error)")
+            gathered = nil
+            s.end()
+            onMainWait(3, ()) { PrivacyScreen.shared.setDark(false) }
+            if kept.standIn { VirtualScreen.release() }
         }
-        log("super screen: its display is gone, or another size is wanted now")
-        gathered = nil
-        s.end()
-        onMainWait(3, ()) { PrivacyScreen.shared.setDark(false) }
     }
     var virtualId: CGDirectDisplayID?
     if VirtualScreen.realDisplays().isEmpty || VirtualScreen.forced {
@@ -1318,6 +1352,7 @@ public func ls_hs_privacy_keep(_ id: UInt64) -> Bool {
 public func ls_hs_privacy_drop() {
     guard let kept = takeKept() else { return }
     kept.superScreen?.end()
+    if kept.standIn { VirtualScreen.release() }
     onMain { HostSessionAdapter.hideCover(nil) }
     kept.awake.release()
 }

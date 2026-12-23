@@ -588,6 +588,13 @@ impl Drop for MacKept {
     }
 }
 
+impl MacPrivacy {
+    /// The session isn't ending: its picture is still wanted.
+    fn goes_on(&self) -> bool {
+        ctx(self.0).is_some_and(|c| !c.link.stopped())
+    }
+}
+
 impl Privacy for MacPrivacy {
     fn cover(&mut self, image: Option<Vec<u8>>, on_hotkey: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
         *HOTKEY.lock().unwrap() = Some(Arc::from(on_hotkey));
@@ -615,11 +622,12 @@ impl Privacy for MacPrivacy {
         if let Some((w, h, scale)) = screen {
             return swift_error(&json_of(unsafe { ls_hs_super_screen(self.0, w, h, scale) })).map_or(Ok(()), Err);
         }
-        if unsafe { ls_hs_privacy_dark(self.0, true) } {
-            Ok(())
-        } else {
+        if !unsafe { ls_hs_privacy_dark(self.0, true) } {
             anyhow::bail!("显示器没有变黑")
         }
+        // (After 超级屏: the windows go home.)
+        unsafe { ls_hs_super_screen_off(self.0, self.goes_on()) };
+        Ok(())
     }
 
     fn keep_off(&mut self) -> anyhow::Result<()> {
@@ -632,9 +640,8 @@ impl Privacy for MacPrivacy {
     }
 
     fn displays_on(&mut self) {
-        let goes_on = ctx(self.0).is_some_and(|c| !c.link.stopped());
         unsafe {
-            ls_hs_super_screen_off(self.0, goes_on);
+            ls_hs_super_screen_off(self.0, self.goes_on());
             ls_hs_privacy_dark(self.0, false);
         }
     }

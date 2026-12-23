@@ -310,13 +310,9 @@ impl PrivacyCtl {
             return Some(if req == PRIVACY_MODE_OFF || req == OFF_AT_HOST { PRIVACY_OFF } else { PRIVACY_UNSUPPORTED });
         };
         let screen = screen.filter(|&s| s != OWN_SCREEN || !p.dark_gathers_windows());
-        // Another size: the real displays come back in between (there must always be one).
-        let mut was_dark = false;
-        if req != PRIVACY_MODE_DISPLAYS_OFF || st.dark.is_some_and(|d| d != screen) {
-            if st.dark.take().is_some() {
-                p.displays_on();
-                was_dark = true;
-            }
+        let was_dark = st.dark.is_some();
+        if req != PRIVACY_MODE_DISPLAYS_OFF && st.dark.take().is_some() {
+            p.displays_on();
         }
         if req != PRIVACY_MODE_COVER && req != PRIVACY_MODE_DISPLAYS_OFF {
             let here = req == OFF_AT_HOST;
@@ -341,9 +337,10 @@ impl PrivacyCtl {
                 }
             }
         }
-        if req == PRIVACY_MODE_COVER || st.dark.is_some() {
+        if req == PRIVACY_MODE_COVER || st.dark == Some(screen) {
             return Some(st.on());
         }
+        // (Or from one size to another.)
         match p.displays_off(screen) {
             Ok(()) => {
                 st.dark = Some(screen);
@@ -353,6 +350,9 @@ impl PrivacyCtl {
                 // The cover only (the viewer says it fell back).
                 log(format!("displays off unavailable: {e:#}"));
                 *why = reason(&e);
+                if st.dark.take().is_some() {
+                    p.displays_on();
+                }
                 Some(PRIVACY_ON)
             }
         }
@@ -441,7 +441,7 @@ impl PrivacyCtl {
         let (dark, covered) = (st.dark.take(), std::mem::take(&mut st.covered));
         let mut p = st.adapter.take()?;
         if let Some(kept) = if keep && covered { p.keep() } else { None } {
-            log("the privacy screen stays: the viewer is coming back");
+            log("the privacy screen stays for a moment: the viewer may come back");
             return Some(Left { kept, on: On { dark, image: st.image.take(), shortcut: self.shortcut.clone() } });
         }
         if dark.is_some() {
@@ -565,12 +565,14 @@ mod tests {
     }
 
     /// Where 熄屏 gathers the windows on a virtual display itself (Windows), 超级屏 of the viewer's
-    /// own size is the same thing and changes nothing; elsewhere (Mac) it is another.
+    /// own size is the same thing and changes nothing; elsewhere (Mac) it is another. From one size to
+    /// another the displays don't come on in between, unless that fails.
     #[test]
-    fn super_screen_of_the_viewers_size_after_dark() {
+    fn super_screen_after_dark_and_at_another_size() {
+        const TOO_BIG: (u16, u16, u16) = (60_000, 60_000, 100);
         struct Dark {
             gathers: bool,
-            seen: Arc<Mutex<Vec<Option<(u16, u16, u16)>>>>,
+            seen: Arc<Mutex<Vec<String>>>,
         }
         impl Privacy for Dark {
             fn cover(&mut self, _: Option<Vec<u8>>, _: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
@@ -582,19 +584,27 @@ mod tests {
                 self.gathers
             }
             fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
-                self.seen.lock().unwrap().push(screen);
+                self.seen.lock().unwrap().push(screen.map_or("dark".into(), |s| format!("{}x{}", s.0, s.1)));
+                anyhow::ensure!(screen != Some(TOO_BIG), "太大了");
                 Ok(())
             }
-            fn displays_on(&mut self) {}
+            fn displays_on(&mut self) {
+                self.seen.lock().unwrap().push("on".into());
+            }
         }
-        let wide = (3440, 1440, 100);
-        for (gathers, want) in [(true, vec![None, Some(wide)]), (false, vec![None, Some(OWN_SCREEN), Some(wide)])] {
+        for (gathers, want) in [(true, &["dark", "3440x1440"][..]), (false, &["dark", "0x0", "3440x1440"])] {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let p = start(Some(Box::new(Dark { gathers, seen: seen.clone() })), &link());
-            for screen in [None, Some(OWN_SCREEN), Some(wide)] {
+            for screen in [None, Some(OWN_SCREEN), Some((3440, 1440, 100))] {
                 assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, screen)), Some((PRIVACY_DISPLAYS_OFF, String::new())));
             }
             assert_eq!(*seen.lock().unwrap(), want);
+            assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, Some(TOO_BIG))), Some((PRIVACY_ON, "太大了".into())));
+            // Lit now: only the next one that works darkens them.
+            assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, Some(TOO_BIG))), Some((PRIVACY_ON, "太大了".into())));
+            assert_eq!(p.apply((PRIVACY_MODE_DISPLAYS_OFF, None)), Some((PRIVACY_DISPLAYS_OFF, String::new())));
+            assert_eq!(p.apply((PRIVACY_MODE_COVER, None)), Some((PRIVACY_ON, String::new())));
+            assert_eq!(seen.lock().unwrap()[want.len()..], ["60000x60000", "on", "60000x60000", "dark", "on"]);
         }
     }
 

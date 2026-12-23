@@ -47,8 +47,11 @@ final class VirtualScreen {
 
     private let handle: UnsafeMutableRawPointer
     let id: CGDirectDisplayID
-    let requestedSpec: Spec
-    let spec: Spec
+    /// As it was made: macOS remembers the arrangement it had then with it.
+    private let made: Spec
+    private(set) var requestedSpec: Spec
+    /// What it came to be (the rate can be lower).
+    private(set) var spec: Spec
 
     /// UULAN_VIRTUAL_DISPLAY=always: sessions stream the virtual display even with real ones
     /// around (it extends the desktop). For testing it, and the multi-display work it's meant for.
@@ -118,7 +121,7 @@ final class VirtualScreen {
     }
 
     /// The virtual display for a session starting while the Mac has no display of its own: made,
-    /// or the one still there from the last session (remade if it's idle and `spec` differs).
+    /// or the one still there from the last session (at `spec` now, unless another session has it).
     /// Held until `release()`. Nil if it can't be made.
     static func acquire(_ spec: Spec) -> CGDirectDisplayID? {
         lock.lock()
@@ -126,7 +129,7 @@ final class VirtualScreen {
         removal?.cancel()
         removal = nil
         // (Gone if macOS dropped it.)
-        if let cur = current, cur.requestedSpec == spec || users > 0, activeDisplays().contains(cur.id) {
+        if let cur = current, activeDisplays().contains(cur.id), users > 0 || cur.resize(to: spec) {
             users += 1
             return cur.id
         }
@@ -138,6 +141,13 @@ final class VirtualScreen {
         current = made
         users += 1
         return made.id
+    }
+
+    /// The one a session has `acquire`d, for a viewer whose screen is another one by now.
+    static func fit(_ spec: Spec) {
+        lock.lock()
+        defer { lock.unlock() }
+        if users <= 1 { _ = current?.resize(to: spec) }
     }
 
     /// A session that `acquire`d ended: the display goes 15 s after the last one. `now`: at once, and
@@ -166,6 +176,13 @@ final class VirtualScreen {
         queue.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
+    /// The one sessions share, if there is one.
+    static var shared: CGDirectDisplayID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return current?.id
+    }
+
     /// A display of its own (超级屏: SuperScreen), not the one sessions share; gone with the object.
     static func make(_ spec: Spec) -> VirtualScreen? { VirtualScreen(spec) }
 
@@ -186,6 +203,7 @@ final class VirtualScreen {
         }
         self.handle = handle
         self.id = displayId
+        self.made = effectiveSpec
         self.requestedSpec = spec
         self.spec = effectiveSpec
         Self.specsLock.lock(); Self.specs[displayId] = effectiveSpec; Self.specsLock.unlock()
@@ -207,10 +225,37 @@ final class VirtualScreen {
         uulan_vd_destroy(handle)
     }
 
+    /// Another size, scale or rate in place: windows, arrangement and what mirrors it (`mirrored`:
+    /// others do) stay. Blocks until it is there (half a second to a second). False: it can't, and is
+    /// as it was, or gone.
+    func resize(to new: Spec, mirrored: Bool = false) -> Bool {
+        guard new != requestedSpec else { return true }
+        let from = Date(), was = spec
+        let back = mirrored && (new.pixelWidth, new.pixelHeight, new.hiDPI) == (made.pixelWidth, made.pixelHeight, made.hiDPI)
+        var hz: UInt32 = 0
+        guard uulan_vd_resize(handle, UInt32(new.pixelWidth), UInt32(new.pixelHeight), new.hiDPI, UInt32(new.hz),
+                              back ? UInt32(made.hz) : 0, &hz) else {
+            log("virtual display \(id): can't change from \(was) to \(new)")
+            return false
+        }
+        requestedSpec = new
+        spec = new
+        if hz > 0 { spec.hz = Int(hz) }
+        Self.specsLock.lock(); Self.specs[id] = spec; Self.specsLock.unlock()
+        let deadline = from.addingTimeInterval(3)
+        let there = { [self] in
+            let size = CGDisplayBounds(id).size
+            return Int(size.width) == new.logicalWidth && Int(size.height) == new.logicalHeight
+        }
+        while !there() && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        log(String(format: "virtual display %u: %@ now, was %@ (%.0f ms%@)", id, "\(spec)", "\(was)",
+                   Date().timeIntervalSince(from) * 1000, there() ? "" : ", not seen here yet"))
+        return true
+    }
+
     /// Makes the display the main one if macOS's placeholder is still around (not when there are
     /// real displays: forced). Its mode needs nothing: it has only the one asked for. Returns what
-    /// it shows, for the log (this process may never see the modes of a display it made after
-    /// using CoreGraphics: then the spec is all there is).
+    /// it shows, for the log.
     private static func configure(_ id: CGDirectDisplayID, _ spec: Spec) -> String {
         if CGDisplayIsMain(id) == 0 && activeDisplays().allSatisfy({ $0 == id || isPlaceholder($0) }) {
             var cfg: CGDisplayConfigRef?
