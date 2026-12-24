@@ -96,6 +96,19 @@ class SessionSurfaceView(
     var onTyped: () -> Unit = {}
     var onZoomChanged: (Float) -> Unit = {}
 
+    /** Off on a second screen (副屏) until it is allowed there: touches, mouse and keys here do nothing
+     *  but say so ([onHandsOff]). */
+    var inputOn = true
+        set(on) {
+            if (field == on) return
+            if (!on) {
+                removeCallbacks(longPressRunnable)
+                releaseHeldInputs()
+            }
+            field = on
+        }
+    var onHandsOff: () -> Unit = {}
+
     private val sink = object : TouchGestureStateMachine.InputSink {
         override fun movePointer(xNorm: Float, yNorm: Float) {
             engine.sendMouseMove(
@@ -465,11 +478,19 @@ class SessionSurfaceView(
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean = fromMouse(event)
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (handsOff(event)) return true
         if (fromMouse(event)) return handleMouseTouch(event)
         return true
     }
 
+    /** Whether touches do nothing here now ([inputOn]). */
+    private fun handsOff(event: MotionEvent): Boolean {
+        if (!inputOn && event.actionMasked == MotionEvent.ACTION_DOWN) onHandsOff()
+        return !inputOn
+    }
+
     private fun handleFingers(event: MotionEvent) {
+        if (handsOff(event)) return
         fun x(finger: Int) = event.getX(event.findPointerIndex(fingers[finger]))
         fun y(finger: Int) = event.getY(event.findPointerIndex(fingers[finger]))
         val now = event.eventTime
@@ -541,6 +562,10 @@ class SessionSurfaceView(
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (!event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return super.onGenericMotionEvent(event)
+        if (!inputOn) {
+            if (event.actionMasked == MotionEvent.ACTION_SCROLL) onHandsOff()
+            return super.onGenericMotionEvent(event)
+        }
         val mouse = fromMouse(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
@@ -631,7 +656,7 @@ class SessionSurfaceView(
     }
 
     override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon =
-        PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+        PointerIcon.getSystemIcon(context, if (inputOn) PointerIcon.TYPE_NULL else PointerIcon.TYPE_ARROW)
 
     private fun updatePointerCapture() {
         val want = mouseInUse && gameMode
@@ -735,6 +760,12 @@ class SessionSurfaceView(
 
     private fun handlePhysicalKey(event: KeyEvent): Boolean {
         val code = event.keyCode
+        if (!inputOn) {
+            val keyboard = event.device?.let { !it.isVirtual && it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC } == true
+            if (!keyboard || event.isFromSource(InputDevice.SOURCE_MOUSE) || Keys.forPhysicalKeyCode(code) == null) return false
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !KeyEvent.isModifierKey(code)) onHandsOff()
+            return true
+        }
         if ((code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_FORWARD) &&
             event.isFromSource(InputDevice.SOURCE_MOUSE)
         ) {
@@ -804,6 +835,7 @@ class SessionSurfaceView(
     }
 
     private fun handleSoftKey(event: KeyEvent): Boolean {
+        if (!inputOn) return false
         val code = Keys.forPhysicalKeyCode(event.keyCode)
         val down = event.action == KeyEvent.ACTION_DOWN
         if (code != null && !KeyEvent.isModifierKey(event.keyCode) && event.keyCode !in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z &&

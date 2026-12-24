@@ -108,7 +108,7 @@ fun SessionPanel(
     ) { shown ->
         val page = shown.lastOrNull()
         Column(Modifier.fillMaxSize()) {
-            if (page == null) StatusLine(session) { go(PanelPage.Security) } else PageHeader(page.title, back)
+            if (page == null) StatusLine(session) { go(PanelPage.Security) } else PanelHeader(page.title, back)
             Column(
                 Modifier
                     .weight(1f)
@@ -136,26 +136,6 @@ fun SessionPanel(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun PageHeader(title: String, onBack: () -> Unit) {
-    Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
-        Text(
-            title,
-            color = Color.White,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.semantics { heading() },
-        )
-        Box(
-            Modifier.align(Alignment.CenterStart).size(48.dp)
-                .clickable(onClickLabel = "返回", role = Role.Button, onClick = onBack),
-            contentAlignment = Alignment.Center,
-        ) {
-            SessionIcon(SessionIcons.Back, Color.White, 22.dp, label = "返回")
         }
     }
 }

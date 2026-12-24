@@ -25,6 +25,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.uulan.app.core.SessionEngine
 import com.uulan.app.model.Appearance
 import com.uulan.app.ui.MainScreen
+import com.uulan.app.ui.SecondScreenSession
 import com.uulan.app.ui.SessionScreen
 import com.uulan.app.ui.UulanTheme
 import com.uulan.app.ui.isAppearanceDark
@@ -66,7 +67,9 @@ class MainActivity : ComponentActivity() {
                 applyImmersiveSystemBars(inSession)
             }
 
-            val keepOn = inSession && uiState.mobilePrefs.keepScreenOn
+            val secondScreen = uiState.session?.secondScreen
+            // A screen that shows something stays on.
+            val keepOn = inSession && (uiState.mobilePrefs.keepScreenOn || secondScreen != null)
             LaunchedEffect(keepOn) {
                 if (keepOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -79,7 +82,9 @@ class MainActivity : ComponentActivity() {
             UulanTheme(appearance = if (inSession) Appearance.Dark else uiState.config.ui.appearance) {
                 Box(Modifier.fillMaxSize().onSizeChanged { engine.windowSized(it.width, it.height) }) {
                     val activeSession = uiState.session
-                    if (activeSession != null) {
+                    if (activeSession != null && secondScreen != null) {
+                        SecondScreenSession(activeSession, secondScreen, uiState.mobilePrefs, engine)
+                    } else if (activeSession != null) {
                         SessionScreen(ui = uiState, session = activeSession, engine = engine)
                     } else {
                         MainScreen(

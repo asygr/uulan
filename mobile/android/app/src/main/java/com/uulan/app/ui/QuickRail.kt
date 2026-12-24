@@ -41,6 +41,7 @@ data class RailButton(
     val label: String,
     val active: Boolean = false,
     val enabled: Boolean = true,
+    val tint: Color = Color(0xEBFFFFFF),
     val onClick: () -> Unit,
 )
 
@@ -114,7 +115,7 @@ fun QuickRail(
 private fun RailButtonView(button: RailButton, iconDp: Int, modifier: Modifier) {
     val color = when {
         button.active -> PanelStyle.AccentText
-        button.enabled -> Color(0xEBFFFFFF)
+        button.enabled -> button.tint
         else -> Color(0x59FFFFFF)
     }
     Column(

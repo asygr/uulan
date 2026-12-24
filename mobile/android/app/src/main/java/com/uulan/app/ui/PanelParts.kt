@@ -62,6 +62,29 @@ object PanelStyle {
 
 private const val DISABLED = 0.45f
 
+/** A page's title, with the way back to the page before (null: there is none). */
+@Composable
+fun PanelHeader(title: String, onBack: (() -> Unit)?) {
+    Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+        Text(
+            title,
+            color = Color.White,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { heading() },
+        )
+        if (onBack != null) {
+            Box(
+                Modifier.align(Alignment.CenterStart).size(48.dp)
+                    .clickable(onClickLabel = "返回", role = Role.Button, onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                SessionIcon(SessionIcons.Back, Color.White, 22.dp, label = "返回")
+            }
+        }
+    }
+}
+
 @Composable
 fun PanelCard(content: @Composable ColumnScope.() -> Unit) {
     Column(

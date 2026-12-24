@@ -92,6 +92,17 @@ object SessionIcons {
     val ShieldAlert by lazy { lines("ShieldAlert", "M12 3l7.500 2.800v5.400c0 4.600-3.200 8.200-7.500 9.800-4.300-1.600-7.500-5.200-7.500-9.800V5.800z", "M12 8v4.700", "M12 15.700h.01") }
     val Next by lazy { lines("Next", "M9.500 6l6 6-6 6") }
     val Back by lazy { lines("Back", "M14.500 6l-6 6 6 6") }
+    val Arrow by lazy { lines("Arrow", "M4 12h15.500", "M13 5.500l6.500 6.500-6.500 6.500") }
+    val Touch by lazy {
+        lines(
+            "Touch", "M9 13.500V6a1.700 1.700 0 0 1 3.400 0v5l5 1.100a2.200 2.200 0 0 1 1.700 2.500l-.600 3.700a3.200 3.200 0 0 1-3.200 2.700h-2.800" +
+                "a3.200 3.200 0 0 1-2.600-1.300L5.800 14.900a1.500 1.500 0 0 1 2.200-2z", "M6.300 7.800a4.700 4.700 0 0 1 8.800-3.200",
+        )
+    }
+    val Pointer by lazy { lines("Pointer", "M5.500 4l13.500 5.700-5.700 2.100-2.200 5.700z", "M13.300 13.200l4.700 5.300") }
+
+    /** This screen beside the computer's. */
+    val Beside by lazy { lines("Beside", box(2.5f, 5.5f, 10.5f, 13f, 2f), box(15.5f, 7.5f, 6f, 9f, 1.6f)) }
     val Up by lazy { lines("Up", "M6 14.500l6-6 6 6") }
 }
 

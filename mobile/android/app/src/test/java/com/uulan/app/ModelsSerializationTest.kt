@@ -11,10 +11,15 @@ import com.uulan.app.model.RemoteCombo
 import com.uulan.app.model.RemoteFileEntry
 import com.uulan.app.model.Resolution
 import com.uulan.app.model.SavedHost
+import com.uulan.app.model.MobileControlPrefs
+import com.uulan.app.model.SecondScreenLabels
+import com.uulan.app.model.SecondScreenState
+import com.uulan.app.model.SecondScreenWords
 import com.uulan.app.model.SessionInfo
 import com.uulan.app.model.StreamSettings
 import com.uulan.app.model.TransferItem
 import com.uulan.app.model.UiConfig
+import com.uulan.app.ui.noSecondScreen
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -110,6 +115,51 @@ class ModelsSerializationTest {
         assertEquals(90, connectJson.getInt("fps"))
         assertTrue(connectJson.getBoolean("hevc"))
         assertTrue(connectJson.getBoolean("chroma_444"))
+    }
+
+    @Test
+    fun secondScreenChoicesAreKept() {
+        val cfg = AppConfig(settings = StreamSettings(secondScreenText = "large", secondScreenInput = true))
+        val parsed = AppConfig.fromJsonString(cfg.toJsonString()).settings
+        assertEquals("large", parsed.secondScreenText)
+        assertTrue(parsed.secondScreenInput)
+        // A config from before there were second screens.
+        val old = AppConfig.fromJsonString("""{"settings":{"fps":60}}""").settings
+        assertEquals("normal", old.secondScreenText)
+        assertFalse(old.secondScreenInput)
+
+        val pc = "192.168.1.20:47800"
+        val asScreen = MobileControlPrefs().used(pc, SecondScreenState(portrait = true))
+        assertTrue(pc in asScreen.screenOf)
+        assertTrue(asScreen.screenPortrait)
+        val controlled = asScreen.used(pc, null)
+        assertFalse(pc in controlled.screenOf)
+        assertTrue(controlled.screenPortrait)
+
+        val found = DiscoveredHost.listFromJson(
+            """[{"addr":"192.168.1.8","port":47800,"version":2,"name":"a","os":1,"displays":[],"second_screen":"no"},
+                {"addr":"192.168.1.9","port":47800,"version":2,"name":"b","os":0,"displays":[]}]""",
+        )
+        assertNotNull(noSecondScreen(found[0].secondScreen))
+        assertNull(noSecondScreen(found[1].secondScreen))
+    }
+
+    @Test
+    fun secondScreenWordsAndNames() {
+        val words = SecondScreenWords.fromJson(
+            """{"enter":"e","hands_off":"h","input_on":"i"}""",
+        )
+        assertEquals("e", words?.enter)
+        assertEquals("h", words?.handsOff)
+        assertNull(SecondScreenWords.fromJson(""))
+
+        val labels = SecondScreenLabels.fromJson(
+            """{"control":"c","screen":"s","sides":[{"code":2,"label":"left"}],"text_sizes":[{"id":"normal","label":"n"}]}""",
+        )
+        assertEquals("c", labels.control)
+        assertEquals("s", labels.screen)
+        assertEquals(listOf(2 to "left"), labels.sides)
+        assertEquals(listOf("normal" to "n"), labels.textSizes)
     }
 
     @Test
