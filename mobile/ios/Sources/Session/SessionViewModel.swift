@@ -625,7 +625,7 @@ final class SessionViewModel: ObservableObject {
     func sendShowDesktop() {
         let codes: [UInt16] = info.hostOS == P.osWindows
             ? [UulanScancode.lWin, UulanScancode.d]
-            : [UulanScancode.lWin, UulanScancode.f3]
+            : [UulanScancode.f11] // (⌘F3 is another key on a Mac keyboard than F3: injected it does nothing.)
         sendKeySequence(codes)
     }
 
