@@ -52,27 +52,11 @@ struct QuickRail: View {
         enabled: Bool = true,
         action: @escaping () -> Void
     ) -> some View {
-        Button {
+        RailButton(symbol: symbol, label: label, horizontal: horizontal, active: active, enabled: enabled) {
             guard !swiped else { return }
             onUse()
             action()
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: symbol)
-                    .font(.system(size: horizontal ? 18 : 21))
-                    .frame(height: 24)
-                Text(label)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .foregroundStyle(active ? PanelStyle.accentText : Color.white.opacity(enabled ? 0.92 : 0.35))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(RailButtonStyle())
-        .disabled(!enabled)
-        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     /// Which of the host's displays is on, when it has several; a swipe along the rail goes to the next.
@@ -107,6 +91,36 @@ struct QuickRail: View {
             .onEnded { _ in
                 DispatchQueue.main.async { swiped = false }
             }
+    }
+}
+
+struct RailButton: View {
+    let symbol: String
+    let label: String
+    let horizontal: Bool
+    var active = false
+    var enabled = true
+    var tint: Color = .white
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: horizontal ? 18 : 21))
+                    .frame(height: 24)
+                Text(label)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(active ? PanelStyle.accentText : tint.opacity(enabled ? 0.92 : 0.35))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RailButtonStyle())
+        .disabled(!enabled)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 

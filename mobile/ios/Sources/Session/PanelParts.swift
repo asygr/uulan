@@ -15,6 +15,37 @@ enum PanelStyle {
     static let rowHeight: CGFloat = 46
 }
 
+/// A page's title, with the way back to the page before (nil: there is none).
+struct PanelHeader: View {
+    let title: String
+    let onBack: (() -> Void)?
+
+    var body: some View {
+        ZStack {
+            Text(title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .accessibilityAddTraits(.isHeader)
+            if let onBack {
+                HStack {
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 48, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
+                    Spacer()
+                }
+            }
+        }
+        .frame(height: 44)
+        .padding(.bottom, 4)
+    }
+}
+
 /// Rows on one rounded card.
 struct PanelCard<Content: View>: View {
     @ViewBuilder let content: () -> Content

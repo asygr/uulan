@@ -340,7 +340,7 @@ struct SessionControlsOverlay: View {
     }
 }
 
-private struct RoundedCorners: Shape {
+struct RoundedCorners: Shape {
     let radius: CGFloat
     let corners: UIRectCorner
 

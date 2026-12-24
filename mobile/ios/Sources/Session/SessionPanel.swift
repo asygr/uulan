@@ -66,7 +66,7 @@ struct SessionPanel: View {
 
     @ViewBuilder private func page(_ p: PanelPage?) -> some View {
         VStack(spacing: 0) {
-            if let p { header(p.title) } else { statusLine }
+            if let p { PanelHeader(title: p.title, onBack: back) } else { statusLine }
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 10) {
                     switch p {
@@ -87,29 +87,6 @@ struct SessionPanel: View {
                 .padding(.bottom, 14)
             }
         }
-    }
-
-    private func header(_ title: String) -> some View {
-        ZStack {
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
-                .accessibilityAddTraits(.isHeader)
-            HStack {
-                Button(action: back) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 48, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("返回")
-                Spacer()
-            }
-        }
-        .frame(height: 44)
-        .padding(.bottom, 4)
     }
 
     // MARK: Root

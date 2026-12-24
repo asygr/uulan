@@ -171,6 +171,41 @@ enum ConnectionPreset: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Second Screen (副屏)
+
+/// How this device is a computer's second screen: chosen before connecting, changed while it is one.
+struct SecondScreenUse: Equatable {
+    /// Held upright; the monitor on the computer has this shape.
+    var portrait: Bool
+    /// SecondScreenLabels.textSizes' id.
+    var text: String
+    /// Touches, the mouse and the keyboard here work the computer.
+    var input: Bool
+}
+
+/// What was used last: kept on this device only.
+struct SecondScreenMemory: Equatable {
+    /// Computers ("addr:port") this device was last a second screen of: offered first there.
+    var screenOf: Set<String>
+    var portrait: Bool?
+
+    private static let ofKey = "uulan.mobile.screenOf"
+    private static let portraitKey = "uulan.mobile.screenPortrait"
+
+    static func load() -> SecondScreenMemory {
+        let d = UserDefaults.standard
+        return SecondScreenMemory(
+            screenOf: Set(d.stringArray(forKey: ofKey) ?? []),
+            portrait: d.object(forKey: portraitKey) as? Bool
+        )
+    }
+
+    func save() {
+        UserDefaults.standard.set(screenOf.sorted(), forKey: Self.ofKey)
+        if let portrait { UserDefaults.standard.set(portrait, forKey: Self.portraitKey) }
+    }
+}
+
 // MARK: - App State
 
 @MainActor
@@ -178,6 +213,9 @@ final class AppState: ObservableObject {
     @Published var config: UulanMobileConfig
     @Published var mobilePrefs: MobileControlPrefs {
         didSet { mobilePrefs.save() }
+    }
+    @Published private(set) var secondScreens = SecondScreenMemory.load() {
+        didSet { secondScreens.save() }
     }
     @Published var discoveredHosts: [DiscoveredHost] = []
     @Published var isDiscovering = false
@@ -307,6 +345,27 @@ final class AppState: ObservableObject {
         config.hosts.first { $0.addr == addr && $0.port == port }
     }
 
+    /// How this device was a second screen last time.
+    var usualSecondScreen: SecondScreenUse {
+        SecondScreenUse(
+            portrait: OwnScreen.turnsWithDevice ? OwnScreen.isPortrait : secondScreens.portrait ?? false,
+            text: config.settings.secondScreenText,
+            input: config.settings.secondScreenInput
+        )
+    }
+
+    /// Whether it was last a second screen of that computer (and not its remote control).
+    func wasScreen(of addr: String, port: UInt16) -> Bool {
+        secondScreens.screenOf.contains("\(addr):\(port)")
+    }
+
+    private func keep(_ use: SecondScreenUse) {
+        secondScreens.portrait = use.portrait
+        config.settings.secondScreenText = use.text
+        config.settings.secondScreenInput = use.input
+        saveConfig()
+    }
+
     func forgetHost(_ host: SavedHostEntry) {
         config.hosts.removeAll { $0.addr == host.addr && $0.port == host.port }
         saveConfig()
@@ -318,7 +377,8 @@ final class AppState: ObservableObject {
         displayId: UInt32 = 0,
         nativeSize: (width: Int, height: Int)? = nil,
         rememberPassword: Bool = true,
-        overrideSettings: UulanConnectionSettings? = nil
+        overrideSettings: UulanConnectionSettings? = nil,
+        secondScreen: SecondScreenUse? = nil
     ) {
         guard let parsed = Self.parseAddress(rawAddress) else {
             connectError = "请输入有效的 IP 地址或 IP:端口"
@@ -349,7 +409,7 @@ final class AppState: ObservableObject {
                 ?? host.displays.first
             return disp.map { ($0.width, $0.height) }
         }()
-        let params = settings.toViewerParams(
+        let controlParams = settings.toViewerParams(
             host: parsed.host,
             port: parsed.port,
             password: password,
@@ -357,9 +417,22 @@ final class AppState: ObservableObject {
             nativeSize: resolvedNative,
             viewport: ScreenOrientation.sessionPixels
         )
+        let knownOS = discoveredHosts.first { $0.addr == parsed.host && $0.port == parsed.port }?.os
+            ?? savedHost(addr: parsed.host, port: parsed.port)?.os
+        let screen = secondScreen.map { OwnScreen.size(portrait: $0.portrait) }
+        let deviceName = UIDevice.current.name
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
+                var params = controlParams
+                if let secondScreen, let screen {
+                    let os = knownOS ?? MobileBridge.hostOS(addr: parsed.host, port: parsed.port) ?? P.osMac
+                    guard let p = MobileBridge.secondScreenParams(
+                        settings: settings, text: secondScreen.text, host: parsed.host, port: parsed.port,
+                        password: password, hostOS: os, screen: screen, deviceName: deviceName
+                    ) else { throw ViewerError("参数无效") }
+                    params = p
+                }
                 let session = try ViewerSession.connect(params)
                 DispatchQueue.main.async {
                     guard let self, self.connectionEpoch == epoch else {
@@ -372,16 +445,25 @@ final class AppState: ObservableObject {
                         port: parsed.port,
                         name: session.info.hostName.isEmpty ? parsed.host : session.info.hostName,
                         password: rememberPassword ? password : "",
-                        displayId: session.info.displayId,
+                        // A second screen's display is gone afterwards: the one watched before stays.
+                        displayId: secondScreen == nil ? session.info.displayId : displayId,
                         lastUsed: UInt64(Date().timeIntervalSince1970),
                         os: session.info.hostOS
                     )
                     self.rememberHost(entry)
+                    if let secondScreen {
+                        self.secondScreens.screenOf.insert(entry.id)
+                        self.keep(secondScreen)
+                    } else {
+                        self.secondScreens.screenOf.remove(entry.id)
+                    }
                     let vm = SessionViewModel(
                         session: session,
                         initialSettings: settings,
                         mobilePrefs: self.mobilePrefs,
                         showStats: self.config.settings.showStats,
+                        secondScreen: secondScreen,
+                        onSecondScreenChanged: { [weak self] in self?.keep($0) },
                         onSettingsChanged: { [weak self] updated, showStats in
                             guard let self else { return }
                             self.config.settings.apply(updated)
