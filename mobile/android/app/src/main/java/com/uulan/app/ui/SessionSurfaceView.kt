@@ -426,7 +426,8 @@ class SessionSurfaceView(
         layoutPicture()
         placeMouseButtons()
         if (oldw == 0 || oldh == 0) {
-            requestPicture()
+            // Asked for when connecting, for the phone held sideways; it may still be turning.
+            postDelayed(requestPictureRunnable, PictureRequest.COARSER_AFTER_MS)
         } else {
             // Turned, or a window being dragged to another size: ask once, for the last of them.
             zoomSettled()

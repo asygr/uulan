@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -235,6 +236,15 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
         }
     }
 
+    // A session starts sideways, as computer screens are, however the phone is held; 旋转屏幕 turns it.
+    var upright by rememberSaveable { mutableStateOf(session.streamHeight > session.streamWidth) }
+    LaunchedEffect(upright) {
+        activity?.requestedOrientation = if (upright) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             modifiers.release()
@@ -371,13 +381,7 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
                 elapsedSeconds = elapsedSeconds,
                 actions = PanelActions(
                     close = closePanel,
-                    rotate = {
-                        activity?.requestedOrientation = if (l.wide) {
-                            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                        } else {
-                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                        }
-                    },
+                    rotate = { upright = l.wide },
                     smallWindow = activity
                         ?.takeIf { it.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
                         ?.let { a ->

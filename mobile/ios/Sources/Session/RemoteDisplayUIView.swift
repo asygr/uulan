@@ -304,8 +304,11 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
         layoutCursorLayer()
 
-        if turned || lastReportedViewport == (0, 0) {
+        if turned {
             reportViewport()
+        } else if lastReportedViewport == (0, 0), viewportWork == nil {
+            // Asked for when connecting, for the phone held sideways; it may still be turning.
+            reportViewport(after: 1.5)
         }
     }
 
@@ -335,9 +338,12 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         viewportWork = nil
         let next = wantedViewport
         guard next != lastReportedViewport else { return }
+        reportViewport(after: next.0 > lastReportedViewport.0 ? 0.2 : 1.5)
+    }
+
+    private func reportViewport(after delay: TimeInterval) {
         let work = DispatchWorkItem { [weak self] in self?.reportViewport() }
         viewportWork = work
-        let delay = next.0 > lastReportedViewport.0 ? 0.2 : 1.5
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 

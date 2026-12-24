@@ -355,7 +355,7 @@ final class AppState: ObservableObject {
             password: password,
             displayId: displayId,
             nativeSize: resolvedNative,
-            viewport: ScreenOrientation.windowPixels
+            viewport: ScreenOrientation.sessionPixels
         )
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -399,6 +399,7 @@ final class AppState: ObservableObject {
                             }
                         }
                     )
+                    ScreenOrientation.startSession(upright: session.info.height > session.info.width)
                     self.activeSession = vm
                 }
             } catch {

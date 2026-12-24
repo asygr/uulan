@@ -1175,9 +1175,10 @@ class SessionEngine private constructor(context: Context) {
         if (foreground) checkUpdates()
     }
 
-    /** The window before there is a session: what its first picture is asked for at. */
+    /** The window before there is a session: what its first picture is asked for at, sideways as the
+     *  session will start. */
     fun windowSized(w: Int, h: Int) {
-        if (_state.value.session == null) showPictureAt(w, h, 1f)
+        if (_state.value.session == null) showPictureAt(maxOf(w, h), minOf(w, h), 1f)
     }
 
     /** The picture is shown in a view of [w] x [h] pixels at this zoom. */
