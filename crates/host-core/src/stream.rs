@@ -8,11 +8,18 @@ use uulan_core::proto::{REASON_DECODE, REASON_ENCODE};
 pub use uulan_core::config::H264_MAX_SIDE;
 
 /// Stream size for a requested size: fits the display's aspect ratio, never upscales; 0x0 = native.
+/// A display that has the requested shape but for the rounding (a second screen's 3414×1920 for
+/// 2560×1440) fills it: a line of the viewer's screen would stay black otherwise.
 pub fn fit(native: (u32, u32), req: (u32, u32)) -> (u32, u32) {
     let (pw, ph) = (native.0.max(2) as f64, native.1.max(2) as f64);
     let (w, h) = if req.0 > 0 && req.1 > 0 {
         let s = (req.0 as f64 / pw).min(req.1 as f64 / ph).min(1.0);
-        ((pw * s) as u32, (ph * s) as u32)
+        let (w, h) = (pw * s, ph * s);
+        if req.0 as f64 - w < 2.0 && req.1 as f64 - h < 2.0 {
+            (req.0.min(native.0), req.1.min(native.1))
+        } else {
+            (w as u32, h as u32)
+        }
     } else {
         (native.0, native.1)
     };
@@ -42,14 +49,10 @@ pub fn software_cap(size: (u32, u32)) -> (u32, u32) {
 }
 
 /// The stream size for the viewer's window and the resolution step.
-pub fn window_size(native: (u32, u32), base: (u32, u32), viewport: Option<(u32, u32)>, congest: usize) -> (u32, u32) {
-    let (pw, ph) = (native.0.max(2) as f64, native.1.max(2) as f64);
-    let mut s = base.0 as f64 / pw;
-    if let Some((vw, vh)) = viewport.filter(|v| v.0 > 0 && v.1 > 0) {
-        s = s.min(vw as f64 / pw).min(vh as f64 / ph);
-    }
-    s *= CONGEST_SCALES[congest.min(CONGEST_SCALES.len() - 1)];
-    s = s.max(640.0 / pw); // never below ~640 px wide
+pub fn window_size(base: (u32, u32), viewport: Option<(u32, u32)>, congest: usize) -> (u32, u32) {
+    let size = viewport.filter(|v| v.0 > 0 && v.1 > 0).map_or(base, |v| fit(base, v));
+    let (pw, ph) = (size.0.max(2) as f64, size.1.max(2) as f64);
+    let s = CONGEST_SCALES[congest.min(CONGEST_SCALES.len() - 1)].max(640.0 / pw); // never below ~640 px wide
     let w = ((pw * s).floor() as u32) & !1;
     let h = ((w as f64 * ph / pw).floor() as u32) & !1;
     (w.min(base.0), h.min(base.1))
@@ -152,7 +155,7 @@ impl Geometry {
     /// The size the stream should change to now, if any. `Err(())`: a change is due but too
     /// soon after the last one (ask again later).
     pub fn wanted(&self, now_us: u64) -> Result<Option<(u32, u32)>, ()> {
-        let want = window_size(self.native, self.base, self.viewport, self.congest);
+        let want = window_size(self.base, self.viewport, self.congest);
         if want == self.cur {
             return Ok(None);
         }
@@ -201,10 +204,22 @@ mod tests {
         assert_eq!(fit((2560, 1440), (0, 0)), (2560, 1440));
         assert_eq!(fit((2560, 1440), (1920, 1080)), (1920, 1080));
         assert_eq!(fit((2560, 1600), (1920, 1080)), (1728, 1080));
-        assert_eq!(window_size((2560, 1440), (2560, 1440), Some((1280, 800)), 0), (1280, 720));
-        assert_eq!(window_size((2560, 1440), (2560, 1440), None, 1), (1920, 1080));
-        assert_eq!(window_size((2560, 1440), (2560, 1440), None, 2), (1280, 720));
-        assert_eq!(window_size((2560, 1440), (1280, 720), None, 2), (640, 360));
+        assert_eq!(window_size((2560, 1440), Some((1280, 800)), 0), (1280, 720));
+        assert_eq!(window_size((2560, 1440), None, 1), (1920, 1080));
+        assert_eq!(window_size((2560, 1440), None, 2), (1280, 720));
+        assert_eq!(window_size((1280, 720), None, 2), (640, 360));
+        // A Mac's display for a second screen, at 150 % and a phone's: no black line at the edge.
+        for (native, screen) in [((3414, 1920), (2560, 1440)), ((1440, 3130), (1206, 2622))] {
+            assert_eq!(fit(native, screen), screen);
+            assert_eq!(window_size(screen, Some(screen), 0), screen);
+            // A Mac's session starts from all of the display (`uulan_hs_plan`).
+            assert_eq!(window_size(native, Some(screen), 0), screen);
+        }
+        assert_eq!(window_size((3414, 1920), Some((2560, 1440)), 1), (1920, 1080));
+        // A small window: still 640 wide.
+        assert_eq!(window_size((2560, 1440), Some((320, 180)), 0), (640, 360));
+        // Never larger than the display.
+        assert_eq!(fit((2558, 1440), (2560, 1440)), (2558, 1440));
         assert_eq!(software_cap((1280, 800)), (1280, 800));
         assert_eq!(fit((3840, 2160), software_cap((3840, 2160))), (1920, 1080));
         assert_eq!(base_size((5120, 1440), (0, 0), false, false), (4096, 1152));

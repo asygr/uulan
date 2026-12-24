@@ -18,6 +18,7 @@ pub mod overlay;
 pub mod placement;
 pub mod proto;
 pub mod regions;
+pub mod second_screen;
 pub mod session;
 pub mod session_ui;
 #[cfg(feature = "pictures")]

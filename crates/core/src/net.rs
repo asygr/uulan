@@ -71,6 +71,16 @@ pub struct Params {
     pub sharp_pointer: bool,
     /// A reconnect with the host's privacy screen on: it stays as it is (`Closer::coming_back`).
     pub resume_privacy: bool,
+    /// Be the host's second screen (`second_screen`) instead of controlling it.
+    pub second_screen: Option<ScreenDevice>,
+}
+
+/// The device that is a second screen, as the host shows and remembers it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenDevice {
+    pub name: String,
+    /// `device::id()`.
+    pub id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +166,9 @@ pub enum Event {
     },
     /// The host is about to close the session on purpose (BYE_* reason).
     Bye(u8),
+    /// Which side of the host's main display this second screen is on (None: the host has no
+    /// display of its own).
+    SecondScreen(Option<crate::second_screen::Side>),
     /// Privacy screen state on the host (PRIVACY_*), and why it is the cover when the displays were
     /// to go dark (may be empty).
     Privacy(u8, String),
@@ -571,6 +584,8 @@ pub struct InputSender {
     /// Messages for the "tcp-tx" thread. Callers (UDP thread, renderer, UI) never touch the
     /// socket themselves, so a slow or stuck TCP write can't freeze video reception.
     tcp: Mutex<Sender<Vec<u8>>>,
+    /// Messages that thread hasn't written yet (`net::connect`'s).
+    unsent: Arc<AtomicU32>,
     udp: PacketOut,
     token: u32,
     seq: AtomicU32,
@@ -583,12 +598,24 @@ pub struct InputSender {
     /// Hash of the privacy-screen picture last sent on this TCP connection (None = not synced yet,
     /// Some(None) = cleared/black, Some(Some(h)) = sent that picture).
     sent_privacy_image: Mutex<Option<Option<u64>>>,
+    /// Off on a second screen (until the person turns it on): the keyboard, mouse and touches here
+    /// don't reach the host, whichever viewer sends them.
+    input_on: AtomicBool,
 }
 
 impl InputSender {
-    fn new(tcp: Sender<Vec<u8>>, udp: PacketOut, token: u32, stats: Arc<Stats>, keys: KeyMap) -> Arc<Self> {
+    fn new(
+        tcp: Sender<Vec<u8>>,
+        unsent: Arc<AtomicU32>,
+        udp: PacketOut,
+        token: u32,
+        stats: Arc<Stats>,
+        keys: KeyMap,
+        input_on: bool,
+    ) -> Arc<Self> {
         Arc::new(InputSender {
             tcp: Mutex::new(tcp),
+            unsent,
             udp,
             token,
             seq: AtomicU32::new(0),
@@ -597,12 +624,43 @@ impl InputSender {
             last_kf_req_us: AtomicU64::new(0),
             keys: AtomicU32::new(keys.pack()),
             sent_privacy_image: Mutex::new(None),
+            input_on: AtomicBool::new(input_on),
         })
     }
 
     fn tcp_send(&self, ty: u8, payload: &[u8]) {
         if let Ok(tx) = self.tcp.lock() {
+            self.unsent.fetch_add(1, Relaxed);
             let _ = tx.send(frame_msg(ty, payload));
+        }
+    }
+
+    /// Whether the keyboard, mouse and touches here work the host.
+    pub fn input_on(&self) -> bool {
+        self.input_on.load(Relaxed)
+    }
+
+    pub fn set_input_on(&self, on: bool) {
+        if !on && self.input_on() {
+            self.release_all();
+        }
+        self.input_on.store(on, Relaxed);
+    }
+
+    /// Moves this second screen to that side of the host's main display.
+    pub fn move_second_screen(&self, side: crate::second_screen::Side) {
+        self.tcp_send(T_SECOND_SCREEN, &[side.code()]);
+    }
+
+    /// The person ended the second screen: the host needn't keep the display for a reconnect. Back
+    /// once that is on its way (the caller hangs up next), or after a moment.
+    pub fn end_second_screen(&self) {
+        self.tcp_send(T_SECOND_SCREEN, &[0]);
+        for _ in 0..20 {
+            if self.unsent.load(Relaxed) == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -612,6 +670,9 @@ impl InputSender {
     }
 
     pub fn mouse_move(&self, x: u16, y: u16) {
+        if !self.input_on() {
+            return;
+        }
         let seq = self.seq.fetch_add(1, Relaxed).wrapping_add(1);
         let mut w = Writer::with_capacity(16);
         w.udp_header(U_MOUSE_MOVE, 0, self.token).u32(seq).u16(x).u16(y);
@@ -619,6 +680,9 @@ impl InputSender {
     }
 
     pub fn mouse_button(&self, button: u8, down: bool, x: u16, y: u16) {
+        if !self.input_on() {
+            return;
+        }
         let mut w = Writer::with_capacity(6);
         w.u8(button).u8(down as u8).u16(x).u16(y);
         self.tcp_send(T_MOUSE_BUTTON, &w.0);
@@ -626,6 +690,9 @@ impl InputSender {
 
     /// Game mode: press/release wherever the remote pointer currently is.
     pub fn mouse_button_here(&self, button: u8, down: bool) {
+        if !self.input_on() {
+            return;
+        }
         let mut w = Writer::with_capacity(6);
         w.u8(button).u8(down as u8 | 2).u16(0).u16(0);
         self.tcp_send(T_MOUSE_BUTTON, &w.0);
@@ -633,6 +700,9 @@ impl InputSender {
 
     /// Game mode: raw mouse deltas.
     pub fn mouse_relative(&self, mut dx: i32, mut dy: i32) {
+        if !self.input_on() {
+            return;
+        }
         while dx != 0 || dy != 0 {
             let sx = dx.clamp(i16::MIN as i32, i16::MAX as i32);
             let sy = dy.clamp(i16::MIN as i32, i16::MAX as i32);
@@ -666,6 +736,9 @@ impl InputSender {
     /// Press `keys` in order and release them in reverse, bypassing the key mapping
     /// (scancodes are what the Mac should see: 0xE05B = Command, 0x38 = Option, 0x1D = Control).
     pub fn combo(&self, keys: &[u16]) {
+        if !self.input_on() {
+            return;
+        }
         for &k in keys {
             let mut w = Writer::with_capacity(3);
             w.u16(k).u8(1);
@@ -680,6 +753,9 @@ impl InputSender {
 
     /// Units of 1/120 wheel notch; dy > 0 scrolls up.
     pub fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        if !self.input_on() {
+            return;
+        }
         let mut w = Writer::with_capacity(5);
         w.i16(dx).i16(dy).u8(kind.flags());
         self.tcp_send(T_SCROLL, &w.0);
@@ -705,6 +781,9 @@ impl InputSender {
 
     /// The same of a key called what the host calls it: past the key mapping, as `combo`.
     pub fn host_key(&self, sc: u16, down: bool) {
+        if !self.input_on() {
+            return;
+        }
         let repeat = {
             let mut p = self.pressed.lock().unwrap();
             let now = now_us();
@@ -743,6 +822,9 @@ impl InputSender {
 
     /// Lift every key we pressed (focus lost) so nothing sticks on the Mac.
     pub fn release_all(&self) {
+        if !self.input_on() {
+            return;
+        }
         let keys: Vec<u16> = self.pressed.lock().unwrap().drain().map(|(k, _)| k).collect();
         for sc in keys {
             let mut w = Writer::with_capacity(3);
@@ -930,9 +1012,9 @@ const HELLO_ACK_TIMEOUT: &str = "等了 15 秒被控端还没有回应：对方�
 const HELLO_ACK_CLOSED: &str = "被控端没有回应就断开了连接：对方的 uulan 可能太旧，请两边都更新到最新版后再试";
 
 /// The Hello message. After the password, optional and in this order (older hosts stop reading
-/// early): the window's video area (0×0 = none), then the screen it is shown on, then `stream_trailer`
-/// (the HelloAck then ends with what was granted). One that is there needs those before it, zeros if
-/// need be.
+/// early): the window's video area (0×0 = none), the screen it is shown on, `stream_trailer` (the
+/// HelloAck then ends with what was granted), and what kind of session it is if not remote control.
+/// One that is there needs those before it, zeros if need be.
 fn hello(p: &Params) -> Vec<u8> {
     let pw = p.password.as_bytes();
     let flags = if p.cursor_in_video { F_CURSOR_IN_VIDEO } else { 0 }
@@ -959,16 +1041,20 @@ fn hello(p: &Params) -> Vec<u8> {
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
     let stream = stream_trailer(p);
-    if viewport.is_some() || screen.is_some() || stream != 0 {
+    let special = p.second_screen.is_some();
+    if viewport.is_some() || screen.is_some() || stream != 0 || special {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    if screen.is_some() || stream != 0 {
+    if screen.is_some() || stream != 0 || special {
         let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
         w.u16(sw).u16(sh).u16(scale);
     }
-    if stream != 0 {
+    if stream != 0 || special {
         w.u32(stream);
+    }
+    if let Some(d) = &p.second_screen {
+        w.u8(KIND_SECOND_SCREEN).str8(&d.name).str8(&d.id);
     }
     w.0
 }
@@ -1043,7 +1129,7 @@ impl SessionInfo {
             info.host_name = r.str8()?;
             info.host_os = r.u8().unwrap_or(OS_MAC);
             info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
-            let stream = if stream_trailer(p) != 0 { r.u32().unwrap_or(0) } else { 0 };
+            let stream = if stream_trailer(p) != 0 || p.second_screen.is_some() { r.u32().unwrap_or(0) } else { 0 };
             info.host_id = r.str8().unwrap_or_default();
             use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
             let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
@@ -1128,6 +1214,10 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
 
     let (body, early_events) = read_hello_ack(&mut tcp)?;
     let info = SessionInfo::from_ack(&body, addr, p)?;
+    // It took this for remote control: not what the person picked.
+    if p.second_screen.is_some() && info.caps & CAP_SECOND_SCREEN == 0 {
+        bail!("{}", crate::second_screen::host_too_old(&info.host_name));
+    }
 
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // Big enough for a 4K keyframe burst; macOS caps it at kern.ipc.maxsockbuf (8 MB).
@@ -1148,8 +1238,10 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
     let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()?, tcp_tx: tcp_tx.clone(), coming_back: false };
+    let unsent = Arc::new(AtomicU32::new(0));
     {
         let mut w = tcp.try_clone()?;
+        let unsent = unsent.clone();
         std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
             while let Ok(msg) = tcp_rx.recv() {
                 if msg.is_empty() {
@@ -1162,6 +1254,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
                     let _ = w.shutdown(std::net::Shutdown::Both);
                     break;
                 }
+                // (The closer's own messages aren't counted.)
+                let _ = unsent.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
                 let ms = t0.elapsed().as_millis();
                 if ms >= 50 {
                     crumb(&format!("tcp write of {} bytes took {ms} ms", msg.len()));
@@ -1175,7 +1269,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     };
     let input_udp = UdpSocket::bind(input_bind).context("bind input UDP socket")?;
     input_udp.set_nonblocking(true)?;
-    let input = InputSender::new(tcp_tx, packets_to(input_udp, host_udp), info.token, stats.clone(), info.keys(p));
+    let (keys, on) = (info.keys(p), p.second_screen.is_none());
+    let input = InputSender::new(tcp_tx, unsent, packets_to(input_udp, host_udp), info.token, stats.clone(), keys, on);
 
     let (ev_tx, ev_rx) = channel();
     for ev in early_events {
@@ -1318,6 +1413,7 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             (!text.is_empty()).then_some(Event::HostError { retry, text })
         }
         T_CHROMA => Some(Event::Chroma(r.u8()? != 0)),
+        T_SECOND_SCREEN => Some(Event::SecondScreen(crate::second_screen::Side::from_code(r.u8()?))),
         _ => None,
     }
 }
@@ -2201,7 +2297,7 @@ mod tests {
         stats.video_ready.store(true, Relaxed);
         let ((tcp, control), (ev_tx, events)) = (channel(), channel());
         let to_host = || packets_to(UdpSocket::bind("127.0.0.1:0").unwrap(), host.local_addr().unwrap());
-        let input = InputSender::new(tcp, to_host(), TOKEN, stats, KeyMap::DIRECT);
+        let input = InputSender::new(tcp, Arc::default(), to_host(), TOKEN, stats, KeyMap::DIRECT, true);
         let ip = host.local_addr().unwrap().ip();
         let (rx, frames) = UdpRx::new(to_host(), ip, TOKEN, false, input, Arc::default(), Arc::default(), ev_tx);
         (rx, host, frames, control, events)
@@ -2512,6 +2608,7 @@ mod tests {
             regions: false,
             sharp_pointer: false,
             resume_privacy: false,
+            second_screen: None,
         }
     }
 
@@ -2551,6 +2648,16 @@ mod tests {
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | 2048, 0]);
         p.regions = false;
         assert_eq!(tail(&p), [0, 0, 0, 0, 0, 2048, 0]);
+        // A second screen says so after all of them, whichever there are.
+        p.resume_privacy = false;
+        p.second_screen = Some(ScreenDevice { name: "iPad".into(), id: "ab".into() });
+        assert_eq!(hello(&p)[base..], [&[0u8; 14][..], &[1, 4], b"iPad", &[2], b"ab"].concat());
+        p.screen = Some((2360, 1640, 200));
+        let h = hello(&p);
+        assert_eq!(h[base + 4..base + 10], [2360u16.to_le_bytes(), 1640u16.to_le_bytes(), 200u16.to_le_bytes()].concat());
+        assert_eq!(h[base + 14..], [&[1, 4], &b"iPad"[..], &[2], b"ab"].concat());
+        p.regions = true;
+        assert_eq!(hello(&p)[base + 14..], [&[1, 4], &b"iPad"[..], &[2], b"ab"].concat());
     }
 
     #[test]

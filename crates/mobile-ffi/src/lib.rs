@@ -29,7 +29,8 @@ use uulan_core::config::{self, Config, Settings};
 use uulan_core::discovery;
 use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, Transfers};
 use uulan_core::net::{self, AudioQueue, Closer, Event, Frame, FrameSinkSlot, InputSender, Params, SessionInfo, Stats};
-use uulan_core::proto::{ScrollKind, DEFAULT_PORT};
+use uulan_core::proto::{ScrollKind, CAP_SECOND_SCREEN, DEFAULT_PORT};
+use uulan_core::second_screen::{self, Side};
 use uulan_core::session_ui;
 
 pub(crate) const EV_CURSOR_SHAPE: u32 = 1;
@@ -42,6 +43,7 @@ pub(crate) const EV_CLIPBOARD_FILES: u32 = 7;
 pub(crate) const EV_NOTICE: u32 = 8;
 pub(crate) const EV_TRANSFER: u32 = 9;
 pub(crate) const EV_CHROMA: u32 = 10;
+pub(crate) const EV_SECOND_SCREEN: u32 = 11;
 
 pub(crate) const CLOSED_RETRY: u32 = 1 << 0;
 pub(crate) const CLOSED_BY_HOST_BYE: u32 = 1 << 1;
@@ -221,6 +223,12 @@ pub(crate) fn mobile_discover_impl(port: u16, saved_json: &str, timeout_ms: u32)
                 "name": f.name,
                 "os": f.os,
                 "id": f.id,
+                "caps": f.caps,
+                "second_screen": match f.caps {
+                    0 => "old",
+                    c if c & CAP_SECOND_SCREEN != 0 => "yes",
+                    _ => "no",
+                },
                 "via": f.via,
                 "mac_via": f.mac_via,
                 "displays": displays,
@@ -327,8 +335,13 @@ pub(crate) fn mobile_build_params_impl(
 ) -> String {
     let settings: Settings = serde_json::from_str(settings_json).unwrap_or_default();
     let native = (native_w > 0 && native_h > 0).then_some((native_w, native_h));
-    let p = settings.to_params(password, display_id, native, hevc_available);
-    json!({
+    params_json(&settings.to_params(password, display_id, native, hevc_available), settings.swap_ctrl_cmd).to_string()
+}
+
+/// What `uulan_net_connect` takes, less where to connect. (The phones have one switch for ⌘ and
+/// Ctrl instead of the computers' key map.)
+pub fn params_json(p: &Params, swap_ctrl_cmd: bool) -> Value {
+    let mut v = json!({
         "width": p.width,
         "height": p.height,
         "fps": p.fps,
@@ -341,9 +354,113 @@ pub(crate) fn mobile_build_params_impl(
         "clipboard": p.clipboard,
         "display_id": p.display_id,
         "password": p.password,
-        "swap_ctrl_cmd": settings.swap_ctrl_cmd,
+        "swap_ctrl_cmd": swap_ctrl_cmd,
+    });
+    if let Some((w, h, scale)) = p.screen {
+        (v["screen_w"], v["screen_h"], v["screen_scale"]) = (w.into(), h.into(), scale.into());
+    }
+    if let Some((w, h)) = p.viewport {
+        (v["viewport_w"], v["viewport_h"]) = (w.into(), h.into());
+    }
+    if let Some(d) = &p.second_screen {
+        v["second_screen"] = d.name.as_str().into();
+    }
+    v
+}
+
+// ---- second screen (副屏) ----
+
+/// The words a viewer that is `host`'s second screen shows, on `side` of it.
+fn second_screen_words(host: &str, side: Option<Side>) -> Value {
+    json!({
+        "enter": second_screen::enter(host, side),
+        "hands_off": second_screen::hands_off(host),
+        "input_on": second_screen::input_note(host, true),
+    })
+}
+
+/// The parameters for being the second screen of a host running `host_os` (0: not known), on a
+/// screen of `screen_w`×`screen_h` pixels at `scale` percent, held the way it is now.
+pub(crate) fn second_screen_params_impl(
+    settings_json: &str,
+    password: &str,
+    host_os: u8,
+    screen: (u32, u32, u32),
+    device_name: &str,
+    hevc_available: bool,
+) -> String {
+    let req = uulan_core::session::SessionRequest {
+        addr: String::new(),
+        port: 0,
+        password: password.to_string(),
+        display_id: 0,
+        native: None,
+        host_os: (host_os != 0).then_some(host_os),
+        settings: serde_json::from_str(settings_json).unwrap_or_default(),
+        hevc_available,
+        size_override: None,
+        bitrate_override: None,
+        screen: Some((screen.0.min(65535) as u16, screen.1.min(65535) as u16, screen.2.clamp(100, 500) as u16)),
+        second_screen: Some(device_name.to_string()),
+    };
+    params_json(&req.params(false), req.settings.swap_ctrl_cmd).to_string()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_mobile_second_screen_params(
+    settings_json: *const c_char,
+    password: *const c_char,
+    host_os: u8,
+    screen_w: u32,
+    screen_h: u32,
+    scale: u32,
+    device_name: *const c_char,
+    hevc_available: bool,
+) -> *mut c_char {
+    let screen = (screen_w, screen_h, scale);
+    c_string(&second_screen_params_impl(&str_arg(settings_json), &str_arg(password), host_os, screen, &str_arg(device_name), hevc_available))
+}
+
+/// What the two choices for a computer are called, the sides and the text sizes:
+/// {control, screen, sides: [{code, label}], text_sizes: [{id, label}]}.
+pub(crate) fn second_screen_labels_impl() -> String {
+    json!({
+        "control": second_screen::CONTROL_LABEL,
+        "screen": second_screen::SCREEN_LABEL,
+        "sides": Side::ALL.map(|s| json!({ "code": s.code(), "label": s.label() })),
+        "text_sizes": second_screen::TextSize::ALL.map(|t| json!({ "id": t, "label": t.label() })),
     })
     .to_string()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_mobile_second_screen_labels() -> *mut c_char {
+    c_string(&second_screen_labels_impl())
+}
+
+/// Whether touches, the mouse and the keyboard here work the host (off when a second screen starts).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_set_input(h: *const NetSession, on: bool) {
+    if !h.is_null() {
+        (*h).input.set_input_on(on);
+    }
+}
+
+/// Moves this second screen to that side of the host's main display (Side::code).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_move_second_screen(h: *const NetSession, side: u8) {
+    if let Some(side) = Side::from_code(side).filter(|_| !h.is_null()) {
+        (*h).input.move_second_screen(side);
+    }
+}
+
+/// The person ended the second screen: before `uulan_net_close`, so the host takes the display away
+/// at once.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_end_second_screen(h: *const NetSession) {
+    if !h.is_null() {
+        (*h).input.end_second_screen();
+    }
 }
 
 #[no_mangle]
@@ -399,6 +516,10 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         regions,
         sharp_pointer: false,
         resume_privacy: privacy.reapply().is_some(),
+        second_screen: v["second_screen"].as_str().map(|name| net::ScreenDevice {
+            name: name.to_string(),
+            id: uulan_core::device::id().to_string(),
+        }),
     };
     let mut c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     // 4:4:4 granted without region updates (a Windows host, or one that couldn't make them) on a
@@ -544,6 +665,7 @@ where
 
     {
         let (privacy, input) = (s.privacy.clone(), s.input.clone());
+        let host_name = s.info.host_name.clone();
         let spawned = std::thread::Builder::new().name("viewer-events".into()).spawn(move || {
             let mut bye = None;
             let mut host_error: Option<(bool, String)> = None;
@@ -570,6 +692,11 @@ where
                         Event::HostError { retry, text } => {
                             log(&format!("viewer: host error (retry={retry}): {text}"));
                             host_error = Some((retry, text));
+                        }
+                        // a = the side (Side::code; 0: the host has no other display), data = the words for it.
+                        Event::SecondScreen(side) => {
+                            let words = second_screen_words(&host_name, side).to_string();
+                            on_event(EV_SECOND_SCREEN, side.map_or(0, |s| s.code() as u32), 0, 0, 0, 0, words.as_bytes())
                         }
                         Event::Chroma(is_444) => {
                             on_event(EV_CHROMA, is_444 as u32, 0, 0, 0, 0, &[]);

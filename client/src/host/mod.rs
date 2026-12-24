@@ -24,6 +24,7 @@ mod qsv_sys;
 mod power;
 pub(crate) mod privacy;
 mod reason;
+pub(crate) mod second_screen;
 pub mod service;
 pub mod vdisplay;
 mod worker;
@@ -33,6 +34,7 @@ use anyhow::Result;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use uulan_core::second_screen::{Peer, Side};
 
 pub struct HostOptions {
     pub port: u16,
@@ -100,9 +102,9 @@ pub struct Server {
     web: uulan_web::Switch,
 }
 
-/// The current session in a line for the UI: "{ip} · {w}×{h} · {display}".
-fn status_text(s: &uulan_host_core::Status) -> String {
-    format!("{} · {}×{} · {}", s.peer, s.size.0, s.size.1, s.display)
+/// The current session for the UI: "{ip} · {w}×{h} · {display}".
+fn peer(s: &uulan_host_core::Status) -> Peer {
+    Peer { text: format!("{} · {}×{} · {}", s.peer, s.size.0, s.size.1, s.display), second_screen: s.second_screen.clone() }
 }
 
 impl Server {
@@ -111,9 +113,14 @@ impl Server {
         self.core.set_password(pw);
     }
 
-    pub fn set_on_status(&self, f: Box<dyn Fn(Option<String>) + Send>) {
+    pub fn set_on_status(&self, f: Box<dyn Fn(Option<Peer>) + Send>) {
         let f = Mutex::new(f);
-        self.core.set_on_status(move |s| (f.lock().unwrap())(s.as_ref().map(status_text)));
+        self.core.set_on_status(move |s| (f.lock().unwrap())(s.as_ref().map(peer)));
+    }
+
+    /// Moves the second screen there is now, if any.
+    pub fn move_second_screen(&self, side: Side) {
+        self.core.move_second_screen(side);
     }
 
     /// Off: the web viewer's page too (`set_web` again once it is on).
@@ -410,6 +417,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
             max_kbps: opts.max_kbps,
             // Every 500 ms interval and change, next to host.log (for tuning; 20 MiB × 3 at most).
             telemetry_log: std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("uulan").join("telemetry.jsonl")),
+            second_screens: second_screen::places_file(),
             ..Default::default()
         },
     )?;

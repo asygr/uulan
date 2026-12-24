@@ -142,6 +142,8 @@ enum MacDisplayPlacement {
                 d["screen_w"] = sc.width
                 d["screen_h"] = sc.height
                 d["screen_scale"] = max(100, sc.scale)
+                // Beside the camera, where a fullscreen window doesn't go.
+                d["screen_top"] = Int((s.safeAreaInsets.top * CGFloat(sc.scale) / 100).rounded())
             }
             return d
         }
@@ -289,30 +291,6 @@ private var viewerSlots: [UInt64: ViewerSlot] = [:]   // main thread only
 private var nextViewer: UInt64 = 1
 private let viewerIdLock = NSLock()
 
-private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
-    guard let host = obj["host"] as? String, let password = obj["password"] as? String else { return nil }
-    func int(_ k: String, _ d: Int) -> Int { (obj[k] as? NSNumber)?.intValue ?? d }
-    func bool(_ k: String, _ d: Bool) -> Bool { (obj[k] as? NSNumber)?.boolValue ?? d }
-    var p = ViewerParams(host: host, port: UInt16(clamping: int("port", 47800)), password: password)
-    p.width = int("width", 0)
-    p.height = int("height", 0)
-    p.fps = int("fps", 60)
-    p.kbps = int("kbps", 50_000)
-    p.hevc = bool("hevc", false)
-    p.preferHevc = bool("prefer_hevc", false)
-    p.audio = bool("audio", true)
-    p.clipboard = bool("clipboard", true)
-    p.chroma444 = bool("chroma_444", false)
-    p.regions = bool("regions", false)
-    p.displayId = UInt32(clamping: int("display_id", 0))
-    p.cursorInVideo = bool("cursor_in_video", false)
-    let sw = int("screen_w", 0), sh = int("screen_h", 0)
-    if sw > 0 && sh > 0 {
-        p.screen = (sw, sh, max(100, int("screen_scale", 100)))
-    }
-    return p
-}
-
 private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any] {
     [
         "event": event,
@@ -350,7 +328,8 @@ private func resolveViewer(_ id: UInt64) -> ViewerController? {
 
 /// Connects (in the background) and opens a viewer window. Params JSON: host, port, password,
 /// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, keys,
-/// show_stats, fullscreen, show_toolbar, edge_side, edge_pos. Events: connected, reconnected,
+/// show_stats, fullscreen, show_toolbar, edge_side, edge_pos; for a second screen (副屏) also
+/// second_screen (this device's name) and screen_input. Events: second_screen, connected, reconnected,
 /// reconnect_failed, cmd, edge_pos, window_state, privacy, files, file_cancel, paste_files,
 /// host_copied, then exactly one closed. Any thread.
 @_cdecl("ls_viewer_open")
@@ -363,7 +342,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
     let text = String(cString: json)
     let slot = ViewerSlot(cb: cb, ctx: ctx)
     guard let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-          let p = parseViewerParams(obj)
+          let p = ViewerParams(json: obj)
     else {
         slot.finish("参数错误")
         return id
@@ -400,7 +379,8 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             let i = session.info
             let c = ViewerController(session: session, keys: keys, showStats: stats, fullscreen: fullscreen,
                                      showToolbar: showToolbar, edge: edge, edgePos: edgePos,
-                                     placement: MacDisplayPlacement.parsePlacement(placeObj))
+                                     placement: MacDisplayPlacement.parsePlacement(placeObj),
+                                     screenInput: bool("screen_input", false))
             // Register controller BEFORE emitting "connected" so immediate ls_viewer_set_ui finds it.
             slot.controller = c
             c.viewerId = id
@@ -425,6 +405,9 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             c.onChromaChanged = { enabled in
                 slot.emitEvent(["event": "chroma", "chroma_444": enabled])
+            }
+            c.onSecondScreen = { side in
+                slot.emitEvent(["event": "second_screen", "side": Int(side)])
             }
             c.onPrivacy = { state, note in
                 slot.emitEvent(["event": "privacy", "state": Int(state), "note": note])
@@ -478,7 +461,7 @@ public func ls_viewer_reconnect(_ id: UInt64, _ params_json: UnsafePointer<CChar
     onMain {
         guard let v = resolveViewer(id),
               let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-              let p = parseViewerParams(obj)
+              let p = ViewerParams(json: obj)
         else { return }
         v.reconnect(to: p)
     }
@@ -580,6 +563,10 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case _ where c.hasPrefix("super_screen "): // "super_screen 3440 1440 100"
             let n = c.split(separator: " ").dropFirst().compactMap { UInt16($0) }
             if n.count == 3 { v.session.superScreen(n[0], n[1], scale: n[2]) }
+        case "input_on": v.setScreenInput(true)
+        case "input_off": v.setScreenInput(false)
+        case _ where c.hasPrefix("place "): // "place 1" (second_screen::Side::code)
+            if let side = UInt8(c.dropFirst(6)) { v.moveSecondScreen(side) }
         case "sync_privacy_image": v.session.syncPrivacyImage()
         case "pick_privacy_image": v.pickPrivacyImage()
         case "file_pull": v.session.filePull()

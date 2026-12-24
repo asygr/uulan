@@ -9,6 +9,7 @@ use crate::inject::InputQueue;
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
+use crate::second_screen::SecondScreen;
 use crate::server::{Server, Status};
 use crate::stream::{effective_kbps, hidden_kbps, sharp_pointer_scale, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use uulan_core::files::{ClipFiles, Dir, EventFn, FileEvent, FileLink, Purpose, Shelf};
 use uulan_core::net::{now_us, read_msg, write_msg};
 use uulan_core::proto::*;
+use uulan_core::second_screen::{Shown, Side};
 
 /// A viewer that went away without closing the connection (it slept, lost the network) would
 /// otherwise keep the session, and the displays awake, forever.
@@ -68,6 +70,8 @@ enum Cmd {
     Viewport(u32, u32),
     Visible(bool),
     Switched(VideoInfo),
+    /// The second screen was moved.
+    Side(Option<Side>),
     Stop,
 }
 
@@ -276,6 +280,8 @@ pub struct Session {
     server: Weak<Server>,
     udp: Arc<Udp>,
     platform: OnceLock<Arc<dyn HostSession>>,
+    req: DisplayRequest,
+    second_screen: OnceLock<Arc<SecondScreen>>,
     files: Mutex<Option<FileLink>>,
     files_cv: Condvar,
     /// Files copied here, for the viewer to paste.
@@ -369,6 +375,36 @@ impl Session {
         self.link.token
     }
 
+    /// Another session takes over: a second screen's display stays only for the same device.
+    pub(crate) fn makes_way_for(&self, next: &Session) {
+        let id = |s: &Session| s.req.second_screen.as_ref().map(|d| d.id.clone());
+        if id(self) != id(next) {
+            self.end_second_screen();
+        }
+    }
+
+    /// The person ended it, here or there: its display goes with the session.
+    pub(crate) fn end_second_screen(&self) {
+        if let Some(s) = self.second_screen.get() {
+            s.leave();
+        }
+    }
+
+    /// Off this thread: the displays take a moment to settle.
+    pub(crate) fn move_second_screen(self: &Arc<Self>, side: Side) {
+        let Some(screen) = self.second_screen.get().cloned() else { return };
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("host-screen-move".into()).spawn(move || {
+            let now = screen.move_to(side);
+            if me.stopped.load(Relaxed) {
+                return;
+            }
+            me.link.send(T_SECOND_SCREEN, &[now.map_or(0, Side::code)]);
+            if let Some(tx) = me.link.ctl.lock().unwrap().as_ref() {
+                let _ = tx.send(Cmd::Side(now));
+            }
+        });
+    }
     fn wait_file_link(&self, timeout: Duration) -> Option<FileLink> {
         let deadline = Instant::now() + timeout;
         let mut g = self.files.lock().unwrap();
@@ -426,6 +462,9 @@ impl Session {
             return;
         }
         self.link.stopped.store(true, Relaxed);
+        if let Some(s) = self.second_screen.get() {
+            s.end();
+        }
         if let Some(tx) = self.link.ctl.lock().unwrap().take() {
             let _ = tx.send(Cmd::Stop);
         }
@@ -623,6 +662,18 @@ impl Session {
                     }
                 });
             }
+            T_SECOND_SCREEN => match r.u8() {
+                Some(0) if self.second_screen.get().is_some() => {
+                    self.end_second_screen();
+                    self.stop("ended at the second screen", 0, false);
+                }
+                Some(c) => {
+                    if let Some(side) = Side::from_code(c) {
+                        self.move_second_screen(side);
+                    }
+                }
+                None => {}
+            },
             T_PRIVACY => {
                 let mode = r.u8().unwrap_or(PRIVACY_MODE_OFF);
                 let screen = match (r.u16(), r.u16(), r.u16()) {
@@ -756,7 +807,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let fps = hello.fps.clamp(10, server.opts.max_fps);
     let kbps = hello.kbps.clamp(2_000, server.opts.max_kbps);
-    let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen };
+    let device = hello.second_screen.clone();
+    if device.is_some() && host.caps() & CAP_SECOND_SCREEN == 0 {
+        return refuse(&mut rd, 3, &reason::no_second_screen(who));
+    }
+    let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen, second_screen: device.clone() };
 
     let mut granted = hello::grant(hello.flags, host.files().is_some());
     let telemetry = granted & F_TELEMETRY != 0;
@@ -770,6 +825,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         server: Arc::downgrade(&server),
         udp: server.udp.clone(),
         platform: OnceLock::new(),
+        req: req.clone(),
+        second_screen: OnceLock::new(),
         files: Mutex::new(None),
         files_cv: Condvar::new(),
         shelf: Arc::new(Shelf::default()),
@@ -802,7 +859,9 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             return end(&session, "start failed", false);
         }
     };
-    let _ = session.privacy.set(PrivacyCtl::new(platform.privacy(), on, &link));
+    // (A second screen has no business with the real displays.)
+    let privacy = platform.privacy().filter(|_| device.is_none());
+    let _ = session.privacy.set(PrivacyCtl::new(privacy, on, &link));
     let _ = session.platform.set(platform.clone());
     if let Some(keep) = session.opened() {
         session.end_privacy(true, keep, || {});
@@ -810,6 +869,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         session.over.set();
         return refuse(&mut rd, 3, &reason::replaced(who));
     }
+    // In its place before the capture starts on it.
+    let second_screen = device.map(|d| {
+        let s = Arc::new(SecondScreen::new(d, platform.clone(), server.opts.second_screens.clone()));
+        let side = s.arrange();
+        let _ = session.second_screen.set(s.clone());
+        (s, side)
+    });
     let motion = Arc::new(Motion::default());
     let input = platform.input().map(|i| Arc::new(Watched { input: InputQueue::new(i), motion: motion.clone() }));
     *session.input.lock().unwrap() = input.clone();
@@ -897,7 +963,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         hevc: info.hevc,
         granted,
         display_id,
-        displays: platform.displays(),
+        // A second screen has the one display that is it.
+        displays: platform.displays().into_iter().filter(|d| second_screen.is_none() || d.id == display_id).collect(),
         name: host.name(),
         os: host.os(),
         caps: host.caps(),
@@ -911,6 +978,9 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     if telemetry {
         link.send(T_STREAM_TARGETS, &hello::stream_targets(REASON_INIT, ctrl.fps(), ctrl.kbps(), ctrl.revision()));
     }
+    if let Some((_, side)) = &second_screen {
+        link.send(T_SECOND_SCREEN, &[side.map_or(0, Side::code)]);
+    }
     link.hello_sent.store(true, Relaxed);
     session.started.store(true, Relaxed);
     let status = Status {
@@ -921,9 +991,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         hevc: info.hevc,
         display: display_name.clone(),
         audio: granted & F_AUDIO != 0,
+        second_screen: second_screen
+            .as_ref()
+            .map(|(s, side)| Shown { name: s.device.name.clone(), side: *side, width: info.size.0, height: info.size.1 }),
     };
     log(format!(
-        "session started for {viewer}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
+        "{} started for {viewer}: {display_name} {}x{}@{} {} kbps (cap {fps} fps, {kbps} kbps) {} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video} telemetry={telemetry}",
+        if second_screen.is_some() { "second screen" } else { "session" },
         info.size.0,
         info.size.1,
         ctrl.fps(),
@@ -1076,6 +1150,12 @@ impl Control {
                     self.resize_due = true;
                     if self.status.size != size {
                         self.status.size = size;
+                        self.publish();
+                    }
+                }
+                Ok(Cmd::Side(side)) => {
+                    if let Some(s) = &mut self.status.second_screen {
+                        s.side = side;
                         self.publish();
                     }
                 }

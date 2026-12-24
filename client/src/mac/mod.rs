@@ -13,8 +13,9 @@ use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, Past
 use uulan_core::keymap::KeyMap;
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
 use uulan_core::proto;
+use uulan_core::second_screen::{Peer, Side};
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
-use uulan_core::session_ui::{self, Cmd, Viewer};
+use uulan_core::session_ui::{self, AsScreen, Cmd, Viewer};
 use uulan_ui::{HostBackend, Permission, Platform};
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -111,7 +112,7 @@ pub fn hevc_444_available() -> bool {
 
 pub fn platform() -> Platform {
     Platform {
-        device_name: take(unsafe { ls_computer_name() }).unwrap_or_else(|| "Mac".into()),
+        device_name: device_name(),
         os: proto::OS_MAC,
         hevc_available: Arc::new(hevc_available),
         run_session: Arc::new(run_session),
@@ -161,7 +162,7 @@ fn reveal(path: &std::path::Path) {
 
 /// `uulan --host`: the host without the main window, until the process is killed.
 pub fn run_host_cli(port: u16, password: &str, web: bool) -> anyhow::Result<()> {
-    MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_deref().unwrap_or("no session"))))?;
+    MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_ref().map_or("no session", |p| p.text.as_str()))))?;
     eprintln!("uulan host listening on TCP {port}");
     if let Some(p) = host::set_web(web)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
@@ -187,7 +188,7 @@ impl HostBackend for MacHost {
         unsafe { ls_started_at_login() }
     }
 
-    fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
+    fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>) -> anyhow::Result<()> {
         host::start(port, password, on_status).map_err(|e| anyhow::anyhow!("无法开启被控端：{e:#}"))
     }
 
@@ -209,6 +210,10 @@ impl HostBackend for MacHost {
 
     fn has_web(&self) -> bool {
         uulan_web::available()
+    }
+
+    fn move_second_screen(&self, side: Side) {
+        host::move_second_screen(side);
     }
 
     fn permissions(&self) -> Vec<Permission> {
@@ -238,6 +243,11 @@ impl HostBackend for MacHost {
     fn open_permission_settings(&self, index: usize) {
         unsafe { ls_open_permission_settings(index as i32) };
     }
+}
+
+/// This Mac's name as other devices see it.
+pub fn device_name() -> String {
+    take(unsafe { ls_computer_name() }).unwrap_or_else(|| "Mac".into())
 }
 
 // ---- viewer ----
@@ -312,6 +322,16 @@ fn parse_rect(v: &Value) -> Option<Rect> {
     ))
 }
 
+/// What a session's window place is remembered under: as a second screen it has its own, which is
+/// above all the monitor it filled.
+fn place_key(req: &SessionRequest) -> String {
+    let host = placement::host_key(&req.addr, req.port);
+    match req.second_screen {
+        Some(_) => format!("{host} screen"),
+        None => host,
+    }
+}
+
 fn resolve_window_placement(req: &mut SessionRequest) -> Option<Value> {
     struct MacMon {
         info: Monitor,
@@ -331,7 +351,9 @@ fn resolve_window_placement(req: &mut SessionRequest) -> Option<Value> {
             let sw = m["screen_w"].as_u64().unwrap_or(0) as u16;
             let sh = m["screen_h"].as_u64().unwrap_or(0) as u16;
             let sc = m["screen_scale"].as_u64().unwrap_or(100) as u16;
-            let screen = (sw > 0 && sh > 0).then_some((sw, sh, sc.max(100)));
+            // A second screen is as big as a fullscreen window gets.
+            let top = if req.second_screen.is_some() { m["screen_top"].as_u64().unwrap_or(0) as u16 } else { 0 };
+            let screen = (sw > 0 && sh > top).then_some((sw, sh - top, sc.max(100)));
             Some(MacMon {
                 info: Monitor { id, rect, work, primary, overhang: 0 },
                 display_id,
@@ -340,7 +362,7 @@ fn resolve_window_placement(req: &mut SessionRequest) -> Option<Value> {
         })
         .collect();
     let list: Vec<Monitor> = mons.iter().map(|m| m.info.clone()).collect();
-    let host = placement::host_key(&req.addr, req.port);
+    let host = place_key(req);
     let target = placement::choose(&req.settings.window_places, &host, &list)?;
     let mon = &mons[target.monitor];
     if let Some(sc) = mon.screen {
@@ -379,8 +401,15 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "show_toolbar": req.settings.show_toolbar,
         "edge_side": req.settings.edge_side.id(),
         "edge_pos": req.settings.edge_pos,
-        "fullscreen": req.settings.fullscreen,
+        "fullscreen": req.settings.fullscreen || p.second_screen.is_some(),
     });
+    if let Some(d) = &p.second_screen {
+        obj["second_screen"] = json!(d.name);
+        obj["screen_input"] = json!(req.settings.second_screen_input);
+    }
+    if let Some((w, h)) = p.viewport {
+        (obj["viewport_w"], obj["viewport_h"]) = (json!(w), json!(h));
+    }
     if let Some((sw, sh, sc)) = p.screen {
         obj["screen_w"] = json!(sw);
         obj["screen_h"] = json!(sh);
@@ -463,9 +492,13 @@ struct MacSession {
     reconnecting: bool,
     again: bool,
     game_reconnect: bool,
+    /// The host's second screen (副屏), and where.
+    as_screen: Option<AsScreen>,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, bool, u32, bool, bool) {
+type ParamsKey = (u16, u16, u16, u32, bool, bool, bool, bool, bool, u32, bool, (bool, Option<crate::session::Screen>));
+
+fn params_key(p: &uulan_core::net::Params) -> ParamsKey {
     (
         p.width,
         p.height,
@@ -478,13 +511,14 @@ fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, b
         p.clipboard,
         p.display_id,
         p.cursor_in_video,
-        p.regions,
+        (p.regions, p.screen),
     )
 }
 
 impl MacSession {
     fn new(id: u64, req: SessionRequest, tx: mpsc::Sender<Value>) -> Self {
-        let fullscreen = req.settings.fullscreen;
+        let as_screen = req.second_screen.as_ref().map(|_| AsScreen { side: None, input: req.settings.second_screen_input });
+        let fullscreen = req.settings.fullscreen || as_screen.is_some();
         let good = req.clone();
         Self {
             id,
@@ -510,6 +544,7 @@ impl MacSession {
             reconnecting: false,
             again: false,
             game_reconnect: false,
+            as_screen,
         }
     }
 
@@ -525,6 +560,7 @@ impl MacSession {
             game: self.game,
             privacy: self.privacy,
             transfers: self.transfers_active(),
+            as_screen: self.as_screen,
         };
         let j = cstr(&session_ui::ui_json(&st).to_string());
         unsafe { ls_viewer_set_ui(self.id, j.as_ptr()) };
@@ -713,12 +749,22 @@ impl MacSession {
     }
 
     fn on_cmd(&mut self, cmd: Cmd, ctl: &SessionCtl) {
+        if self.as_screen.is_some() && !session_ui::for_screen(cmd) {
+            return;
+        }
         let before = params_key(&self.req.params(self.game));
         if let Some(need_reconnect) = session_ui::apply(cmd, &mut self.req.settings, self.game) {
             match cmd {
                 Cmd::Resolution(_) => self.req.size_override = None,
                 Cmd::Quality(_) => self.req.bitrate_override = None,
                 Cmd::Stats => self.viewer_cmd(if self.req.settings.show_stats { "stats_on" } else { "stats_off" }),
+                Cmd::ScreenInput => {
+                    let on = self.req.settings.second_screen_input;
+                    if let Some(a) = &mut self.as_screen {
+                        a.input = on;
+                    }
+                    self.viewer_cmd(if on { "input_on" } else { "input_off" });
+                }
                 Cmd::Clipboard => {
                     self.viewer_cmd(if self.req.settings.clipboard { "clipboard_on" } else { "clipboard_off" });
                 }
@@ -750,6 +796,7 @@ impl MacSession {
                     None => self.toast("对方只有一个显示屏"),
                 }
             }
+            Cmd::Place(side) => self.viewer_cmd(&format!("place {}", side.code())),
             Cmd::Fullscreen => self.viewer_cmd("fullscreen"),
             Cmd::Game => {
                 self.game = !self.game;
@@ -1099,6 +1146,12 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 sess.push_ui();
                 sess.toast(if direct { "⌘ 与 Control 已互换" } else { "修饰键已按原样发送" });
             }
+            Ok(v) if v["event"] == "second_screen" => {
+                if let Some(a) = &mut sess.as_screen {
+                    a.side = Side::from_code(v["side"].as_u64().unwrap_or(0) as u8);
+                    sess.push_ui();
+                }
+            }
             Ok(v) if v["event"] == "privacy" => {
                 sess.on_privacy(v["state"].as_u64().unwrap_or(0) as u8, v["note"].as_str().unwrap_or(""));
             }
@@ -1164,7 +1217,8 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                     }
                 }
                 // (Not the same when it left fullscreen only to be minimized.)
-                if let Some(fs) = v["next_fullscreen"].as_bool() {
+                // (And a second screen always starts filling this one.)
+                if let Some(fs) = v["next_fullscreen"].as_bool().filter(|_| sess.as_screen.is_none()) {
                     sess.req.settings.fullscreen = fs;
                     save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
                 }
@@ -1180,7 +1234,7 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
             }
             Ok(v) if v["event"] == "closed" => {
                 end.error = v["error"].as_str().map(str::to_string);
-                if let Some(b) = v["fullscreen"].as_bool() {
+                if let Some(b) = v["fullscreen"].as_bool().filter(|_| sess.as_screen.is_none()) {
                     sess.req.settings.fullscreen = b;
                 }
                 if let Some(wp) = v.get("window_place").filter(|x| x.is_object()) {
@@ -1191,7 +1245,7 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                         parse_rect(&wp["rect"]),
                     ) {
                         let place = WindowPlace {
-                            host: placement::host_key(&sess.req.addr, sess.req.port),
+                            host: place_key(&sess.req),
                             monitor: monitor.to_string(),
                             monitor_rect,
                             work,

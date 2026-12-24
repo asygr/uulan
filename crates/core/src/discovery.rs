@@ -18,6 +18,8 @@ pub struct Found {
     /// OS_MAC / OS_WINDOWS.
     #[allow(dead_code)]
     pub os: u8,
+    /// CAP_* bits (0: a host that doesn't say, from before second screens).
+    pub caps: u32,
     /// The host's `device::id()`, the same on all its addresses and after it gets a new one
     /// ("": a host older than it).
     pub id: String,
@@ -260,8 +262,9 @@ fn parse_reply(p: &[u8], from: Ipv4Addr) -> Option<Found> {
     // Then the host OS (absent from Mac hosts that predate it), then its device id.
     let os = r.u8().unwrap_or(OS_MAC);
     let id = r.str8().unwrap_or_default();
+    let caps = r.u32().unwrap_or(0);
     let mac_via = links.iter().find(|(ip, _)| *ip == from).map(|(_, k)| kind_name(*k)).unwrap_or("");
-    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os, id })
+    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os, caps, id })
 }
 
 fn request() -> Vec<u8> {

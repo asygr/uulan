@@ -7,6 +7,7 @@ use gpui_kit::*;
 use uulan_core::config::{Appearance, Config, SavedHost};
 use uulan_core::discovery::Found;
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
+use uulan_core::second_screen::{Peer, Shown, Side};
 use uulan_ui::{AppState, MainView, Page, Platform};
 use std::sync::Arc;
 
@@ -70,6 +71,7 @@ fn main() {
         via: "有线",
         mac_via: "有线",
         os: OS_MAC,
+        caps: uulan_core::proto::CAP_SECOND_SCREEN,
         id: String::new(),
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
@@ -98,7 +100,7 @@ fn main() {
             s.page = page;
             if page == Page::Host {
                 s.host_on = true;
-                s.host_peer = Some("192.168.1.20 · 2560×1440 · DELL".into());
+                s.host_peer = Some(Peer { text: "192.168.1.20 · 2560×1440 · DELL".into(), second_screen: None });
             }
             cx.notify();
         }));
@@ -110,6 +112,61 @@ fn main() {
         println!("{path}");
     }
     }
+
+    // 副屏: the two ways to start (and one computer to update), 允许被控 off, a password asked for
+    // again, and in use.
+    let (screen_window, screen_view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1000.), px(720.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| MainView::new(state.clone(), window, cx)),
+            )
+        })
+        .expect("open window");
+    cx.update(|cx| state.update(cx, |s, _| {
+        let old = Found { addr: "192.168.1.40".parse().unwrap(), name: "OFFICE-PC".into(), os: OS_WINDOWS, caps: 0, ..s.found[0].clone() };
+        s.found.push(old);
+    }));
+    for (appearance, mode) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
+        cx.update(|cx| uulan_ui::theme_apply(appearance, cx));
+        for step in ["add", "be", "off", "password", "in-use"] {
+            cx.update(|cx| state.update(cx, |s, cx| {
+                s.cfg.ui.appearance = appearance;
+                s.page = Page::Screen;
+                s.host_on = step != "off";
+                s.host_peer = (step == "in-use").then(|| Peer {
+                    text: "192.168.1.31 · 2360×1640 · iPad 副屏".into(),
+                    second_screen: Some(Shown { name: "我的 iPad".into(), side: Some(Side::Right), width: 2360, height: 1640 }),
+                });
+                s.screen_wrong_password = (step == "password").then(|| ("192.168.1.30".into(), 47800));
+                cx.notify();
+            }));
+            if step != "password" {
+                cx.update(|cx| screen_view.update(cx, |v, cx| v.pick_screen_use(step == "be", cx)));
+            }
+            cx.run_until_parked();
+            cx.update_window(screen_window, |_, window, cx| window.render_frame(cx)).unwrap();
+            let img = cx.capture_screenshot(screen_window).expect("offscreen rendering");
+            let path = format!("{out}/ui-screen-{step}-{mode}.png");
+            img.save(&path).expect("save png");
+            println!("{path}");
+        }
+    }
+    cx.update_window(screen_window, |_, window, _| window.remove_window()).unwrap();
+    cx.update(|cx| state.update(cx, |s, _| {
+        s.found.truncate(1);
+        (s.host_peer, s.screen_wrong_password) = (None, None);
+    }));
+    cx.run_until_parked();
 
     // 本机 › 密码 › 自定义: the password being edited (in a taller window: the row is below the
     // fold of the usual one).
@@ -289,9 +346,10 @@ static WINDOWS_NO_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// A Windows one with the system service, but without the virtual monitor's driver.
 static WINDOWS_NO_MONITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl uulan_ui::HostBackend for FakeHost {
-    fn start(&self, _: u16, _: &str, _: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
+    fn start(&self, _: u16, _: &str, _: Box<dyn Fn(Option<Peer>) + Send + Sync>) -> anyhow::Result<()> {
         Ok(())
     }
+    fn move_second_screen(&self, _: Side) {}
     fn stop(&self) {}
     fn disconnect(&self) {}
     fn set_password(&self, _: &str) {}

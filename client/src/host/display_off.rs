@@ -23,6 +23,17 @@ pub struct Layout {
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
 
+impl Layout {
+    /// Monitor `target`'s top left corner. false: it isn't active.
+    pub fn set_position(&mut self, target: displays::Target, (x, y): (i32, i32)) -> bool {
+        let Some(p) = self.paths.iter().find(|p| displays::target_of(p) == target) else { return false };
+        let i = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let Some(m) = self.modes.get_mut(i).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) else { return false };
+        m.Anonymous.sourceMode.position = POINTL { x, y };
+        true
+    }
+}
+
 /// The display paths and their modes: `QDC_ONLY_ACTIVE_PATHS`, or `QDC_ALL_PATHS` for every
 /// monitor that could be on.
 pub fn query(which: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Layout> {

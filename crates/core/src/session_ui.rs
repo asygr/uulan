@@ -7,6 +7,7 @@ use crate::config::{CodecPref, Quality, Resolution, Settings, FPS_CHOICES};
 use crate::keymap::{KeyMap, ModKey};
 use crate::net::SessionInfo;
 use crate::proto::{self, DisplayInfo, OS_MAC, OS_WINDOWS};
+use crate::second_screen::{Side, TextSize};
 use crate::session::{super_screens, SUPER_SCREENS};
 use serde_json::{json, Value};
 
@@ -91,6 +92,12 @@ pub enum Cmd {
     BrowseFiles,
     /// Toggle optional 4:4:4 chroma subsampling (requires reconnect).
     Chroma444,
+    /// 副屏: which side of the main computer's display it is on.
+    Place(Side),
+    /// 副屏: whether the mouse and keyboard here work the main computer.
+    ScreenInput,
+    /// 副屏: how big things are on it (reconnects: another virtual display).
+    TextSize(TextSize),
 }
 
 const ID_DISPLAY: u32 = 1000;
@@ -100,6 +107,8 @@ const ID_QUALITY: u32 = 1300;
 const ID_CODEC: u32 = 1400;
 const ID_SUPER_SCREEN: u32 = 1540;
 const ID_KEY: u32 = 1550;
+const ID_PLACE: u32 = 1560;
+const ID_TEXT_SIZE: u32 = 1570;
 const ID_COMBO: u32 = 1600;
 
 impl Cmd {
@@ -134,6 +143,9 @@ impl Cmd {
             Cmd::ResetKeys => 1530,
             Cmd::NextDisplay => 1531,
             Cmd::MapKey(key, to) => ID_KEY + key as u32 * 3 + to as u32,
+            Cmd::ScreenInput => 1520,
+            Cmd::Place(s) => ID_PLACE + s.code() as u32,
+            Cmd::TextSize(t) => ID_TEXT_SIZE + TextSize::ALL.iter().position(|x| *x == t).unwrap_or(0) as u32,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -172,6 +184,9 @@ impl Cmd {
             1530 => Cmd::ResetKeys,
             1531 => Cmd::NextDisplay,
             _ if at(ID_KEY, 9).is_some() => Cmd::MapKey(ModKey::ALL[at(ID_KEY, 9)? / 3], ModKey::ALL[at(ID_KEY, 9)? % 3]),
+            1520 => Cmd::ScreenInput,
+            _ if at(ID_PLACE, 10).is_some() => Cmd::Place(Side::from_code(at(ID_PLACE, 10)? as u8)?),
+            _ if at(ID_TEXT_SIZE, TextSize::ALL.len()).is_some() => Cmd::TextSize(TextSize::ALL[at(ID_TEXT_SIZE, TextSize::ALL.len())?]),
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -331,6 +346,15 @@ impl Stream {
     }
 }
 
+/// This viewer is the host's second screen (副屏).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsScreen {
+    /// Where the host has it; None: the host has no display of its own (or hasn't said yet).
+    pub side: Option<Side>,
+    /// The mouse and keyboard here work the host.
+    pub input: bool,
+}
+
 pub struct State<'a> {
     pub viewer: Viewer,
     pub settings: &'a Settings,
@@ -345,6 +369,8 @@ pub struct State<'a> {
     pub privacy: crate::session::Privacy,
     /// Files are being sent or received (取消所有传输 can be used).
     pub transfers: bool,
+    /// None: controlling the host.
+    pub as_screen: Option<AsScreen>,
 }
 
 impl State<'_> {
@@ -404,6 +430,9 @@ pub enum Icon {
     Minimize,
     /// Drawn in red.
     Disconnect,
+    Place,
+    Input,
+    TextSize,
 }
 
 impl Icon {
@@ -422,6 +451,9 @@ impl Icon {
             Icon::ExitFullscreen => "exit_fullscreen",
             Icon::Minimize => "minimize",
             Icon::Disconnect => "disconnect",
+            Icon::Place => "place",
+            Icon::Input => "input",
+            Icon::TextSize => "text_size",
         }
     }
 }
@@ -512,6 +544,8 @@ pub enum MenuKind {
     Devices,
     /// 工具: files and the clipboard.
     Tools,
+    /// 位置 button (a second screen's).
+    Place,
 }
 
 /// 显示屏: which one, a virtual one, and how large it is sent.
@@ -693,7 +727,10 @@ fn more_items(st: &State) -> Vec<Entry> {
         }
         out.push(Entry::Separator);
     }
-    out.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
+    // (The panel would lie over a second screen's windows; what it says is above.)
+    if st.as_screen.is_none() {
+        out.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
+    }
     out.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
     if v == Viewer::Windows {
         out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
@@ -736,14 +773,84 @@ fn regions_entry(st: &State) -> Entry {
     Entry::cmd(format!("{NAME}（{why}）"), Cmd::Regions, false).disabled()
 }
 
+/// Where the second screen is (副屏).
+fn place_items(a: AsScreen) -> Vec<Entry> {
+    Side::ALL.map(|s| Entry::cmd(format!("在主屏幕的{}", s.label()), Cmd::Place(s), a.side == Some(s))).to_vec()
+}
+
+/// The full menu of a second screen: where it is, whether it can be worked from here, the picture,
+/// and its end. What only makes sense when controlling the host (files, keys, the privacy screen,
+/// sound) isn't there.
+fn screen_menu(a: AsScreen, st: &State) -> Vec<Entry> {
+    let mut out = Vec::new();
+    if a.side.is_some() {
+        out.push(Entry::sub("位置", Icon::Place, place_items(a)));
+    }
+    out.push(Entry::cmd("允许在这里操作", Cmd::ScreenInput, a.input).with_icon(Icon::Input));
+    let sizes = TextSize::ALL.map(|t| Entry::cmd(t.label(), Cmd::TextSize(t), st.settings.second_screen_text == t)).to_vec();
+    out.push(Entry::sub("文字大小", Icon::TextSize, sizes));
+    out.push(Entry::Separator);
+    out.push(Entry::sub("画质", Icon::Quality, quality_items(st)));
+    out.push(Entry::sub("更多", Icon::More, more_items(st)));
+    out.push(Entry::Separator);
+    window_items(st, "结束副屏", &mut out);
+    out
+}
+
+/// Whether a hotkey or a menu id means anything to a second screen (its menus don't have the rest).
+pub fn for_screen(cmd: Cmd) -> bool {
+    !matches!(
+        cmd,
+        Cmd::Display(_)
+            | Cmd::NextDisplay
+            | Cmd::MapKey(..)
+            | Cmd::ResetKeys
+            | Cmd::Stats
+            | Cmd::Game
+            | Cmd::Audio
+            | Cmd::Clipboard
+            | Cmd::CursorInVideo
+            | Cmd::Combo(_)
+            | Cmd::Privacy
+            | Cmd::DisplayOff
+            | Cmd::SuperScreen(_)
+            | Cmd::PickPrivacyImage
+            | Cmd::ClearPrivacyImage
+            | Cmd::SendFiles
+            | Cmd::SendFolder
+            | Cmd::PullFiles
+            | Cmd::BrowseFiles
+            | Cmd::CancelFiles
+    )
+}
+
 pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
+    if let Some(a) = st.as_screen {
+        return match kind {
+            MenuKind::Full => screen_menu(a, st),
+            MenuKind::Place => place_items(a),
+            MenuKind::Quality => quality_items(st),
+            MenuKind::Security | MenuKind::Devices | MenuKind::Tools => Vec::new(),
+        };
+    }
     match kind {
         MenuKind::Full => full_menu(st),
         MenuKind::Quality => quality_items(st),
         MenuKind::Security => security_items(st),
         MenuKind::Devices => device_items(st),
         MenuKind::Tools => tool_items(st),
+        MenuKind::Place => Vec::new(),
     }
+}
+
+/// Last, like other remote desktops: leave fullscreen, put away, end.
+fn window_items(st: &State, end: &'static str, out: &mut Vec<Entry>) {
+    let (fs, fs_icon) = if st.fullscreen { ("退出全屏", Icon::ExitFullscreen) } else { ("全屏", Icon::Fullscreen) };
+    out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(st.viewer).with_icon(fs_icon));
+    if !matches!(st.viewer, Viewer::Web { .. }) {
+        out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
+    }
+    out.push(Entry::cmd(end, Cmd::Disconnect, false).with_icon(Icon::Disconnect));
 }
 
 /// 控制中心: short names, one icon per category, hotkeys only on what is a command, so that it
@@ -765,13 +872,7 @@ fn full_menu(st: &State) -> Vec<Entry> {
     out.push(Entry::sub("工具", Icon::Tools, tool_items(st)));
     out.push(Entry::sub("更多", Icon::More, more_items(st)));
     out.push(Entry::Separator);
-    // Last, like other remote desktops: leave fullscreen, put away, end.
-    let (fs, fs_icon) = if st.fullscreen { ("退出全屏", Icon::ExitFullscreen) } else { ("全屏", Icon::Fullscreen) };
-    out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(v).with_icon(fs_icon));
-    if !matches!(v, Viewer::Web { .. }) {
-        out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
-    }
-    out.push(Entry::cmd("断开连接", Cmd::Disconnect, false).with_icon(Icon::Disconnect));
+    window_items(st, "断开连接", &mut out);
     out
 }
 
@@ -788,6 +889,8 @@ pub enum Tool {
     Fullscreen,
     /// 控制中心: the full menu.
     Center,
+    /// Opens the 位置 menu (a second screen's).
+    Place,
 }
 
 impl Tool {
@@ -807,6 +910,7 @@ impl Tool {
             Tool::Devices => Some(MenuKind::Devices),
             Tool::Tools => Some(MenuKind::Tools),
             Tool::Center => Some(MenuKind::Full),
+            Tool::Place => Some(MenuKind::Place),
             Tool::Audio | Tool::Fullscreen => None,
         }
     }
@@ -820,6 +924,7 @@ impl Tool {
             Tool::Audio => "audio",
             Tool::Fullscreen => "fullscreen",
             Tool::Center => "center",
+            Tool::Place => "place",
         }
     }
 }
@@ -836,6 +941,17 @@ pub struct ToolItem {
 /// which opens the full menu.
 pub fn toolbar(st: &State) -> Vec<ToolItem> {
     let t = |tool, label, active| ToolItem { tool, label, active };
+    if let Some(a) = st.as_screen {
+        let place = a.side.map(|_| t(Tool::Place, "位置", false));
+        return place
+            .into_iter()
+            .chain([
+                t(Tool::Quality, "画质", false),
+                t(Tool::Fullscreen, if st.fullscreen { "退出全屏" } else { "全屏" }, st.fullscreen),
+                t(Tool::Center, "控制中心", false),
+            ])
+            .collect();
+    }
     let mut out = vec![t(Tool::Quality, "画质", false)];
     if !security_items(st).is_empty() {
         // Lit while the host's screens are covered or dark: easy to forget.
@@ -958,6 +1074,14 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
             s.show_stats = !s.show_stats;
             false
         }
+        Cmd::ScreenInput => {
+            s.second_screen_input = !s.second_screen_input;
+            false
+        }
+        Cmd::TextSize(t) => {
+            s.second_screen_text = t;
+            true
+        }
         Cmd::Toolbar => {
             s.show_toolbar = !s.show_toolbar;
             false
@@ -1042,6 +1166,7 @@ pub fn ui_json(st: &State) -> Value {
             "security": entries_json(&menu(MenuKind::Security, st)),
             "devices": entries_json(&menu(MenuKind::Devices, st)),
             "tools": entries_json(&menu(MenuKind::Tools, st)),
+            "place": entries_json(&menu(MenuKind::Place, st)),
         },
         "toolbar": tools,
         "displays": display_tabs(st)
@@ -1098,6 +1223,7 @@ mod tests {
             game: false,
             privacy: Default::default(),
             transfers: false,
+            as_screen: None,
         }
     }
 
@@ -1158,6 +1284,34 @@ mod tests {
         }
         assert_eq!(Cmd::from_id(999), None);
         assert_eq!(Cmd::from_id(1599), None);
+    }
+
+    /// A second screen's menus: only what means something to one, and every id of it is known.
+    #[test]
+    fn a_second_screen_has_its_own_menus() {
+        let s = Settings::default();
+        let mut st = stream(OS_MAC, 1);
+        st.caps = u32::MAX;
+        for viewer in [Viewer::Mac, Viewer::Windows] {
+            for side in [Some(Side::Left), None] {
+                let state = State { as_screen: Some(AsScreen { side, input: false }), ..state(viewer, &s, Some(&st)) };
+                let mut all = Vec::new();
+                for k in [MenuKind::Full, MenuKind::Quality, MenuKind::Security, MenuKind::Devices, MenuKind::Tools, MenuKind::Place] {
+                    ids(&menu(k, &state), &mut all);
+                }
+                for id in &all {
+                    let cmd = Cmd::from_id(*id).unwrap();
+                    assert_eq!(cmd.id(), *id);
+                    assert!(for_screen(cmd), "{cmd:?}");
+                }
+                let full = menu(MenuKind::Full, &state);
+                assert_eq!(full.iter().any(|e| matches!(e, Entry::Sub { icon: Some(Icon::Place), .. })), side.is_some());
+                assert!(all.contains(&Cmd::ScreenInput.id()) && all.contains(&Cmd::TextSize(TextSize::Small).id()));
+                assert!(matches!(full.last(), Some(Entry::Item { label, cmd: Some(Cmd::Disconnect), .. }) if label == "结束副屏"));
+                assert_eq!(toolbar(&state).iter().any(|t| t.tool == Tool::Place), side.is_some());
+                assert!(toolbar(&state).iter().all(|t| !matches!(t.tool, Tool::Security | Tool::Devices | Tool::Tools | Tool::Audio)));
+            }
+        }
     }
 
     /// Features are offered by what the host says it can do, not by its OS.
@@ -1363,7 +1517,7 @@ mod tests {
         let j = ui_json(&st);
         let mut menus: Vec<_> = j["menus"].as_object().unwrap().keys().map(String::as_str).collect();
         menus.sort();
-        assert_eq!(menus, ["devices", "full", "quality", "security", "tools"]);
+        assert_eq!(menus, ["devices", "full", "place", "quality", "security", "tools"]);
         assert_eq!(j["menus"]["tools"][0], json!({ "label": "文件", "header": true }));
         assert_eq!((&j["toolbar"][3]["tool"], &j["toolbar"][6]["tool"]), (&json!("tools"), &json!("center")));
         assert_eq!((&j["edge_side"], &j["keys"]), (&json!("top"), &json!([0, 1, 2])));

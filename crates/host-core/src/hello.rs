@@ -1,5 +1,6 @@
 //! The handshake, written once: the viewer's Hello, what the host grants, and the HelloAck.
 
+use uulan_core::net::ScreenDevice;
 use uulan_core::proto::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub struct Hello {
     /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`, `CAP_444`,
     /// `CAP_H264_TOO`). The HelloAck then ends with the ones granted.
     pub stream: Option<u32>,
+    /// Trailer: the viewer is to be this computer's second screen, not to control it.
+    pub second_screen: Option<ScreenDevice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +55,8 @@ impl Hello {
             _ => None,
         };
         let stream = r.u32();
+        let second_screen = (r.u8() == Some(KIND_SECOND_SCREEN))
+            .then(|| ScreenDevice { name: r.str8().unwrap_or_default(), id: r.str8().unwrap_or_default() });
         Ok(Hello {
             version,
             req: (w as u32, h as u32),
@@ -65,6 +70,7 @@ impl Hello {
             viewport,
             screen,
             stream,
+            second_screen,
         })
     }
 
@@ -114,11 +120,14 @@ impl Hello {
         w.u16(vp.0 as u16).u16(vp.1 as u16);
         if let Some((sw, sh, sc)) = self.screen {
             w.u16(sw).u16(sh).u16(sc);
-        } else if self.stream.is_some() {
+        } else if self.stream.is_some() || self.second_screen.is_some() {
             w.u16(0).u16(0).u16(0);
         }
-        if let Some(s) = self.stream {
-            w.u32(s);
+        if self.stream.is_some() || self.second_screen.is_some() {
+            w.u32(self.stream.unwrap_or(0));
+        }
+        if let Some(d) = &self.second_screen {
+            w.u8(KIND_SECOND_SCREEN).str8(&d.name).str8(&d.id);
         }
         w.0
     }
@@ -222,6 +231,7 @@ mod tests {
             viewport: Some((1280, 720)),
             screen: Some((2560, 1440, 200)),
             stream: None,
+            second_screen: None,
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
         for (hevc, hevc_optional) in [(false, false), (true, true)] {
@@ -263,6 +273,12 @@ mod tests {
             assert_eq!(back.grant_stream(CAP_HEVC_REGIONS), dual);
         }
         assert_eq!(h.grant_stream(CAP_HEVC_REGIONS), 0);
+        // A second screen, with the trailers before it or their places.
+        let device = Some(ScreenDevice { name: "我的 iPad".into(), id: "ab12".into() });
+        for (screen, stream) in [(None, 0), (Some((2360, 1640, 200)), CAP_REGIONS)] {
+            let s = Hello { screen, stream: Some(stream), second_screen: device.clone(), ..h.clone() };
+            assert_eq!(Hello::parse(&s.encode()), Ok(s));
+        }
         let mut old = h.encode();
         old.truncate(old.len() - 10); // a viewer without trailers
         let p = Hello::parse(&old).unwrap();

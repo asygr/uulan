@@ -23,6 +23,9 @@ pub struct SessionRequest {
     pub bitrate_override: Option<u32>,
     /// The screen the session window opens on (net::Params::screen), filled in by the platform.
     pub screen: Option<(u16, u16, u16)>,
+    /// Be the host's second screen (`second_screen`), under this device's name, instead of
+    /// controlling it.
+    pub second_screen: Option<String>,
 }
 
 /// T_SECURE_DESKTOP: what the viewer shows while the host can't capture its lock screen.
@@ -267,7 +270,31 @@ impl SessionRequest {
         self.settings.for_host(self.host_os).composes_regions()
     }
 
+    /// A second screen: the monitor this device asks for, streamed whole and with the pointer in it
+    /// (the main computer's mouse moves it), and nothing that isn't a screen's: no sound (it goes on
+    /// where it was), no clipboard.
+    fn second_screen_params(&self, name: &str) -> Params {
+        let mut s = self.settings.for_host(self.host_os);
+        s.max_resolution = crate::config::Resolution::Native;
+        (s.audio, s.clipboard, s.cursor_in_video) = (false, false, true);
+        let own = self.screen.unwrap_or((1920, 1080, 100));
+        let monitor = crate::second_screen::monitor(own, s.second_screen_text, self.host_os.unwrap_or(crate::proto::OS_MAC));
+        // The monitor may have more pixels than this screen (`second_screen::monitor`): no more
+        // than the screen's are sent.
+        let mut p = s.to_params(&self.password, 0, Some((own.0 as u32, own.1 as u32)), self.hevc_available);
+        if s.codec == crate::config::CodecPref::Auto {
+            p.hevc |= self.hevc_available && monitor.0.max(monitor.1) as u32 > crate::config::H264_MAX_SIDE;
+        }
+        p.screen = Some(monitor);
+        p.viewport = Some((own.0, own.1));
+        p.second_screen = Some(crate::net::ScreenDevice { name: name.to_string(), id: crate::device::id().to_string() });
+        p
+    }
+
     pub fn params(&self, game_mode: bool) -> Params {
+        if let Some(name) = &self.second_screen {
+            return self.second_screen_params(name);
+        }
         let s = self.settings.for_host(self.host_os);
         let mut p = s.to_params(&self.password, self.display_id, self.native, self.hevc_available);
         if let Some((w, h)) = self.size_override {
@@ -415,6 +442,7 @@ mod tests {
                 bitrate_override: None,
                 host_os: Some(crate::proto::OS_WINDOWS),
                 screen,
+                second_screen: None,
             };
             req.params(false).hevc
         };
@@ -424,6 +452,35 @@ mod tests {
         assert!(hevc(qhd, Some((4608, 2592, 200)), true));
         assert!(!hevc(qhd, Some((4608, 2592, 200)), false));
         assert!(hevc((3840, 2160), None, true));
+    }
+
+    #[test]
+    fn a_second_screen_asks_for_a_screen_only() {
+        let mut req = SessionRequest {
+            addr: String::new(),
+            port: 0,
+            password: "pw".into(),
+            display_id: 5,
+            native: Some((3840, 2160)),
+            hevc_available: true,
+            settings: Settings { max_resolution: crate::config::Resolution::R1080, ..Default::default() },
+            size_override: None,
+            bitrate_override: None,
+            host_os: Some(crate::proto::OS_MAC),
+            screen: Some((2360, 1640, 200)),
+            second_screen: Some("iPad".into()),
+        };
+        let p = req.params(true);
+        assert_eq!((p.width, p.height, p.display_id), (0, 0, 0), "the whole of its own display");
+        assert_eq!(p.screen, Some((2360, 1640, 200)));
+        assert!(p.cursor_in_video && !p.audio && !p.clipboard);
+        assert_eq!(p.second_screen.map(|d| d.name).as_deref(), Some("iPad"));
+        assert_eq!(p.bitrate_kbps, Settings::default().bitrate_kbps((2360, 1640)));
+        // It controls it otherwise, as ever.
+        req.second_screen = None;
+        let p = req.params(false);
+        assert_eq!((p.display_id, p.second_screen), (5, None));
+        assert!(p.audio && p.clipboard);
     }
 
     #[test]
@@ -515,6 +572,7 @@ mod tests {
             regions: false,
             sharp_pointer: false,
             resume_privacy: false,
+            second_screen: None,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();

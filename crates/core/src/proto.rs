@@ -117,6 +117,11 @@ pub const T_CHROMA: u8 = 0x26;
 /// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
 /// ignore it.
 pub const T_SMALL_PACKETS: u8 = 0x27;
+/// 副屏 (`second_screen`; only in a session whose Hello asked for one, of a host with
+/// CAP_SECOND_SCREEN). Host -> client: u8 side (`Side::code`; 0: the host has no display of its own),
+/// after the HelloAck and after each move. Client -> host: u8 side to move it to, 0 = the person ended
+/// it: the host takes the display away at once instead of keeping it for a reconnect.
+pub const T_SECOND_SCREEN: u8 = 0x28;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 /// The viewer closes this connection only to make the next one (new settings): its privacy screen
@@ -305,6 +310,12 @@ pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
 /// Region updates whatever the stream's codec ([`sends_regions`]). Such a host has
 /// [`CAP_HEVC_REGIONS`] too: viewers from before this bit look for that one.
 pub const CAP_REGIONS_ANY_CODEC: u32 = 1 << 11;
+/// The viewer can be a second screen of this host (Hello's second-screen trailer, T_SECOND_SCREEN).
+pub const CAP_SECOND_SCREEN: u32 = 1 << 12;
+
+/// Hello's session trailer, after the stream one: u8 kind (KIND_SECOND_SCREEN), str8 the viewer's
+/// name, str8 its device id. Absent: remote control.
+pub const KIND_SECOND_SCREEN: u8 = 1;
 
 /// Whether a host with these capabilities sends region updates of an HEVC (or H.264) stream.
 pub fn sends_regions(caps: u32, hevc: bool) -> bool {

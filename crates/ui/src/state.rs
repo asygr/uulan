@@ -9,6 +9,7 @@ use uulan_core::update::Update;
 use uulan_core::config::{new_password, unix_now, Config, SavedHost};
 use uulan_core::discovery::{self, Found};
 use uulan_core::proto::DEFAULT_PORT;
+use uulan_core::second_screen::{Peer, Shown, Side};
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Devices,
+    /// 副屏: which device is the screen, this one or another.
+    Screen,
     Host,
     Settings,
     About,
@@ -35,7 +38,7 @@ pub enum Msg {
     DisplayPicked(u64, u32),
     /// A session ended (its `Running::id`).
     SessionDone(u64, SessionEnd),
-    HostStatus(Option<String>),
+    HostStatus(Option<Peer>),
     Tray(TrayCmd),
     /// Connect (Windows: `uulan <host>` started while the app was already running).
     Connect(SessionRequest),
@@ -101,9 +104,20 @@ pub struct Running {
     /// The saved device its password came from (address, port): replaced by this one once
     /// connected, when it is the same device at an older address.
     pub replaces: Option<(String, u16)>,
+    /// This computer is that one's second screen (副屏), not in control of it.
+    pub second_screen: bool,
 }
 
 impl Running {
+    /// What this computer does there, for lists and messages.
+    pub fn doing(&self) -> String {
+        if self.second_screen {
+            format!("正在当 {} 的副屏", self.name)
+        } else {
+            format!("正在控制 {}", self.name)
+        }
+    }
+
     pub fn connected(&self) -> bool {
         self.ctl.connected.load(Relaxed)
     }
@@ -121,6 +135,23 @@ pub fn unlisted_sessions(running: &[Running], listed: impl Fn(&str, u16) -> bool
         .filter(|r| !listed(&r.addr, r.port))
         .map(|r| SavedHost { addr: r.addr.clone(), port: r.port, password: r.password.clone(), ..Default::default() })
         .collect()
+}
+
+/// A computer on the 副屏 page this one could be a screen of.
+#[derive(Clone, Debug)]
+pub struct ScreenHost {
+    pub name: String,
+    pub addr: String,
+    pub port: u16,
+    pub os: Option<u8>,
+    /// "": not saved, to be asked for.
+    pub password: String,
+    /// Seen on the network just now.
+    pub online: bool,
+    /// Its uulan is from before second screens.
+    pub too_old: bool,
+    /// It has no virtual display to give (Windows without the driver).
+    pub cannot: bool,
 }
 
 pub struct Message {
@@ -191,13 +222,15 @@ pub struct AppState {
     /// How many of them were connected when last counted (`Msg::Wake`).
     connected_seen: usize,
     pub message: Option<Message>,
+    /// The computer that refused the password when this one was to be its second screen.
+    pub screen_wrong_password: Option<(String, u16)>,
     /// Display picked for the next connection (0 = the host's main display).
     pub display_id: u32,
     pub remember: bool,
     /// The host is listening.
     pub host_on: bool,
     /// Current viewer of this computer.
-    pub host_peer: Option<String>,
+    pub host_peer: Option<Peer>,
     /// The host backend's Permission::warning, while that permission is missing (watched).
     perm_warning: Option<PermissionWarning>,
     pub host_error: Option<String>,
@@ -227,6 +260,8 @@ struct LoopCheck {
     peer: Option<std::net::Ipv4Addr>,
     peer_name: Option<String>,
     same_name: bool,
+    /// It is this computer's second screen instead.
+    peer_is_screen: bool,
 }
 
 impl LoopCheck {
@@ -251,6 +286,9 @@ impl LoopCheck {
         }
         if self.same_name || self.peer.is_some_and(|p| ips.contains(&p)) {
             let who = self.peer_name.clone().map_or_else(|| self.peer.map(|p| p.to_string()).unwrap_or_default(), |n| format!("「{n}」"));
+            if self.peer_is_screen {
+                return Some(format!("{who}正在当这台电脑的副屏，这时候再从这里连它，两边画面会互相套住。请先结束那块副屏"));
+            }
             return Some(format!(
                 "{who}正在控制这台电脑，再从这里连回它，两边画面会互相套住、无限嵌套。请先在任意一边断开那次控制"
             ));
@@ -316,6 +354,7 @@ impl AppState {
             next_session: 1,
             connected_seen: 0,
             message: None,
+            screen_wrong_password: None,
             display_id: 0,
             remember: true,
             host_on: false,
@@ -351,6 +390,7 @@ impl AppState {
             next_session: 1,
             connected_seen: 0,
             message: None,
+            screen_wrong_password: None,
             display_id: 0,
             remember: true,
             host_on: false,
@@ -439,7 +479,7 @@ impl AppState {
             Msg::Tray(c) => self.tray(c, cx),
             Msg::Connect(req) => match self.session_for(&req.addr, req.port) {
                 Some(r) => {
-                    let text = format!("已经在控制 {}", r.name);
+                    let text = format!("已经{}", r.doing());
                     self.set_message(false, text);
                 }
                 None => self.start_session(req, true, None, cx),
@@ -679,7 +719,7 @@ impl AppState {
             s += &format!("被控端错误：{e}\n");
         }
         if let Some(p) = &self.host_peer {
-            s += &format!("正在被控制：{p}\n");
+            s += &format!("{}：{}\n", if p.second_screen.is_some() { "正在接副屏" } else { "正在被控制" }, p.text);
         }
         if let Some(m) = &self.message {
             s += &format!("最近的提示：{}\n", m.text);
@@ -714,9 +754,93 @@ impl AppState {
             size_override: None,
             bitrate_override: None,
             screen: None,
+            second_screen: None,
         };
         let remember = self.remember;
         self.start_session(req, remember, replaces, cx);
+    }
+
+    /// 「开始当副屏」: this computer becomes a screen of the one at `addr`.
+    pub fn start_second_screen(&mut self, addr: &str, port: u16, password: &str, cx: &mut Context<Self>) {
+        if let Some(r) = self.session_for(addr, port) {
+            if !r.second_screen {
+                let text = format!("这台电脑正在控制 {}：先断开那次控制，再当它的副屏", r.name);
+                self.set_message(true, text);
+            }
+            return;
+        }
+        let found = self.found_for(addr, port);
+        let host_os = found.map(|f| f.os).or_else(|| self.cfg.host(addr, port).and_then(|h| h.os));
+        let req = SessionRequest {
+            addr: addr.to_string(),
+            port,
+            password: password.to_string(),
+            display_id: 0,
+            native: None,
+            host_os,
+            settings: self.cfg.settings.clone(),
+            hevc_available: self.hevc.unwrap_or(true),
+            size_override: None,
+            bitrate_override: None,
+            screen: None,
+            second_screen: Some(self.platform.device_name.clone()),
+        };
+        self.start_session(req, true, None, cx);
+    }
+
+    /// The devices this computer could be a screen of: those on the network that take one or
+    /// could with an update (`Err`: why not), then saved ones not seen just now.
+    pub fn screen_hosts(&self) -> Vec<ScreenHost> {
+        let mut out: Vec<ScreenHost> = self
+            .found
+            .iter()
+            .map(|f| {
+                let addr = f.addr.to_string();
+                ScreenHost {
+                    name: f.name.clone(),
+                    os: Some(f.os),
+                    password: self.saved_for(f).map(|h| h.password.clone()).unwrap_or_default(),
+                    online: true,
+                    too_old: f.caps == 0,
+                    cannot: f.caps != 0 && f.caps & uulan_core::proto::CAP_SECOND_SCREEN == 0,
+                    addr,
+                    port: f.port,
+                }
+            })
+            .collect();
+        let seen: Vec<(String, u16)> = self.found.iter().filter_map(|f| self.saved_for(f)).map(|h| (h.addr.clone(), h.port)).collect();
+        for h in &self.cfg.hosts {
+            if seen.contains(&(h.addr.clone(), h.port)) || out.iter().any(|o| o.addr == h.addr && o.port == h.port) {
+                continue;
+            }
+            out.push(ScreenHost {
+                name: if h.name.is_empty() { target_string(&h.addr, h.port) } else { h.name.clone() },
+                os: h.os,
+                password: h.password.clone(),
+                online: false,
+                too_old: false,
+                cannot: false,
+                addr: h.addr.clone(),
+                port: h.port,
+            });
+        }
+        out
+    }
+
+    /// What this computer lacks to have a second screen, and the button that puts it right.
+    pub fn second_screen_missing(&self) -> Option<(String, Option<usize>)> {
+        self.host()?.second_screen_missing()
+    }
+
+    /// The second screen this computer has now.
+    pub fn second_screen(&self) -> Option<&Shown> {
+        self.host_peer.as_ref()?.second_screen.as_ref()
+    }
+
+    pub fn move_second_screen(&mut self, side: Side) {
+        if let Some(h) = self.host() {
+            h.move_second_screen(side);
+        }
     }
 
     fn start_session(&mut self, req: SessionRequest, remember: bool, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
@@ -740,6 +864,7 @@ impl AppState {
         };
         let (c2, run) = (ctl.clone(), self.platform.run_session.clone());
         let (addr, port, password, started) = (req.addr.clone(), req.port, req.password.clone(), req.settings.clone());
+        let second_screen = req.second_screen.is_some();
         let name = self
             .found_for(&addr, port)
             .map(|f| f.name.clone())
@@ -767,7 +892,7 @@ impl AppState {
                 self.cfg.save();
                 self.scanner.slow.store(true, Relaxed);
                 self.message = None;
-                self.running.push(Running { id, ctl, addr, port, name, password, remember, started, replaces });
+                self.running.push(Running { id, ctl, addr, port, name, password, remember, started, replaces, second_screen });
             }
             Err(e) => self.set_message(true, format!("无法启动会话线程：{e}")),
         }
@@ -777,7 +902,7 @@ impl AppState {
     /// What tells a connection that would loop back: the computer controlling this one right now
     /// (its address, and its name when known) and whether `target` is known to be it by name.
     fn loop_check(&self, target: &str) -> LoopCheck {
-        let peer = self.host_peer.as_deref().and_then(|p| p.split(" · ").next()).and_then(|s| s.trim().parse().ok());
+        let peer = self.host_peer.as_ref().and_then(|p| p.text.split(" · ").next()).and_then(|s| s.trim().parse().ok());
         let name_of = |ip: std::net::Ipv4Addr| {
             self.found
                 .iter()
@@ -794,7 +919,7 @@ impl AppState {
             .and_then(name_of)
             .or_else(|| self.cfg.hosts.iter().find(|h| h.addr == target).map(|h| h.name.clone()));
         let same_name = peer_name.is_some() && target_name == peer_name;
-        LoopCheck { peer, peer_name, same_name }
+        LoopCheck { peer, peer_name, same_name, peer_is_screen: self.second_screen().is_some() }
     }
 
     /// The session to this device, if one runs.
@@ -827,9 +952,16 @@ impl AppState {
     fn finish(&mut self, id: u64, end: SessionEnd) {
         let Some(i) = self.running.iter().position(|r| r.id == id) else { return };
         let r = self.running.remove(i);
+        let wrong = r.second_screen && end.error.as_ref().is_some_and(|e| e.starts_with("密码不对"));
+        self.screen_wrong_password = wrong.then(|| (r.addr.clone(), r.port));
         // Only what this one changed: the others and the main window may have changed more.
         self.cfg.settings.apply_changes(&r.started, &end.settings);
         if let Some(name) = end.host_name {
+            // A second screen's display was made for it: the one picked for controlling stays.
+            let display_id = match r.second_screen {
+                true => self.cfg.host(&r.addr, r.port).map_or(0, |h| h.display_id),
+                false => end.display_id,
+            };
             let replaces = r.replaces.as_ref().map(|(a, p)| (a.as_str(), *p));
             self.cfg.remember(
                 SavedHost {
@@ -837,7 +969,7 @@ impl AppState {
                     port: r.port,
                     name,
                     password: if r.remember { r.password.clone() } else { String::new() },
-                    display_id: end.display_id,
+                    display_id,
                     last_used: unix_now(),
                     os: end.host_os,
                     id: end.host_id.unwrap_or_default(),
@@ -845,7 +977,7 @@ impl AppState {
                 replaces,
             );
             if self.running.is_empty() {
-                self.display_id = end.display_id;
+                self.display_id = display_id;
             }
             self.sync_probes();
         }
@@ -854,6 +986,7 @@ impl AppState {
         self.message = Some(match end.error {
             Some(e) if others => Message { error: true, text: format!("{}：{e}", r.name) },
             Some(e) => Message { error: true, text: e },
+            None if r.second_screen => Message { error: false, text: format!("这台电脑不再是 {} 的副屏了", r.name) },
             None if others => Message { error: false, text: format!("和 {} 的会话已结束", r.name) },
             None => Message { error: false, text: "会话已结束".into() },
         });
@@ -1082,16 +1215,18 @@ mod tests {
 
     #[test]
     fn refuses_connections_that_loop_back() {
-        let none = LoopCheck { peer: None, peer_name: None, same_name: false };
+        let none = LoopCheck { peer: None, peer_name: None, same_name: false, peer_is_screen: false };
         assert!(none.refuse("127.0.0.1", 47800).unwrap().contains("自己的地址"));
         assert!(none.refuse("localhost", 47800).is_some());
         assert!(none.refuse("203.0.113.9", 47800).is_none());
-        let controlled = LoopCheck { peer: Some("203.0.113.9".parse().unwrap()), peer_name: Some("MacMini".into()), same_name: false };
+        let controlled = LoopCheck { peer: Some("203.0.113.9".parse().unwrap()), peer_name: Some("MacMini".into()), ..none };
         assert!(controlled.refuse("203.0.113.9", 47800).unwrap().contains("「MacMini」正在控制这台电脑"));
         assert!(controlled.refuse("203.0.113.10", 47800).is_none());
         // The same computer on another of its addresses, known by name.
         let by_name = LoopCheck { same_name: true, ..controlled };
         assert!(by_name.refuse("203.0.113.10", 47800).is_some());
+        let screen = LoopCheck { peer_is_screen: true, ..by_name };
+        assert!(screen.refuse("203.0.113.10", 47800).unwrap().contains("「MacMini」正在当这台电脑的副屏"));
     }
 
     #[test]
@@ -1106,6 +1241,7 @@ mod tests {
             remember: true,
             replaces: None,
             started: Default::default(),
+            second_screen: false,
         };
         let all = [running("203.0.113.9", 47800), running("203.0.113.9", 47930)];
         let rows = unlisted_sessions(&all, |a, p| a == "203.0.113.9" && p == 47800);

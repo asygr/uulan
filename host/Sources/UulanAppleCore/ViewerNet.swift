@@ -19,6 +19,7 @@ public enum UulanEventKind {
     public static let notice: UInt32 = 8
     public static let transfer: UInt32 = 9
     public static let chroma: UInt32 = 10
+    public static let secondScreen: UInt32 = 11
 }
 
 public struct ViewerCloseFlags: Equatable, Sendable {
@@ -78,6 +79,9 @@ public struct ViewerParams: Equatable, Sendable {
     public var regions: Bool
     /// An in-place reconnect goes on with this of the connection before (`ViewerSession.leave`).
     public var resume: String?
+    /// Be the host's second screen (副屏), under this device's name; `screen` is then the monitor
+    /// asked for (`uulan_mobile_second_screen_params`).
+    public var secondScreen: String?
 
     public init(
         host: String,
@@ -96,7 +100,8 @@ public struct ViewerParams: Equatable, Sendable {
         cursorInVideo: Bool = false,
         viewport: (width: Int, height: Int)? = nil,
         screen: (width: Int, height: Int, scale: Int)? = nil,
-        regions: Bool = false
+        regions: Bool = false,
+        secondScreen: String? = nil
     ) {
         self.host = host
         self.port = port
@@ -115,6 +120,34 @@ public struct ViewerParams: Equatable, Sendable {
         self.viewport = viewport
         self.screen = screen
         self.regions = regions
+        self.secondScreen = secondScreen
+    }
+
+    /// From the JSON the shared Rust code makes (session::SessionRequest, uulan_mobile_second_screen_params).
+    public init?(json obj: [String: Any]) {
+        guard let host = obj["host"] as? String, let password = obj["password"] as? String else { return nil }
+        func int(_ k: String, _ d: Int) -> Int { (obj[k] as? NSNumber)?.intValue ?? d }
+        func bool(_ k: String, _ d: Bool) -> Bool { (obj[k] as? NSNumber)?.boolValue ?? d }
+        self.init(host: host, port: UInt16(clamping: int("port", 47800)), password: password)
+        width = int("width", 0)
+        height = int("height", 0)
+        fps = int("fps", 60)
+        kbps = int("kbps", 50_000)
+        hevc = bool("hevc", false)
+        preferHevc = bool("prefer_hevc", false)
+        audio = bool("audio", true)
+        clipboard = bool("clipboard", true)
+        chroma444 = bool("chroma_444", false)
+        regions = bool("regions", false)
+        displayId = UInt32(clamping: int("display_id", 0))
+        cursorInVideo = bool("cursor_in_video", false)
+        let sw = int("screen_w", 0), sh = int("screen_h", 0)
+        if sw > 0 && sh > 0 {
+            screen = (sw, sh, max(100, int("screen_scale", 100)))
+        }
+        let vw = int("viewport_w", 0), vh = int("viewport_h", 0)
+        if vw > 0 && vh > 0 { viewport = (vw, vh) }
+        secondScreen = obj["second_screen"] as? String
     }
 
     public static func == (lhs: ViewerParams, rhs: ViewerParams) -> Bool {
@@ -137,7 +170,8 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.screen?.width == rhs.screen?.width &&
             lhs.screen?.height == rhs.screen?.height &&
             lhs.screen?.scale == rhs.screen?.scale &&
-            lhs.regions == rhs.regions
+            lhs.regions == rhs.regions &&
+            lhs.secondScreen == rhs.secondScreen
     }
 }
 
@@ -210,8 +244,44 @@ public enum ViewerEvent {
     case transfer(String)
     /// The host's chroma subsampling changed mid-session (UULAN_EV_CHROMA).
     case chroma(Bool)
+    /// This is the host's second screen, there (sent at the start and whenever it is moved).
+    case secondScreen(SecondScreenPlace)
     /// The session is over (host closed it, network error). Sent once, not after close().
     case closed(String)
+}
+
+/// Where this device is as the host's second screen, and what to tell the person about it
+/// (UULAN_EV_SECOND_SCREEN; the words are the same on every device: uulan_core::second_screen).
+public struct SecondScreenPlace: Equatable, Sendable {
+    /// second_screen::Side::code; 0: the host has no display of its own.
+    public let side: UInt8
+    /// Shown at the edge where the pointer comes in, once the picture is there and when it was moved
+    /// (side 0: anywhere, there is no such edge).
+    public let enter: String
+    /// Shown when someone works the screen while input here is off, and when it was turned on.
+    public let handsOff: String
+    public let inputOn: String
+
+    public init(side: UInt8, json: String) {
+        let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+        func s(_ k: String) -> String { o[k] as? String ?? "" }
+        self.side = side
+        enter = s("enter")
+        (handsOff, inputOn) = (s("hands_off"), s("input_on"))
+    }
+
+    public enum Edge: Sendable { case left, right, top, bottom }
+
+    /// The edge of this screen the pointer comes in by (second_screen::Side::enters).
+    public var entersBy: Edge? {
+        switch side {
+        case 1: return .left
+        case 2: return .right
+        case 3: return .bottom
+        case 4: return .top
+        default: return nil
+        }
+    }
 }
 
 public struct ViewerError: Error, CustomStringConvertible {
@@ -270,6 +340,12 @@ public struct UulanViewerFFI {
     public var superScreenPick: (_ handle: OpaquePointer, _ index: Int) -> String = { _, _ in "" }
     /// The index of the 超级屏 size that is on, or -1.
     public var superScreenCurrent: (_ handle: OpaquePointer) -> Int = { _ in -1 }
+    /// 副屏: whether touches, the mouse and the keyboard here work the host (off at the start).
+    public var setInput: (_ handle: OpaquePointer, _ on: Bool) -> Void = { _, _ in }
+    /// 副屏: to that side of the host's main display (second_screen::Side::code).
+    public var moveSecondScreen: (_ handle: OpaquePointer, _ side: UInt8) -> Void = { _, _ in }
+    /// 副屏: ended by the person (before `close`): the host takes the display away at once.
+    public var endSecondScreen: (_ handle: OpaquePointer) -> Void = { _ in }
     /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if shown).
     public var syncPrivacyImage: (_ handle: OpaquePointer) -> Void
     public var filePull: (_ handle: OpaquePointer) -> Void
@@ -452,6 +528,9 @@ public struct UulanViewerFFI {
         }
         ffi.superScreenCurrent = { h in Int(uulan_net_super_screen_current(h)) }
         ffi.leave = { h in takeCString(uulan_net_leave(h)) }
+        ffi.setInput = { h, on in uulan_net_set_input(h, on) }
+        ffi.moveSecondScreen = { h, side in uulan_net_move_second_screen(h, side) }
+        ffi.endSecondScreen = { h in uulan_net_end_second_screen(h) }
         return ffi
     }()
     #endif
@@ -605,6 +684,7 @@ public final class ViewerSession {
             req["screen_scale"] = max(100, sc.scale)
         }
         if let r = p.resume { req["resume"] = r }
+        if let name = p.secondScreen { req["second_screen"] = name }
         guard let data = try? JSONSerialization.data(withJSONObject: req),
               let json = String(data: data, encoding: .utf8) else { throw ViewerError("参数无效") }
         let handle: OpaquePointer
@@ -856,6 +936,15 @@ public final class ViewerSession {
     /// The index of the 超级屏 size that is on, or -1.
     public var superScreenCurrent: Int { ffi.superScreenCurrent(h) }
 
+    /// 副屏: whether what is done here goes to the host (off in every new connection).
+    public func setInput(_ on: Bool) { ffi.setInput(h, on) }
+
+    /// 副屏: to that side of the host's main display.
+    public func moveSecondScreen(_ side: UInt8) { ffi.moveSecondScreen(h, side) }
+
+    /// 副屏: the person ended it. Waits up to 0.2 s for the host to be told; call `close()` after.
+    public func endSecondScreen() { ffi.endSecondScreen(h) }
+
     /// Syncs the viewer's saved privacy-screen picture to the host right away.
     public func syncPrivacyImage() { ffi.syncPrivacyImage(h) }
 
@@ -914,6 +1003,8 @@ private func viewerEventCallback(_ ctx: UnsafeMutableRawPointer?, _ kind: UInt32
         s.deliver(.transfer(String(decoding: bytes, as: UTF8.self)))
     case UulanEventKind.chroma:
         s.deliver(.chroma(a != 0))
+    case UulanEventKind.secondScreen:
+        s.deliver(.secondScreen(SecondScreenPlace(side: UInt8(truncatingIfNeeded: a), json: String(decoding: bytes, as: UTF8.self))))
     case UulanEventKind.closed:
         s.deliver(.closed(String(decoding: bytes, as: UTF8.self)), closeRawFlags: a)
     default:

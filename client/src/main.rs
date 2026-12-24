@@ -32,6 +32,7 @@ use uulan_core::clip_watch;
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution};
 use session::{SessionCtl, SessionEnd, SessionRequest};
+use uulan_core::second_screen::Side;
 #[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 
@@ -54,6 +55,9 @@ usage: uulan                      open the main window
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
                       virtual one this size
+  --second-screen     be one more monitor of the host (it makes a virtual display) instead of
+                      controlling it; --screen is then this device's screen
+  --side SIDE         with --second-screen --headless: put it right | left | above | below
   --no-audio          don't stream the Mac's sound
   --no-clipboard      don't sync the clipboard
   --cursor-in-video   draw the Mac cursor into the video instead of locally
@@ -94,6 +98,7 @@ struct Cli {
     headless: bool,
     dump: Option<String>,
     seconds: Option<u64>,
+    side: Option<Side>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
@@ -110,6 +115,8 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     let mut headless = !cfg!(any(windows, target_os = "macos"));
     let mut dump = None;
     let mut seconds = None;
+    let mut second_screen = false;
+    let mut side = None;
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
         match a.as_str() {
@@ -177,6 +184,16 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--cursor-in-video" => s.cursor_in_video = true,
             "--no-swap-ctrl-cmd" => s.set_keys(uulan_core::keymap::KeyMap::DIRECT),
             "--fullscreen" => s.fullscreen = true,
+            "--second-screen" => second_screen = true,
+            "--side" => {
+                side = Some(match val("--side")?.as_str() {
+                    "right" => Side::Right,
+                    "left" => Side::Left,
+                    "above" => Side::Above,
+                    "below" => Side::Below,
+                    x => bail!("unknown side {x}"),
+                })
+            }
             "--vsync" => s.vsync = true,
             "--headless" => headless = true,
             "--dump" => dump = Some(val("--dump")?),
@@ -224,10 +241,12 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             size_override,
             bitrate_override: bitrate,
             screen,
+            second_screen: second_screen.then(device_name),
         },
         headless,
         dump,
         seconds,
+        side,
     }))
 }
 
@@ -387,6 +406,14 @@ fn on_ready() -> Option<Box<dyn FnOnce(uulan_ui::MsgSender)>> {
     None
 }
 
+/// This computer's name as other devices see it.
+fn device_name() -> String {
+    #[cfg(target_os = "macos")]
+    return mac::device_name();
+    #[cfg(not(target_os = "macos"))]
+    return std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
+}
+
 /// What the shared UI needs from this platform.
 #[cfg(target_os = "macos")]
 fn platform() -> uulan_ui::Platform {
@@ -401,7 +428,7 @@ fn platform() -> uulan_ui::Platform {
     #[cfg(not(windows))]
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = None;
     uulan_ui::Platform {
-        device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
+        device_name: device_name(),
         os: if cfg!(windows) { proto::OS_WINDOWS } else { proto::OS_MAC },
         hevc_available: Arc::new(hevc_available),
         run_session: Arc::new(run_session),
@@ -531,8 +558,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             i.audio,
             i.clipboard
         );
+        if let Some(side) = cli.side {
+            client.input.move_second_screen(side);
+        }
+        // (UULAN_TEST_DROP: break off instead, as a lost network does.)
+        let end = r.second_screen.is_some() && std::env::var_os("UULAN_TEST_DROP").is_none();
         let again = |resume_privacy| net::connect(&r.addr, r.port, &net::Params { resume_privacy, ..p.clone() });
-        return headless::run(client, &headless::HeadlessOptions { dump: cli.dump, seconds: cli.seconds }, again);
+        return headless::run(client, &headless::HeadlessOptions { dump: cli.dump, seconds: cli.seconds, second_screen: end }, again);
     }
     let _ = SessionCtl::default();
     bail!("the viewer window opens from the main window; use --headless here");

@@ -89,7 +89,10 @@ impl Ui {
 
     pub(super) fn update_edge(&self) {
         let o = &self.overlay;
-        if !(self.overlay_shows() && self.req.borrow().settings.show_toolbar) {
+        // On a second screen even its lip would lie over the desktop's windows: only while the
+        // mouse here moves.
+        let away = self.screen.on && self.screen.idle.get() && !o.menu.get() && !o.hover.get();
+        if !(self.overlay_shows() && self.req.borrow().settings.show_toolbar) || away {
             unsafe {
                 let _ = ShowWindow(self.edge, SW_HIDE);
                 let _ = KillTimer(self.edge, TIMER_TUCK);
@@ -405,7 +408,7 @@ impl Ui {
     pub(super) fn update_stats_panel(&self) {
         let o = &self.overlay;
         let rows = o.view.borrow().rows();
-        if !(self.overlay_shows() && self.req.borrow().settings.show_stats && o.view.borrow().width > 0) {
+        if !(self.overlay_shows() && !self.screen.on && self.req.borrow().settings.show_stats && o.view.borrow().width > 0) {
             let w = o.stats.get();
             if !w.is_invalid() {
                 unsafe {

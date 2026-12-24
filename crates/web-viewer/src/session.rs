@@ -216,6 +216,7 @@ impl Web {
             size_override: None,
             bitrate_override: None,
             screen: size(&v["screen"]).map(|(w, h)| (w as u16, h as u16, num(&v["screen"][2]).clamp(100, 400) as u16)),
+            second_screen: None,
         };
         let mut s = Web {
             page,
@@ -390,6 +391,8 @@ impl Web {
 
     fn event(&mut self, e: Event) {
         match e {
+            // (A page is never a second screen.)
+            Event::SecondScreen(_) => {}
             Event::CursorShape { id, hot_x, hot_y, w, h, bgra, display_w } => self.page.cursor(id, (hot_x, hot_y), (w, h), &bgra, display_w),
             Event::CursorSet(id) => self.page.event(json!({ "event": "cursor", "id": id })),
             Event::Clipboard(text) => {
@@ -588,6 +591,7 @@ impl Web {
             game: self.game,
             privacy: self.privacy,
             transfers: self.transfers.is_active(),
+            as_screen: None,
         }
     }
 

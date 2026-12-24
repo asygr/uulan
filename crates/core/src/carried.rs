@@ -152,7 +152,7 @@ impl Carried {
 impl Running {
     fn new(info: SessionInfo, p: &Params, control: Sender<Vec<u8>>, out: PacketOut) -> Running {
         let stats = info.new_stats();
-        let input = InputSender::new(control, out.clone(), info.token, stats.clone(), info.keys(p));
+        let input = InputSender::new(control, Arc::default(), out.clone(), info.token, stats.clone(), info.keys(p), true);
         let (notices, events) = channel();
         let (mut rx, _) =
             UdpRx::new(out, info.addr.ip(), info.token, info.telemetry, input.clone(), Arc::default(), Arc::default(), notices);

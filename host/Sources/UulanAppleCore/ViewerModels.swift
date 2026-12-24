@@ -173,6 +173,7 @@ public enum ViewerChromeStyle {
         case "audio": return active ? "speaker.wave.2" : "speaker.slash"
         case "fullscreen": return active ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
         case "center": return "slider.horizontal.3"
+        case "place": return menuSymbol(tool) ?? "circle"
         default: return "circle"
         }
     }
@@ -192,13 +193,16 @@ public enum ViewerChromeStyle {
         case "exit_fullscreen": return "arrow.down.right.and.arrow.up.left"
         case "minimize": return "minus.square"
         case "disconnect": return "power"
+        case "place": return "rectangle.on.rectangle"
+        case "input": return "cursorarrow.click"
+        case "text_size": return "textformat.size"
         default: return nil
         }
     }
 
     public static func menuKind(for tool: String) -> String? {
         switch tool {
-        case "quality", "security", "devices", "tools": return tool
+        case "quality", "security", "devices", "tools", "place": return tool
         case "center": return "full"
         default: return nil
         }

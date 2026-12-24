@@ -28,6 +28,9 @@ enum {
     UULAN_EV_NOTICE = 8,          // data = UTF-8 text for the user (toast)
     UULAN_EV_TRANSFER = 9,        // data = UTF-8 JSON array [{dir, title, detail, fraction, cancelling}]
     UULAN_EV_CHROMA = 10,         // a=mode (0=4:2:0, 1=4:4:4)
+    UULAN_EV_SECOND_SCREEN = 11,  // this is the host's second screen: a=side (1 right, 2 left, 3 above,
+                                  // 4 below its main display; 0: it has none), data = the words for it,
+                                  // JSON {enter, hands_off, input_on}
 };
 
 typedef void (*uulan_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t id, bool key);
@@ -48,7 +51,9 @@ void uulan_mobile_init(const char *data_dir, const char *download_dir);
 /// `port`: control port (0 defaults to 47800).
 /// `saved_json`: optional JSON array [{"addr": "...", "port": 47800}, ...] (nullable).
 /// `timeout_ms`: wait duration in milliseconds (0 defaults to 800 ms).
-/// Returns JSON array [{addr, port, version, name, os, via, mac_via, displays: [{id, width, height, main, name}]}].
+/// Returns JSON array [{addr, port, version, name, os, caps, via, mac_via, displays: [{id, width, height, main, name}]}]
+/// (caps: CAP_* bits, 0 from a host older than them; second_screen: "yes", "no" (it lacks what it
+/// takes) or "old" (a uulan from before second screens)).
 /// Free with uulan_free_string.
 char *uulan_mobile_discover(uint16_t port, const char *saved_json, uint32_t timeout_ms);
 
@@ -91,13 +96,26 @@ char *uulan_mobile_update_check(const char *releases_json, const char *channel, 
 char *uulan_mobile_build_params(const char *settings_json, const char *password, uint32_t display_id,
                                 uint32_t native_w, uint32_t native_h, bool hevc_available);
 
+// ---- 副屏: this device as the host's second screen ----
+
+/// The params for it, as uulan_mobile_build_params. `host_os`: the host's (0 Mac or not known,
+/// 1 Windows); screen_*: this screen's pixels the way it is held now, and its scale in percent. Being
+/// one starts with input off (uulan_net_set_input). Free with uulan_free_string.
+char *uulan_mobile_second_screen_params(const char *settings_json, const char *password, uint8_t host_os,
+                                        uint32_t screen_w, uint32_t screen_h, uint32_t scale,
+                                        const char *device_name, bool hevc_available);
+/// What the choices are called: {control, screen, sides: [{code, label}],
+/// text_sizes: [{id, label}]}. Free with uulan_free_string.
+char *uulan_mobile_second_screen_labels(void);
+
 // ---- Viewer network session (compatible with uulan.h) ----
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, swap_ctrl_cmd, viewport_w, viewport_h,
 /// screen_w, screen_h, screen_scale, resume} (screen_*: this device's screen in pixels and its scale
 /// in percent; a host with no display of its own makes a virtual one that size. resume: from
-/// uulan_net_leave).
+/// uulan_net_leave), second_screen (be the host's second screen, under this device name; screen_* is
+/// then the monitor asked for).
 /// NULL on failure, reason in *err (free with uulan_free_string).
 UulanNet *uulan_net_connect(const char *params, char **err);
 
@@ -142,6 +160,13 @@ void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_
 char *uulan_net_super_screen_pick(const UulanNet *h, uint32_t index);
 /// The index of the 超级屏 size that is on, or -1.
 int32_t uulan_net_super_screen_current(const UulanNet *h);
+/// 副屏: whether touches, the mouse and the keyboard here work the host. Off in a new session.
+void uulan_net_set_input(const UulanNet *h, bool on);
+/// 副屏: to that side of the host's main display (as in UULAN_EV_SECOND_SCREEN, which answers).
+void uulan_net_move_second_screen(const UulanNet *h, uint8_t side);
+/// 副屏: the person ended it; before uulan_net_close, so the host takes the display away at once
+/// (a session that just breaks off keeps it a while, for coming back). Waits up to 0.2 s.
+void uulan_net_end_second_screen(const UulanNet *h);
 /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if already shown).
 void uulan_net_sync_privacy_image(const UulanNet *h);
 /// Saves or clears (NULL/0) the viewer's privacy-screen picture; returns NULL on success or error

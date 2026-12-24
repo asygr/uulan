@@ -8,9 +8,10 @@ use crate::host::vdisplay::Status;
 use crate::host::{self, service, HostOptions, Server};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use uulan_core::second_screen::{Peer, Side};
 
-type StatusFn = Box<dyn Fn(Option<String>) + Send + Sync>;
+type StatusFn = Box<dyn Fn(Option<Peer>) + Send + Sync>;
 
 #[derive(Default)]
 pub struct WinHost {
@@ -18,16 +19,6 @@ pub struct WinHost {
     server: Mutex<Option<Arc<Server>>>,
     /// Service mode: where the status poller reports (set once it runs).
     service_status: Arc<Mutex<Option<StatusFn>>>,
-}
-
-/// vdisplay::status, looked up every few seconds at most: the UI asks whenever it draws.
-fn virtual_monitor() -> Status {
-    static LAST: Mutex<Option<(Instant, Status)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap();
-    if let Some((_, s)) = last.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(3)) {
-        return s.clone();
-    }
-    last.insert((Instant::now(), host::vdisplay::status())).1.clone()
 }
 
 fn app_dir() -> Option<PathBuf> {
@@ -47,7 +38,7 @@ impl WinHost {
         }
         let cb = self.service_status.clone();
         let _ = std::thread::Builder::new().name("service-status".into()).spawn(move || {
-            let mut last: Option<Option<String>> = None;
+            let mut last: Option<Option<Peer>> = None;
             loop {
                 let now = app_dir().and_then(|d| service::read_status(&d)).flatten();
                 if last.as_ref() != Some(&now) {
@@ -114,6 +105,28 @@ impl uulan_ui::HostBackend for WinHost {
         }
     }
 
+    fn move_second_screen(&self, side: Side) {
+        if let Some(s) = self.server.lock().unwrap().as_ref() {
+            return s.move_second_screen(side);
+        }
+        if let Some(d) = app_dir() {
+            service::request_second_screen(&d, side);
+        }
+    }
+
+    /// The driver comes with the system service, whose host may turn the monitor on (this app's own
+    /// only as administrator).
+    fn second_screen_missing(&self) -> Option<(String, Option<usize>)> {
+        if !service::running() && !host::self_elevated() {
+            let why = match service::state() {
+                None => "没有装系统服务：副屏要用的虚拟显示器随它一起装",
+                Some(_) => "系统服务装了但没有运行",
+            };
+            return Some((why.into(), Some(0)));
+        }
+        host::second_screen::missing().map(|why| (why, Some(0)))
+    }
+
     fn set_password(&self, password: &str) {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
             s.set_password(password);
@@ -154,9 +167,9 @@ impl uulan_ui::HostBackend for WinHost {
         }];
         // Installed along with the service, which goes without it if that fails.
         if state.is_some() {
-            let status = virtual_monitor();
+            let status = host::vdisplay::status_lately();
             list.push(uulan_ui::Permission {
-                name: "熄屏、超级屏和没接显示器时（虚拟显示器）",
+                name: "副屏、熄屏、超级屏和没接显示器时（虚拟显示器）",
                 granted: !matches!(status, Status::Missing(_)),
                 required: false,
                 done: if matches!(status, Status::Borrowed) { "借用别的程序装的" } else { "已安装" },

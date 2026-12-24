@@ -88,7 +88,7 @@ pub fn all() -> Vec<Display> {
                 out.push(Display {
                     id,
                     name: match &m {
-                        Some(m) if super::vdisplay::is_ours(&m.adapter_id) => "uulan 虚拟显示器".into(),
+                        Some(m) if super::vdisplay::is_ours(&m.adapter_id) => super::vdisplay::name(),
                         Some(m) if !m.name.is_empty() => m.name.clone(),
                         Some(m) if m.virt => "虚拟显示器".into(),
                         _ => format!("显示器 {id}"),

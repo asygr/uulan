@@ -1,6 +1,8 @@
-//! The main window: a title bar, a navigation panel, four pages (设备 / 本机 / 设置 / 关于) and a
+//! The main window: a title bar, a navigation panel, five pages (设备 / 副屏 / 本机 / 设置 / 关于) and a
 //! status bar. Styled after Zed (One Light / One Dark, see theme.rs): quiet surfaces, thin
 //! borders, settings as rows in bordered groups.
+
+mod screen;
 
 use crate::state::*;
 use crate::theme;
@@ -99,6 +101,11 @@ pub struct MainView {
     /// The saved device the connect form was filled from, while the address field still says
     /// what it was filled with.
     picked: Option<Picked>,
+    /// 副屏: the computer whose password is being asked for, and the field.
+    screen_pw_for: Option<(String, u16)>,
+    /// 副屏: 让这台电脑当副屏 is picked, not 给这台电脑加一块屏.
+    be_screen: bool,
+    screen_pw: Entity<InputState>,
     _subs: Vec<Subscription>,
 }
 
@@ -151,6 +158,7 @@ impl MainView {
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
+        let screen_pw = cx.new(|cx| InputState::new(window, cx).placeholder("主电脑上显示的密码").masked(true));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
         let codec = cx.new(|cx| SelectState::new(codec_items, Some(IndexPath::new(codec_ix)), window, cx));
@@ -183,6 +191,11 @@ impl MainView {
         subs.push(cx.subscribe_in(&password, window, |this, _, ev: &InputEvent, _, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.connect(cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&screen_pw, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.start_with_password(cx);
             }
         }));
         subs.push(cx.subscribe_in(&host_pw, window, |this, _, ev: &InputEvent, _, cx| match ev {
@@ -265,6 +278,9 @@ impl MainView {
             seen_connected,
             seen_epoch,
             picked: None,
+            screen_pw_for: None,
+            be_screen: false,
+            screen_pw,
             _subs: subs,
         };
         // Preselect the most recent device.
@@ -541,6 +557,7 @@ impl MainView {
             .p_2()
             .gap_0p5()
             .child(nav("nav-devices", IconName::Monitor, Page::Devices, cx))
+            .child(nav("nav-screen", IconName::MonitorSmartphone, Page::Screen, cx))
             .child(nav("nav-host", IconName::ScreenShare, Page::Host, cx))
             .child(nav("nav-settings", IconName::Settings, Page::Settings, cx))
             .child(nav("nav-about", IconName::Info, Page::About, cx))
@@ -552,7 +569,13 @@ impl MainView {
         let host = if !s.host_supported() {
             None
         } else if let Some(p) = &s.host_peer {
-            Some((theme.success, format!("被控中 · {}", p.split(" · ").next().unwrap_or(p))))
+            Some((
+                theme.success,
+                match &p.second_screen {
+                    Some(d) => uulan_core::second_screen::shown_text(d),
+                    None => format!("被控中 · {}", p.text.split(" · ").next().unwrap_or(&p.text)),
+                },
+            ))
         } else if s.host_on {
             Some((theme.success, "允许被控 · 等待连接".to_string()))
         } else {
@@ -578,11 +601,11 @@ impl MainView {
         let connecting = s.running.len() - connected.len();
         let session = match (connected.as_slice(), connecting) {
             ([], 0) => None,
-            ([r], 0) => Some((theme.success, format!("正在控制 {}", r.name))),
-            (c, 0) => Some((theme.success, format!("正在控制 {} 台设备", c.len()))),
+            ([r], 0) => Some((theme.success, r.doing())),
+            (c, 0) => Some((theme.success, format!("正在连着 {} 台设备", c.len()))),
             ([], 1) => Some((theme.ring, format!("正在连接 {}…", s.running[0].name))),
             ([], n) => Some((theme.ring, format!("正在连接 {n} 台设备…"))),
-            (c, n) => Some((theme.success, format!("正在控制 {} 台设备，{n} 台连接中", c.len()))),
+            (c, n) => Some((theme.success, format!("正在连着 {} 台设备，{n} 台连接中", c.len()))),
         };
         h_flex()
             .h(px(26.))
@@ -606,9 +629,11 @@ impl MainView {
         let target = self.target(cx);
         let s = self.state.read(cx);
         let scanning = s.scanning;
-        // (address, port) → connected, of each running session.
-        let sessions: Vec<(String, u16, bool)> = s.running.iter().map(|r| (r.addr.clone(), r.port, r.connected())).collect();
-        let session_at = |a: &str, p: u16| sessions.iter().find(|(x, y, _)| x == a && *y == p).map(|(_, _, c)| *c);
+        // (address, port) → connected (and as its second screen), of each running session.
+        let sessions: Vec<(String, u16, bool, bool)> =
+            s.running.iter().map(|r| (r.addr.clone(), r.port, r.connected(), r.second_screen)).collect();
+        let session_at = |a: &str, p: u16| sessions.iter().find(|(x, y, ..)| x == a && *y == p).map(|(_, _, c, _)| *c);
+        let is_screen_of = |a: &str, p: u16| sessions.iter().any(|(x, y, _, screen)| x == a && *y == p && *screen);
         let found = s.found.clone();
         // Sessions to addresses in neither list, then the saved devices that aren't in the list above
         // under any address, and those with a session on an address that isn't in it.
@@ -647,6 +672,7 @@ impl MainView {
                 // Reached by its address though discovery doesn't answer (another network).
                 let session = session_at(&h.addr, h.port);
                 let sub = match session {
+                    Some(true) if is_screen_of(&h.addr, h.port) => format!("{}  ·  正在当它的副屏", target_string(&h.addr, h.port)),
                     Some(true) => format!("{}  ·  正在控制", target_string(&h.addr, h.port)),
                     Some(false) => format!("{}  ·  正在连接…", target_string(&h.addr, h.port)),
                     None => format!("{}  ·  离线或未响应", target_string(&h.addr, h.port)),
@@ -720,8 +746,10 @@ impl MainView {
             None => shown,
         };
         let port = f.port;
-        let session = self.state.read(cx).session_for(&addr, port).map(|r| r.connected());
+        let running = self.state.read(cx).session_for(&addr, port);
+        let (session, as_screen) = (running.map(|r| r.connected()), running.is_some_and(|r| r.second_screen));
         let sub = match session {
+            Some(true) if as_screen => format!("{sub}  ·  正在当它的副屏"),
             Some(true) => format!("{sub}  ·  正在控制"),
             Some(false) => format!("{sub}  ·  正在连接…"),
             None => sub,
@@ -845,7 +873,7 @@ impl MainView {
         };
         let summary: AnyElement = match session {
             Some(r) if r.connected() => {
-                status_item(theme.success, format!("正在控制 {}（这里的设置从下次连接起生效）", r.name)).into_any_element()
+                status_item(theme.success, format!("{}（这里的设置从下次连接起生效）", r.doing())).into_any_element()
             }
             Some(r) => status_item(theme.ring, format!("正在连接 {}…", r.name)).into_any_element(),
             None => div()
@@ -1183,12 +1211,18 @@ impl MainView {
         let status: AnyElement = match (&peer, on) {
             (Some(p), _) => h_flex()
                 .gap_3()
-                .child(status_item(theme.success, format!("正在被控制：{p}")))
+                .child(status_item(
+                    theme.success,
+                    match &p.second_screen {
+                        Some(d) => format!("{}（{}）", uulan_core::second_screen::shown_text(d), p.text.split(" · ").next().unwrap_or("")),
+                        None => format!("正在被控制：{}", p.text),
+                    },
+                ))
                 .child(
                     Button::new("host-disconnect")
                         .danger()
                         .xsmall()
-                        .label("断开")
+                        .label(if p.second_screen.is_some() { "结束副屏" } else { "断开" })
                         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, _| s.host_disconnect()))),
                 )
                 .into_any_element(),
@@ -2105,6 +2139,7 @@ impl Render for MainView {
         let page = self.state.read(cx).page;
         let content = match page {
             Page::Devices => self.devices_page(cx),
+            Page::Screen => self.screen_page(cx),
             Page::Host => self.host_page(cx),
             Page::Settings => self.settings_page(cx),
             Page::About => self.about_page(cx),
@@ -2151,6 +2186,7 @@ impl Render for MainView {
 fn page_name(p: Page) -> &'static str {
     match p {
         Page::Devices => "设备",
+        Page::Screen => "副屏",
         Page::Host => "本机",
         Page::Settings => "设置",
         Page::About => "关于",
