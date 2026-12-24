@@ -417,10 +417,10 @@ fun SessionScreen(ui: MainUiState, session: ActiveSessionState, engine: SessionE
                     }),
                     RailButton(SessionIcons.Keyboard, "键盘", enabled = works, onClick = use { openDock(KeyboardTab.Ime) }),
                     RailButton(SessionIcons.Desktop, "显示桌面", enabled = works, onClick = use {
-                        engine.sendCombo(DisplaySwitcher.showDesktopCombo(session.info.hostOs))
+                        modifiers.combo(DisplaySwitcher.showDesktopCombo(session.info.hostOs))
                     }),
                     RailButton(SessionIcons.Windows, "展示所有窗口", enabled = works, onClick = use {
-                        engine.sendCombo(DisplaySwitcher.allWindowsCombo(session.info.hostOs))
+                        modifiers.combo(DisplaySwitcher.allWindowsCombo(session.info.hostOs))
                     }),
                 ),
                 info = session.info,

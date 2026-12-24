@@ -560,6 +560,10 @@ class SessionEngine private constructor(context: Context) {
             put("password", password)
             put("display_id", displayId)
             put("cursor_in_video", effectiveCursorInVideo)
+            // Every key is sent as what it is to the host: the setting is for a real keyboard, and
+            // SessionSurfaceView goes by it. Swapped here too, the on-screen ⌘ and ⌃ (shortcuts,
+            // 展示所有窗口, pasting text) came out as each other.
+            put("swap_ctrl_cmd", false)
             put("viewport_w", viewportW)
             put("viewport_h", viewportH)
             localScreen()?.let { (w, h, scale) ->
