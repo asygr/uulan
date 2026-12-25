@@ -28,7 +28,7 @@ final class SessionViewModel: ObservableObject {
     @Published var settings: UulanConnectionSettings
     @Published var mobilePrefs: MobileControlPrefs {
         didSet {
-            UIApplication.shared.isIdleTimerDisabled = mobilePrefs.keepScreenAwake && !isClosed
+            UIApplication.shared.isIdleTimerDisabled = keepsAwake && !isClosed
             onMobilePrefsChanged(mobilePrefs)
         }
     }
@@ -63,6 +63,15 @@ final class SessionViewModel: ObservableObject {
     @Published var showRemoteFilesSheet = false
     @Published var showDocumentPicker = false
     @Published var browsePath: String = ""
+
+    /// 副屏: this device only shows the computer's extra display. Nil: it controls the computer.
+    @Published private(set) var secondScreen: SecondScreenUse?
+    /// Where the screen is and what to say about it, once the computer has it.
+    @Published private(set) var place: SecondScreenPlace?
+    /// Counts touches (clicks, keys) made here while input is off.
+    @Published private(set) var handsOffCount = 0
+    /// Touches, the mouse and the keyboard here go to the computer.
+    var inputOn: Bool { secondScreen?.input ?? true }
 
     /// Callback invoked whenever the remote cursor shape or selection updates.
     var onCursorUpdated: ((RemoteCursorShape?, CGSize) -> Void)?
@@ -108,6 +117,7 @@ final class SessionViewModel: ObservableObject {
     /// Counts clipboard changes on either side: a picture still being fetched is dropped when it moves.
     private var hostClipGen: UInt64 = 0
 
+    private let onSecondScreenChanged: (SecondScreenUse) -> Void
     private let onSettingsChanged: (UulanConnectionSettings, Bool) -> Void
     private let onMobilePrefsChanged: (MobileControlPrefs) -> Void
     private let onClosed: (String?) -> Void
@@ -119,6 +129,9 @@ final class SessionViewModel: ObservableObject {
     /// Zoomed in past the whole picture.
     var isZoomed: Bool { zoomScale > 1.02 }
 
+    /// A second screen is looked at without being touched.
+    private var keepsAwake: Bool { mobilePrefs.keepScreenAwake || secondScreen != nil }
+
     var swapCmdCtrl: Bool {
         settings.swapCtrlCmd && info.hostOS == P.osWindows
     }
@@ -128,6 +141,8 @@ final class SessionViewModel: ObservableObject {
         initialSettings: UulanConnectionSettings,
         mobilePrefs: MobileControlPrefs,
         showStats: Bool,
+        secondScreen: SecondScreenUse? = nil,
+        onSecondScreenChanged: @escaping (SecondScreenUse) -> Void = { _ in },
         onSettingsChanged: @escaping (UulanConnectionSettings, Bool) -> Void,
         onMobilePrefsChanged: @escaping (MobileControlPrefs) -> Void,
         onClosed: @escaping (String?) -> Void
@@ -136,7 +151,10 @@ final class SessionViewModel: ObservableObject {
         self.info = session.info
         self.settings = initialSettings
         self.mobilePrefs = mobilePrefs
-        self.inputMode = mobilePrefs.defaultInputMode
+        self.secondScreen = secondScreen
+        self.onSecondScreenChanged = onSecondScreenChanged
+        // A second screen is touched where it is meant.
+        self.inputMode = secondScreen == nil ? mobilePrefs.defaultInputMode : .directTouch
         self.showStats = showStats
         self.streamSize = CGSize(width: max(session.info.width, 16), height: max(session.info.height, 9))
         self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
@@ -154,12 +172,13 @@ final class SessionViewModel: ObservableObject {
         setupObservers()
         wireSession(session)
         session.start()
+        if let secondScreen { session.setInput(secondScreen.input) }
         MobileBridge.bindViewer(viewerId: viewerId, sessionHandle: session.rawHandle)
-        if session.info.fileBrowse || session.info.fileClip {
+        if secondScreen == nil, session.info.fileBrowse || session.info.fileClip {
             ensureFileLinkAsync()
         }
         startStatsTimer()
-        UIApplication.shared.isIdleTimerDisabled = mobilePrefs.keepScreenAwake
+        UIApplication.shared.isIdleTimerDisabled = keepsAwake
     }
 
     deinit {
@@ -289,13 +308,14 @@ final class SessionViewModel: ObservableObject {
 
         wireSession(next)
         next.start()
+        if let secondScreen { next.setInput(secondScreen.input) }
         let vid = viewerId
         // Holds the session until the bind has run: fileQueue may still be busy with a long
         // fetch, and a session freed in the meantime left a dangling handle here.
         fileQueue.async { [next] in
             MobileBridge.bindViewer(viewerId: vid, sessionHandle: next.rawHandle)
         }
-        if next.info.fileBrowse || next.info.fileClip {
+        if secondScreen == nil, next.info.fileBrowse || next.info.fileClip {
             ensureFileLinkAsync()
         }
         if currentViewportPixels.0 > 0, currentViewportPixels.1 > 0 {
@@ -316,6 +336,8 @@ final class SessionViewModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         cleanupStagedSendURLs()
         ScreenOrientation.reset()
+        // Ended here by the person: the computer takes the display away at once.
+        if reason == nil, secondScreen != nil { session.endSecondScreen() }
         _ = detachCurrentSession(comingBack: false)
         onClosed(closeReason)
     }
@@ -378,6 +400,8 @@ final class SessionViewModel: ObservableObject {
             if !chroma444 {
                 showToast("对方已从 4:4:4 降级为 4:2:0", duration: 4.0)
             }
+        case let .secondScreen(next):
+            place = next
         case let .closed(reason):
             let flags = session.closeFlags
             if flags.retryRecommended && !flags.byHostBye {
@@ -396,17 +420,16 @@ final class SessionViewModel: ObservableObject {
         guard !isClosed, !isReconnecting else { return }
         let now = Clock.nowUs()
         guard lastAutoReconnectUs == 0 || now &- lastAutoReconnectUs >= 10_000_000 else {
-            disconnect(reason: "连接已断开：\(reason)")
+            disconnect(reason: reason)
             return
         }
         lastAutoReconnectUs = now
         isReconnecting = true
         showToast("连接中断，正在重连…（\(reason)）", duration: 6.0)
-        let vp: (width: Int, height: Int)? = currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
         reconnectCoordinator.reconnectAuto(
             tries: 3,
-            screen: ViewerSession.localScreen,
-            viewport: vp,
+            screen: secondScreen == nil ? ViewerSession.localScreen : nil,
+            viewport: knownViewport,
             detachCurrent: { [weak self] in self?.detachCurrentSession(comingBack: true) },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] _ in
@@ -417,7 +440,7 @@ final class SessionViewModel: ObservableObject {
             onFatalFailure: { [weak self] errMsg in
                 guard let self else { return }
                 self.isReconnecting = false
-                self.disconnect(reason: "连接已断开：\(reason)\n重连失败：\(errMsg)")
+                self.disconnect(reason: "\(reason)\n重连失败：\(errMsg)")
             }
         )
     }
@@ -447,8 +470,13 @@ final class SessionViewModel: ObservableObject {
 
     // MARK: - Viewport & Stats
 
+    /// The picture's area for the host. A second screen's display has its size already.
+    private var knownViewport: (width: Int, height: Int)? {
+        secondScreen == nil && currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
+    }
+
     func updateViewportPixels(width: Int, height: Int) {
-        guard !isClosed, width >= 64, height >= 64 else { return }
+        guard !isClosed, secondScreen == nil, width >= 64, height >= 64 else { return }
         currentViewportPixels = (width, height)
         let next = (width, height)
         guard next != lastViewport else { return }
@@ -510,11 +538,13 @@ final class SessionViewModel: ObservableObject {
         _ newSettings: UulanConnectionSettings,
         displayId: UInt32? = nil,
         gameModeOverride: Bool? = nil,
+        use: SecondScreenUse? = nil,
         pendingToast: String = "正在应用新设置…",
         doneToast: String? = nil
     ) {
         guard !isClosed, !isReconnecting else { return }
         let prevSettings = settings
+        let prevUse = secondScreen
         let prevGameMode = gameMode
         var effective = newSettings
         if !hevcDecodeSupported() && effective.codec == .hevc {
@@ -537,18 +567,27 @@ final class SessionViewModel: ObservableObject {
             nativeSize: native
         )
         newParams.cursorInVideo = effective.cursorInVideo || targetGameMode
+        if let use = use ?? secondScreen {
+            guard let p = MobileBridge.secondScreenParams(
+                settings: effective, text: use.text, host: session.params.host, port: session.params.port,
+                password: session.params.password, hostOS: info.hostOS,
+                screen: OwnScreen.size(portrait: use.portrait), deviceName: UIDevice.current.name
+            ) else { return }
+            newParams = p
+            secondScreen = use
+        }
         isReconnecting = true
         showToast(pendingToast, duration: 6.0)
-        let vp: (width: Int, height: Int)? = currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
         reconnectCoordinator.reconnect(
             to: newParams,
-            viewport: vp,
+            viewport: knownViewport,
             detachCurrent: { [weak self] in self?.detachCurrentSession(comingBack: true) },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] newInfo in
                 guard let self else { return }
                 self.isReconnecting = false
                 self.onSettingsChanged(effective, self.showStats)
+                if let use = self.secondScreen { self.onSecondScreenChanged(use) }
                 self.showToast(doneToast ?? "已切换到 \(newInfo.width)×\(newInfo.height) @ \(newInfo.fps) fps")
             },
             onRollbackSucceeded: { [weak self] _ in
@@ -556,6 +595,7 @@ final class SessionViewModel: ObservableObject {
                 self.isReconnecting = false
                 self.settings = prevSettings
                 self.gameMode = prevGameMode
+                self.secondScreen = prevUse
                 self.onSettingsChanged(prevSettings, self.showStats)
                 self.showToast("新设置无法生效，已恢复原设置", duration: 4.0)
             },
@@ -564,6 +604,33 @@ final class SessionViewModel: ObservableObject {
                 self?.disconnect(reason: "新设置无法生效且恢复连接失败：\(errMsg)")
             }
         )
+    }
+
+    // MARK: - Second Screen (副屏)
+
+    /// Worked here while input is off: SecondScreenView says so.
+    func handsOff() {
+        handsOffCount &+= 1
+    }
+
+    func setInput(_ on: Bool) {
+        guard var use = secondScreen, use.input != on else { return }
+        use.input = on
+        secondScreen = use
+        session.setInput(on)
+        onSecondScreenChanged(use)
+    }
+
+    /// The host answers with `.secondScreen`, which moves the mark in the panel.
+    func moveSecondScreen(to side: Int) {
+        session.moveSecondScreen(UInt8(clamping: side))
+    }
+
+    func changeSecondScreen(pending: String, done: String, _ change: (inout SecondScreenUse) -> Void) {
+        guard var use = secondScreen else { return }
+        change(&use)
+        guard use != secondScreen else { return }
+        applySettings(settings, use: use, pendingToast: pending, doneToast: done)
     }
 
     func toggleGameMode() {

@@ -15,6 +15,7 @@ mod update;
 mod view;
 
 use gpui_kit::*;
+use uulan_core::second_screen::{Peer, Side};
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,9 +96,8 @@ pub struct PermissionWarning {
 
 /// The platform's host ("允许被控").
 pub trait HostBackend: Send + Sync {
-    /// Starts listening. `on_status` receives the current viewer ("ip · size · display") or None,
-    /// from any thread.
-    fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()>;
+    /// Starts listening. `on_status` receives the current viewer or None, from any thread.
+    fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>) -> anyhow::Result<()>;
     /// Stops listening and ends the current session.
     fn stop(&self);
     /// Ends the current session but keeps listening.
@@ -113,6 +113,13 @@ pub trait HostBackend: Send + Sync {
     /// Whether this build has it.
     fn has_web(&self) -> bool {
         false
+    }
+    /// Moves the second screen this computer has now to that side of its main display.
+    fn move_second_screen(&self, side: Side);
+    /// Whether another device can be this computer's second screen: what is missing, and the
+    /// button that puts it right (`open_permission_settings(index)`), if there is one.
+    fn second_screen_missing(&self) -> Option<(String, Option<usize>)> {
+        None
     }
     /// Permissions the host needs and whether they are granted (empty: none needed).
     fn permissions(&self) -> Vec<Permission> {
@@ -150,7 +157,10 @@ pub struct Launch {
     pub on_ready: Option<Box<dyn FnOnce(MsgSender)>>,
 }
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Monitor, ScreenShare, Sun, Moon, SunMoon]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [Monitor, ScreenShare, Sun, Moon, SunMoon, MonitorSmartphone, TabletSmartphone, Keyboard, MousePointer]
+);
 
 /// The component icons plus the few extra Lucide icons this UI uses.
 pub struct AppAssets;
@@ -221,7 +231,7 @@ mod tests {
     /// An icon that isn't in `AppAssets` is drawn as nothing: a button nobody sees.
     #[test]
     fn every_icon_the_ui_uses_is_embedded() {
-        let names = include_str!("view.rs").split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
+        let names = concat!(include_str!("view.rs"), include_str!("view/screen.rs")).split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
         for name in names {
             let mut path = String::from("icons/");
             for (i, c) in name.chars().enumerate() {

@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uulan_core::files::{self, ClipFiles, Dir};
+use uulan_core::placement::Rect;
 use uulan_core::proto::{self, DisplayInfo, ScrollKind};
+use uulan_core::second_screen::{Desk, Peer, Side};
 use uulan_core::work::Work;
 use uulan_host_core::regions::pace::{Admission, Motion, Pacer, Refine, Refiner};
 use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
@@ -31,7 +33,11 @@ swift! {
     fn ls_computer_name() -> *mut c_char;
     fn ls_request_permissions();
     fn ls_hs_displays() -> *mut c_char;
-    fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16, go_on: bool) -> *mut c_char;
+    fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16, go_on: bool, device_id: *const c_char, device_name: *const c_char) -> *mut c_char;
+    /// 副屏 (SecondScreen.swift).
+    fn ls_hs_desk(id: u64) -> *mut c_char;
+    fn ls_hs_place(id: u64, x: i32, y: i32) -> *mut c_char;
+    fn ls_hs_leave(id: u64);
     fn ls_hs_close(id: u64);
     fn ls_hs_look(id: u64) -> u32;
     fn ls_hs_go_to(id: u64, place: u32) -> *mut c_char;
@@ -210,7 +216,7 @@ impl Host for MacPlatform {
     }
 
     fn caps(&self) -> u32 {
-        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS | proto::CAP_REGIONS_ANY_CODEC | proto::CAP_SUPER_SCREEN
+        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS | proto::CAP_REGIONS_ANY_CODEC | proto::CAP_SUPER_SCREEN | proto::CAP_SECOND_SCREEN
     }
 
     fn name(&self) -> String {
@@ -244,8 +250,10 @@ impl Host for MacPlatform {
         CTXS.lock().unwrap().insert(id, ctx);
         let peer = cstr(&link.peer().map(|p| p.ip().to_string()).unwrap_or_default());
         let (sw, sh, sc) = req.screen.unwrap_or((0, 0, 0));
+        let device = req.second_screen.as_ref().map(|d| (cstr(&d.id), cstr(&d.name)));
+        let (dev_id, dev_name) = device.as_ref().map_or((std::ptr::null(), std::ptr::null()), |(i, n)| (i.as_ptr(), n.as_ptr()));
         let v = json_of(unsafe {
-            ls_hs_open(id, link.token(), link.raw_fd(), peer.as_ptr(), req.display_id, req.req.0, req.req.1, req.fps, sw, sh, sc, kept.is_some())
+            ls_hs_open(id, link.token(), link.raw_fd(), peer.as_ptr(), req.display_id, req.req.0, req.req.1, req.fps, sw, sh, sc, kept.is_some(), dev_id, dev_name)
         });
         if let Some(why) = v["error"].as_str() {
             CTXS.lock().unwrap().remove(&id);
@@ -396,6 +404,27 @@ impl HostSession for MacSession {
             return Err("对方 Mac 的剪贴板里没有文件：先在那台 Mac 的访达里选中文件，按 ⌘C 复制".into());
         }
         Ok(paths)
+    }
+
+    fn desk(&self) -> Option<Desk> {
+        let v = json_of(unsafe { ls_hs_desk(self.id) });
+        let rect = |v: &Value| {
+            let n = |i: usize| v[i].as_i64().unwrap_or(0) as i32;
+            Rect::new(n(0), n(1), n(2), n(3))
+        };
+        v.is_object().then(|| Desk {
+            main: rect(&v["main"]),
+            others: v["others"].as_array().map(|a| a.iter().map(rect).collect()).unwrap_or_default(),
+            screen: rect(&v["screen"]),
+        })
+    }
+
+    fn place(&self, (x, y): (i32, i32)) -> anyhow::Result<()> {
+        swift_error(&json_of(unsafe { ls_hs_place(self.id, x, y) })).map_or(Ok(()), Err)
+    }
+
+    fn leave(&self) {
+        unsafe { ls_hs_leave(self.id) };
     }
 
     /// The app's 断开 and 被控 switch end the session on the main thread, which putting the
@@ -734,7 +763,7 @@ pub unsafe extern "C" fn uulan_hs_plan(id: u64, native_w: u32, native_h: u32, fu
     // An Intel Mac's HEVC encoders are only sure of H.264's 4096×2304 (a 5K iMac has more).
     let large = p.hevc && cfg!(not(target_arch = "x86_64"));
     let base = hc::stream::base_size(native, if full { (0, 0) } else { p.req }, large, false);
-    let size = hc::stream::window_size(native, base, p.viewport, 0);
+    let size = hc::stream::window_size(base, p.viewport, 0);
     let (fps, kbps) = (p.rates)(base, size);
     let o = std::slice::from_raw_parts_mut(out, 6);
     o.copy_from_slice(&[base.0, base.1, size.0, size.1, fps, kbps]);
@@ -1321,13 +1350,16 @@ pub unsafe extern "C" fn uulan_host_notice(token: u32, text: *const c_char) {
 static SERVER: Mutex<Option<Arc<hc::Server>>> = Mutex::new(None);
 static WEB: uulan_web::Switch = uulan_web::Switch::new();
 
-fn status_text(s: &hc::Status) -> String {
-    format!("{} · {}×{} @ {} fps · {}", s.peer, s.size.0, s.size.1, s.fps, s.display)
+fn peer(s: &hc::Status) -> Peer {
+    Peer {
+        text: format!("{} · {}×{} @ {} fps · {}", s.peer, s.size.0, s.size.1, s.fps, s.display),
+        second_screen: s.second_screen.clone(),
+    }
 }
 
 /// Starts the host, or (running already) takes the new password and status callback and turns
 /// it back on.
-pub fn start(port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
+pub fn start(port: u16, password: &str, on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>) -> anyhow::Result<()> {
     let tlog = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/uulan/telemetry.jsonl"));
     start_with(port, password, on_status, true, tlog)
 }
@@ -1336,7 +1368,7 @@ pub fn start(port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + 
 fn start_with(
     port: u16,
     password: &str,
-    on_status: Box<dyn Fn(Option<String>) + Send + Sync>,
+    on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>,
     ask: bool,
     telemetry_log: Option<PathBuf>,
 ) -> anyhow::Result<()> {
@@ -1350,7 +1382,10 @@ fn start_with(
             if ask {
                 unsafe { ls_request_permissions() };
             }
-            let opts = hc::Options { port, password: password.to_string(), max_fps: 144, max_kbps: 400_000, telemetry_log, ..Default::default() };
+            let opts = hc::Options { port, password: password.to_string(), max_fps: 144, max_kbps: 400_000, telemetry_log,
+                second_screens: uulan_core::config::data_dir().map(|d| d.join("second-screens.json")),
+                ..Default::default()
+            };
             let s = hc::Server::start(Arc::new(MacPlatform), opts)?;
             hc::log(format!("name: {}", computer_name()));
             for d in displays() {
@@ -1362,7 +1397,7 @@ fn start_with(
             s
         }
     };
-    server.set_on_status(move |s| on_status(s.as_ref().map(status_text)));
+    server.set_on_status(move |s| on_status(s.as_ref().map(peer)));
     server.set_enabled(true);
     Ok(())
 }
@@ -1386,6 +1421,12 @@ pub fn set_web(on: bool) -> anyhow::Result<Option<u16>> {
 pub fn disconnect() {
     if let Some(s) = SERVER.lock().unwrap().as_ref() {
         s.disconnect();
+    }
+}
+
+pub fn move_second_screen(side: Side) {
+    if let Some(s) = SERVER.lock().unwrap().as_ref() {
+        s.move_second_screen(side);
     }
 }
 

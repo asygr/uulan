@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub struct HeadlessOptions {
     pub dump: Option<String>,
     pub seconds: Option<u64>,
+    /// Tell the host at the end that the second screen is over (else it waits for a reconnect).
+    pub second_screen: bool,
 }
 
 /// Returns Some(reason) if the host went away. `privacy`: what is on at the host.
@@ -113,6 +115,9 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>, priva
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
                 Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),
                 Event::Notice(text) => eprintln!("notice: {text}"),
+                Event::SecondScreen(side) => {
+                    eprintln!("second screen: {}", side.map_or("the host's only display", |s| s.label()));
+                }
                 Event::Chroma(is_444) => {
                     eprintln!("host chroma subsampling: {}", if is_444 { "4:4:4" } else { "4:2:0" })
                 }
@@ -327,7 +332,8 @@ pub fn run(mut client: Client, o: &HeadlessOptions, connect: impl Fn(bool) -> Re
     let again = std::env::var("UULAN_TEST_RECONNECT").unwrap_or_default();
     let mut privacy = Privacy::default();
     for seconds in again.split(',').filter_map(|s| s.trim().parse().ok()) {
-        if let Some(why) = receive(&client, &HeadlessOptions { dump: None, seconds: Some(seconds) }, None, &mut privacy)? {
+        let o = HeadlessOptions { dump: None, seconds: Some(seconds), second_screen: false };
+        if let Some(why) = receive(&client, &o, None, &mut privacy)? {
             eprintln!("{why}");
             return Ok(());
         }
@@ -340,7 +346,11 @@ pub fn run(mut client: Client, o: &HeadlessOptions, connect: impl Fn(bool) -> Re
             client.input.privacy(mode, privacy.screen);
         }
     }
-    if let Some(why) = receive(&client, o, None, &mut privacy)? {
+    let ended = receive(&client, o, None, &mut privacy);
+    if o.second_screen {
+        client.input.end_second_screen();
+    }
+    if let Some(why) = ended? {
         eprintln!("{why}");
     }
     Ok(())
@@ -385,7 +395,8 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     ctl.connected.store(true, Relaxed);
     *ctl.host_os.lock().unwrap() = Some(client.info.host_os);
     ctl.notify();
-    match receive(&client, &HeadlessOptions { dump: None, seconds: None }, Some(&ctl), &mut Privacy::default()) {
+    let o = HeadlessOptions { dump: None, seconds: None, second_screen: req.second_screen.is_some() };
+    match receive(&client, &o, Some(&ctl), &mut Privacy::default()) {
         Ok(Some(why)) => end.error = Some(format!("连接已断开：{why}")),
         Ok(None) => {}
         Err(e) => end.error = Some(format!("{e:#}")),

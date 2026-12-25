@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use uulan_core::files::{Browse, FileLink};
+use uulan_core::net::ScreenDevice;
 use uulan_core::proto::{DisplayInfo, ScrollKind};
+use uulan_core::second_screen::Desk;
 
 pub use crate::screens::{Place, Seen};
 pub use crate::session::{FrameOut, SessionLink};
@@ -25,6 +27,9 @@ pub struct DisplayRequest {
     pub fps: u32,
     /// The viewer's screen: pixels and scale in percent (a virtual display is made that size).
     pub screen: Option<(u16, u16, u16)>,
+    /// 副屏: a virtual display for this device, `screen` big, beside the ones there are, whether or
+    /// not this computer has its own; refused where none can be made.
+    pub second_screen: Option<ScreenDevice>,
 }
 
 /// A session the host can't start: the HelloAck status and why, for the viewer.
@@ -97,7 +102,8 @@ pub trait HostSession: Send + Sync {
     /// The display streamed: id and name.
     fn display(&self) -> (u32, String);
     /// Which displays are there and which one the picture comes from: asked about once a second, so
-    /// it must be cheap. None: this platform doesn't follow them.
+    /// it must be cheap. None: this platform doesn't follow them, or it is a second screen's session,
+    /// whose picture stays on the display made for it.
     fn look(&self) -> Option<Seen> {
         None
     }
@@ -124,6 +130,17 @@ pub trait HostSession: Send + Sync {
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
         None
     }
+    /// A second screen's session: where the displays are now, in desktop coordinates. None: its
+    /// display is the only one.
+    fn desk(&self) -> Option<Desk> {
+        None
+    }
+    /// Moves the second screen's top left corner there; input and pointer follow. Back once it is.
+    fn place(&self, _at: (i32, i32)) -> anyhow::Result<()> {
+        anyhow::bail!("this platform can't move displays")
+    }
+    /// Before `stop`, when no reconnect is to be expected: the virtual display goes right away.
+    fn leave(&self) {}
     /// What is copied here, for T_FILE_PULL.
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
         Err("这台电脑不支持取回复制的文件".into())

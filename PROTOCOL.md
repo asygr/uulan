@@ -17,8 +17,8 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=都行、优先 HEVC：控制端选了「自动」且画面不大时发，被控端编 HEVC 更慢才用 H.264；旧被控端当成 0), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的像素和缩放百分比，100 = 1 倍；Mac 控制端报系统实际渲染的尺寸，缩放成「2304×1296」的 4K 屏是 4608×2592、200%；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务），流就是这块虚拟屏的尺寸，不受请求的 width、height 限制；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) 局部更新（用 codec 选的编码），bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集，bit9 (`CAP_444`) 4:4:4 画布和全色度图集，bit10 (`CAP_H264_TOO`) codec = 1 是「自动」选的，被控端发不了 HEVC 的局部更新时可以改用 H.264 发（答复里的 codec 就是 0；这一位不会出现在答复里，旧被控端忽略），bit11 (`HELLO_RESUME_PRIVACY`) 原地重连，上一个会话里开着的隐私屏 / 熄屏 / 超级屏接着用，见 0x20（和视频流无关，不要局部更新时也可以单独带；不会出现在答复里，旧被控端忽略），bit14 (`CAP_SHARP_POINTER`) 指针图要原样清晰的（网页控制端用：手机上画面比收到的大；可以单独要，不会出现在答复里，旧被控端忽略）；bit5、bit9 都需同时协商 bit3、bit4；bit6..8 没有发布过，不用；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 的局部更新，bit11 `CAP_REGIONS_ANY_CODEC` 不论编码都能发，两位一起带：旧控制端只认 bit10），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。被控端能发这种编码的局部更新（上面两位）时才同意；旧被控端只同意 HEVC，对 H.264 答 0；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4；整幅 4:4:4 只有 HEVC，H.264 的 4:4:4 只能随局部更新），再 str8 设备 ID（见「设备发现」；旧被控端不带） |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=都行、优先 HEVC：控制端选了「自动」且画面不大时发，被控端编 HEVC 更慢才用 H.264；旧被控端当成 0), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的像素和缩放百分比，100 = 1 倍；Mac 控制端报系统实际渲染的尺寸，缩放成「2304×1296」的 4K 屏是 4608×2592、200%；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务），流就是这块虚拟屏的尺寸，不受请求的 width、height 限制；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) 局部更新（用 codec 选的编码），bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集，bit9 (`CAP_444`) 4:4:4 画布和全色度图集，bit10 (`CAP_H264_TOO`) codec = 1 是「自动」选的，被控端发不了 HEVC 的局部更新时可以改用 H.264 发（答复里的 codec 就是 0；这一位不会出现在答复里，旧被控端忽略），bit11 (`HELLO_RESUME_PRIVACY`) 原地重连，上一个会话里开着的隐私屏 / 熄屏 / 超级屏接着用，见 0x20（和视频流无关，不要局部更新时也可以单独带；不会出现在答复里，旧被控端忽略），bit14 (`CAP_SHARP_POINTER`) 指针图要原样清晰的（网页控制端用：手机上画面比收到的大；可以单独要，不会出现在答复里，旧被控端忽略）；bit5、bit9 都需同时协商 bit3、bit4；bit6..8 没有发布过，不用；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略），再可选 u8 会话种类（1 = 副屏）, str8 控制端设备名, str8 控制端设备 ID（见「副屏」；带它时前面三段也要写上；没有 = 远程控制。被控端没有 `CAP_SECOND_SCREEN` 时控制端收到 HelloAck 就断开，不会变成远程控制） |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 的局部更新，bit11 `CAP_REGIONS_ANY_CODEC` 不论编码都能发，两位一起带：旧控制端只认 bit10；bit12 `CAP_SECOND_SCREEN` 能接副屏），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。被控端能发这种编码的局部更新（上面两位）时才同意；旧被控端只同意 HEVC，对 H.264 答 0；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4；整幅 4:4:4 只有 HEVC，H.264 的 4:4:4 只能随局部更新），再 str8 设备 ID（见「设备发现」；旧被控端不带） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上）, u8 flags（bit0=连续滚动：触控板、触摸屏手指拖动、控制端已经平滑过的滚轮，不是一格一格的鼠标滚轮。Mac 被控端给这种滚动打上 Mos 自己的"已平滑"标记，Mos 不再二次平滑放大；滚轮格照常交给 Mos。bit1=手指已离开触控板、靠惯性继续的那一段，和 bit0 一起带。Windows 被控端上指针下面是游戏时，连续滚动攒够一格才发一格、不要惯性：游戏大多按滚轮消息的条数算，每一小步都会当成一整格。旧控制端不带这个字节，按滚轮处理；旧被控端忽略它） |
@@ -37,6 +37,7 @@ u8  type
 | 0x25 PrivacyImage | C→H | 控制端下发给被控端的隐私屏图片（分片发送，每片最多 256 KiB）：`u32 total_len, u32 offset, bytes chunk`。`total_len=0` 表示清除图片、恢复黑屏；支持 PNG / JPEG / BMP / GIF / TIFF（最大 64 MiB）。颜色按 sRGB 算：别的颜色空间（手机照片常是 Display P3）由控制端换算好再发，Windows 被控端不看图片自带的 ICC 配置。被控端仅保存在当前会话内存中，隐私屏已开启时立即热更新画面；旧版被控端忽略 |
 | 0x26 Chroma | H→C | `u8 mode`（0=4:2:0，1=4:4:4）：被控端在会话中途因转换或编码器回退改变色彩采样时通知控制端同步刷新状态并提示用户；旧控制端忽略 |
 | 0x27 SmallPackets | C→H | u8 1=从下一帧起视频改用小包（每片 1176 字节，UDP 载荷不超过 1200 字节，能过 MTU 1280 的线路，帧头 flags bit1 标明），0=恢复 1376 字节。已经发出的帧保持原来的分片，补发照旧。旧被控端忽略 |
+| 0x28 SecondScreen | 双向 | 只在副屏会话里。H→C：u8 副屏在主屏幕的哪边（1 右 2 左 3 上 4 下；0 = 主电脑自己没有显示器），HelloAck 之后和每次移动之后发。C→H：u8 挪到哪边；0 = 使用者结束了副屏，主电脑马上收走这块屏幕，不为重连保留 |
 
 Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠标指针画进画面、不再发 CursorShape，控制端隐藏自己的指针；没授予的旧版被控端照常发 CursorShape，控制端照常画），bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 
@@ -108,6 +109,20 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 - 下载：FILE_FETCH 时被控端先检查每个路径还在、不是整个盘，再排进发送队列；发的批次用途 0、尾部带 req，控制端收到批次头时就知道这个请求已经开始。之后和发送文件一样：进下载文件夹、重名改名、传输条、可取消、收完打开文件夹。批次开始前出错（路径没了、没有权限）回 FILE_REQ_FAILED，控制端提示「无法下载……：原因」。
 - 权限：Windows 被控端以系统服务运行时，列目录和读文件都模拟当前登录的用户（`ImpersonateLoggedOnUser`），看不到那个用户看不到的东西；没有人登录（登录界面）时回 FILE_REQ_FAILED「对方电脑还没有用户登录，不能浏览文件」。Mac 被控端以登录用户身份运行，碰到受隐私保护的文件夹（桌面、文稿、下载、外置卷）时 macOS 可能在被控端弹出授权框；没授权就回 FILE_REQ_FAILED，原因里提示在被控端点「允许」或到「系统设置 › 隐私与安全性」里给 uulan 权限。
 - 兼容：被控端没给 bit5（旧版本）时控制端不发 FILE_DIR，直接提示「对方的 uulan 版本较旧，不能浏览它的文件；请先更新对方，或在对方电脑上复制文件后用「接收对方复制的文件」」。给了 bit5 但这条文件连接上没有浏览能力时回 FILE_REQ_FAILED「对方电脑不支持浏览文件」。控制端等 FILE_DIR_LIST 最多 20 秒。
+
+## 副屏（Hello 会话种类 1）
+
+控制端当被控端（主电脑）的一块扩展屏。主电脑按 Hello 的 `screen` 尾部（像素和缩放，由
+`second_screen::monitor` 按设备的屏幕、文字大小和主电脑的系统算好）建一块虚拟显示器，放在实体显示器旁边，
+会话推的就是它；桌面是扩展，不是镜像，实体显示器照常显示。
+
+- **位置**由主电脑决定：同一台设备（按设备 ID）回到上次的地方，包括使用者在系统设置里拖过的；第一次放在
+  主屏幕右边、垂直居中。选了哪一边就贴着主屏幕的那条边（指针从那里过去），被别的显示器挡住时沿着边让开，
+  那条边露出来的不够才放到这一侧最外面的显示器外侧。结果用 `0x28` 告诉控制端。
+- **输入**：按键、鼠标、滚动照常按远程控制的消息发。要不要发由控制端决定，默认不发。
+- 不带声音、剪贴板、文件；指针画进画面（`F_CURSOR_IN_VIDEO`），隐私屏、熄屏、超级屏的请求不理。
+- **结束**：连接断了，虚拟显示器保留 15 秒等重连；使用者在任何一端结束，马上收走。换方向或文字大小是另一块
+  大小的虚拟显示器：控制端重连，主电脑等旧会话放开旧屏幕后再建新的。
 
 ## UDP 媒体包（PORT+1）
 
@@ -188,7 +203,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | type | 方向 | 头之后的内容 |
 |---|---|---|
 | 0x30 DiscoverRequest | C→H | u16 version（token 填 0） |
-| 0x31 DiscoverReply | H→C（单播回发送方） | u16 version, u16 tcp_port, str8 name, 显示器列表；可选：u8 地址个数 + 每个（4 字节 IPv4, u8 链路 1 有线 2 Wi-Fi）, u8 os, str8 设备 ID |
+| 0x31 DiscoverReply | H→C（单播回发送方） | u16 version, u16 tcp_port, str8 name, 显示器列表；可选：u8 地址个数 + 每个（4 字节 IPv4, u8 链路 1 有线 2 Wi-Fi）, u8 os, str8 设备 ID, u32 caps（同 HelloAck，控制端据此在连接前就知道能不能接副屏；旧被控端不带） |
 
 客户端也会对已知 IP 单播发 DiscoverRequest，在连接前拿到显示器原生尺寸（用于选编码和估算码率）。
 

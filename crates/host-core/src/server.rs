@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uulan_core::proto::*;
+use uulan_core::second_screen::{Shown, Side};
 
 /// How long the privacy screen stays up for a viewer that is coming back.
 const COMING_BACK: Duration = Duration::from_secs(30);
@@ -33,6 +34,8 @@ pub struct Options {
     pub discovery: bool,
     /// Where the JSONL telemetry log goes (None: not written).
     pub telemetry_log: Option<std::path::PathBuf>,
+    /// The file that keeps where each second screen was on this computer's desktop (None: not kept).
+    pub second_screens: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -45,6 +48,7 @@ impl Default for Options {
             pace_max_mbps: crate::adapt::pace::MAX_MBPS,
             discovery: true,
             telemetry_log: None,
+            second_screens: None,
         }
     }
 }
@@ -59,6 +63,8 @@ pub struct Status {
     pub hevc: bool,
     pub display: String,
     pub audio: bool,
+    /// The viewer is this computer's second screen (副屏), not in control of it.
+    pub second_screen: Option<Shown>,
 }
 
 type StatusFn = Box<dyn Fn(Option<Status>) + Send + Sync>;
@@ -182,11 +188,13 @@ impl Server {
 
     /// A session whose password checked out becomes the active one; the old viewer gets Bye. The
     /// old session is over when this returns, and the displays are as they were before it, except
-    /// for the privacy screen that `s` goes on with (`resume`: its viewer had one on).
+    /// for the privacy screen that `s` goes on with (`resume`: its viewer had one on), and the
+    /// display of a second screen that is the same device's again.
     pub(crate) fn take_over(&self, s: &Arc<Session>, resume: bool) -> Option<Left> {
         let before = self.last.lock().unwrap().replace(s.over.clone());
         let old = self.current.lock().unwrap().replace(s.clone());
         if let Some(old) = old {
+            old.makes_way_for(s);
             old.stop("replaced by a new connection", BYE_REPLACED, resume);
         }
         // (It may have been ending already, on another thread.)
@@ -316,9 +324,17 @@ impl Server {
         }
     }
 
+    /// Moves the second screen to that side of the main display (from the host's UI).
+    pub fn move_second_screen(&self, side: Side) {
+        if let Some(s) = self.current() {
+            s.move_second_screen(side);
+        }
+    }
+
     /// Disconnects the current viewer (from the host's UI).
     pub fn disconnect(&self) {
         if let Some(s) = self.current() {
+            s.end_second_screen();
             s.stop("disconnected on the host", BYE_CLOSED_ON_HOST, false);
         }
         self.put_back("disconnected on the host", None);
@@ -345,7 +361,7 @@ impl Drop for Tunnel {
 }
 
 /// The discovery reply: version, TCP port, name, displays; then this computer's IPv4 addresses
-/// with their link kind (1 wired, 2 Wi-Fi), the OS and its device id.
+/// with their link kind (1 wired, 2 Wi-Fi), the OS, its device id and what it can do (CAP_*).
 pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
     let mut w = Writer::with_capacity(256);
     w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(tcp_port).str8(&host.name());
@@ -355,7 +371,7 @@ pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
     for (ip, kind) in links {
         w.bytes(&ip.octets()).u8(kind);
     }
-    w.u8(host.os()).str8(uulan_core::device::id());
+    w.u8(host.os()).str8(uulan_core::device::id()).u32(host.caps());
     w.0
 }
 

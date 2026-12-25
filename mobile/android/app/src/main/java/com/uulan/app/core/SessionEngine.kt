@@ -15,10 +15,13 @@ import android.net.wifi.WifiManager
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.Display
 import com.uulan.app.input.DisplaySwitcher
+import android.view.Surface
 import com.uulan.app.input.Keys
 import com.uulan.app.input.PictureRequest
 import com.uulan.app.media.AudioPlayer
@@ -33,6 +36,9 @@ import com.uulan.app.model.MobilePrefsStore
 import com.uulan.app.model.RemoteCombo
 import com.uulan.app.model.RemoteDirListing
 import com.uulan.app.model.SavedHost
+import com.uulan.app.model.SecondScreenLabels
+import com.uulan.app.model.SecondScreenState
+import com.uulan.app.model.SecondScreenWords
 import com.uulan.app.model.SessionInfo
 import com.uulan.app.model.StatsSnapshot
 import com.uulan.app.model.StreamSettings
@@ -90,6 +96,8 @@ data class ActiveSessionState(
     val notice: String? = null,
     val streamWidth: Int = info.width,
     val streamHeight: Int = info.height,
+    /** This phone is the computer's second screen (副屏) instead of controlling it. */
+    val secondScreen: SecondScreenState? = null,
 )
 
 data class MainUiState(
@@ -400,6 +408,7 @@ class SessionEngine private constructor(context: Context) {
         nativeWidth: Int = 0,
         nativeHeight: Int = 0,
         presetSettings: StreamSettings? = null,
+        secondScreen: SecondScreenState? = null,
     ) {
         val parsed = AddressParser.parseHostPort(rawAddr) ?: run {
             _state.update { it.copy(connectError = "地址格式无效，请使用 IP 或 IP:端口") }
@@ -433,6 +442,7 @@ class SessionEngine private constructor(context: Context) {
             nativeWidth = resolvedNative.first,
             nativeHeight = resolvedNative.second,
             settings = baseSettings,
+            secondScreen = secondScreen,
         )
     }
 
@@ -446,6 +456,7 @@ class SessionEngine private constructor(context: Context) {
         nativeWidth: Int,
         nativeHeight: Int,
         settings: StreamSettings,
+        secondScreen: SecondScreenState?,
     ) {
         if (_state.value.connecting) return
         val epoch = ++connectEpoch
@@ -466,6 +477,7 @@ class SessionEngine private constructor(context: Context) {
                 hevcAvailable = hevcAvail,
                 viewportW = viewportWidth,
                 viewportH = viewportHeight,
+                secondScreen = secondScreen,
             )
             opened.fold(
                 onSuccess = { (handle, info) ->
@@ -481,11 +493,12 @@ class SessionEngine private constructor(context: Context) {
                         port = port,
                         name = info.hostName.ifBlank { hostNameHint.ifBlank { host } },
                         password = if (rememberPassword) password else "",
-                        displayId = info.displayId,
+                        displayId = if (secondScreen != null) displayId else info.displayId,
                         os = info.hostOs,
                     )
                     val newConfig = _state.value.config.copy(settings = settings, hosts = updatedHosts)
                     saveConfig(newConfig)
+                    updateMobilePrefs { it.used("$host:$port", secondScreen) }
 
                     installSession(
                         handle = handle,
@@ -497,6 +510,7 @@ class SessionEngine private constructor(context: Context) {
                         nativeHeight = nativeHeight,
                         settings = settings,
                         combos = combos,
+                        secondScreen = secondScreen,
                     )
                     _state.update { it.copy(connecting = false, connectError = null) }
                     syncLocalClipboardIfChanged()
@@ -527,9 +541,25 @@ class SessionEngine private constructor(context: Context) {
         viewportH: Int,
         cursorInVideoOverride: Boolean? = null,
         resume: String? = null,
+        secondScreen: SecondScreenState? = null,
     ): Result<Pair<Long, SessionInfo>> = runCatching {
         val hevc444Avail = hevc444Supported()
         val effectiveSettings = sanitizeSettings(settings, hevc444Avail, hevcAvailable)
+        if (secondScreen != null) {
+            val (w, h, scale) = ownScreen(secondScreen.portrait)
+            val params = UulanNative.secondScreenParams(
+                effectiveSettings.toJson().toString(),
+                password,
+                hostOsOf(host, port),
+                w,
+                h,
+                scale,
+                deviceName(),
+                hevcAvailable,
+            )
+            // (Ctrl and Command: see below.)
+            return@runCatching open(JSONObject(params).put("host", host).put("port", port).put("swap_ctrl_cmd", false))
+        }
         val effectiveCursorInVideo = cursorInVideoOverride ?: effectiveSettings.cursorInVideo
         val baseParamsJson = UulanNative.buildParams(
             effectiveSettings.toJson().toString(),
@@ -573,14 +603,54 @@ class SessionEngine private constructor(context: Context) {
             }
             resume?.let { put("resume", it) }
         }
-        val handle = UulanNative.netConnect(merged.toString())
+        open(merged)
+    }
+
+    private fun open(params: JSONObject): Pair<Long, SessionInfo> {
+        val handle = UulanNative.netConnect(params.toString())
         val infoRaw = UulanNative.netInfo(handle)
         val info = SessionInfo.fromJson(infoRaw) ?: run {
             UulanNative.netClose(handle)
             UulanNative.netFree(handle)
             error("无法解析会话握手信息")
         }
-        handle to info
+        return handle to info
+    }
+
+    /** UulanNative.OS_*: a second screen's monitor is made for the system that draws on it. */
+    private fun hostOsOf(host: String, port: Int): Int {
+        val s = _state.value
+        s.discovered.firstOrNull { it.addr == host && it.port == port }?.let { return it.os }
+        s.config.hosts.firstOrNull { it.addr == host && it.port == port }?.os?.let { return it }
+        // Typed in and never connected to: ask it.
+        val ask = JSONArray().put(JSONObject().put("addr", host).put("port", port))
+        return runCatching { DiscoveredHost.listFromJson(UulanNative.discover(0, ask.toString(), 700)) }.getOrDefault(emptyList())
+            .firstOrNull { it.addr == host && it.port == port }?.os ?: UulanNative.OS_MAC
+    }
+
+    /** What the computer calls this phone's monitor. */
+    private fun deviceName(): String =
+        runCatching { Settings.Global.getString(appContext.contentResolver, Settings.Global.DEVICE_NAME) }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: Build.MODEL
+
+    /**
+     * The part of this phone's screen a second screen fills, held that way: physical pixels less the
+     * camera's strip (a desktop has its menus in the corners), and the density in percent.
+     */
+    @Suppress("DEPRECATION")
+    private fun ownScreen(portrait: Boolean): Triple<Int, Int, Int> {
+        val (long, short, scale) = localScreen() ?: Triple(1920, 1080, 200)
+        val display = (appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)
+        val cut = if (Build.VERSION.SDK_INT >= 29) display?.cutout else null
+        var (atEnds, atSides) = 0 to 0
+        if (cut != null) {
+            val (vertical, horizontal) = (cut.safeInsetTop + cut.safeInsetBottom) to (cut.safeInsetLeft + cut.safeInsetRight)
+            val upright = display!!.rotation.let { it == Surface.ROTATION_0 || it == Surface.ROTATION_180 } ==
+                display.mode.let { it.physicalHeight >= it.physicalWidth }
+            if (upright) { atEnds = vertical; atSides = horizontal } else { atEnds = horizontal; atSides = vertical }
+        }
+        val (l, s) = (long - atEnds) to (short - atSides)
+        return if (portrait) Triple(s, l, scale) else Triple(l, s, scale)
     }
 
     /**
@@ -608,6 +678,7 @@ class SessionEngine private constructor(context: Context) {
         settings: StreamSettings,
         combos: List<RemoteCombo>,
         gameMode: Boolean = false,
+        secondScreen: SecondScreenState? = null,
     ) {
         val viewOnly = _state.value.session?.viewOnly == true
         teardownMediaAndNet()
@@ -664,8 +735,7 @@ class SessionEngine private constructor(context: Context) {
                 // Handled by EV_CLOSED or explicit close.
             }
         }
-        UulanNative.netStart(handle, callback)
-
+        if (secondScreen != null) UulanNative.netSetInput(handle, settings.secondScreenInput)
         _state.update {
             it.copy(
                 session = ActiveSessionState(
@@ -685,12 +755,15 @@ class SessionEngine private constructor(context: Context) {
                         codecLabel = info.codecLabel,
                         fps = info.fps,
                     ),
+                    secondScreen = secondScreen,
                 ),
             )
         }
+        // After the state is there: the first events say what goes into it.
+        UulanNative.netStart(handle, callback)
 
         mainHandler.post {
-            SessionService.start(appContext, info.hostName.ifBlank { host })
+            SessionService.start(appContext, info.hostName.ifBlank { host }, secondScreen != null)
             wifiLatency.hold(true)
         }
         startStatsPolling(handle)
@@ -856,6 +929,14 @@ class SessionEngine private constructor(context: Context) {
                 }
             }
 
+            UulanNative.EV_SECOND_SCREEN -> {
+                val words = SecondScreenWords.fromJson(data?.toString(Charsets.UTF_8).orEmpty()) ?: return
+                _state.update { s ->
+                    val sess = s.session ?: return@update s
+                    s.copy(session = sess.copy(secondScreen = sess.secondScreen?.copy(side = a, words = words)))
+                }
+            }
+
             UulanNative.EV_CLOSED -> {
                 if (intentionalClose || closingEpoch != epoch) return
                 val reason = data?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() } ?: "连接已断开"
@@ -911,6 +992,7 @@ class SessionEngine private constructor(context: Context) {
                     viewportH = viewportHeight,
                     cursorInVideoOverride = current.settings.cursorInVideo || current.gameMode,
                     resume = resume,
+                    secondScreen = current.secondScreen,
                 )
                 val pair = res.getOrNull()
                 if (pair != null) {
@@ -932,6 +1014,7 @@ class SessionEngine private constructor(context: Context) {
                         settings = current.settings,
                         combos = combos,
                         gameMode = current.gameMode,
+                        secondScreen = current.secondScreen,
                     )
                     showNotice("已重新连接")
                     return@launch
@@ -964,6 +1047,7 @@ class SessionEngine private constructor(context: Context) {
         newSettings: StreamSettings? = null,
         newDisplayId: Int? = null,
         newGameMode: Boolean? = null,
+        newPortrait: Boolean? = null,
         pendingNotice: String = "正在应用新设置…",
         doneNotice: String = "已应用新设置",
     ) {
@@ -975,6 +1059,7 @@ class SessionEngine private constructor(context: Context) {
         val targetSettings = sanitizeSettings(newSettings ?: prevSettings)
         val targetDisplayId = newDisplayId ?: prevDisplayId
         val targetGameMode = newGameMode ?: prevGameMode
+        val targetScreen = current.secondScreen?.let { it.copy(portrait = newPortrait ?: it.portrait) }
         val rcEpoch = ++reconnectEpoch
 
         _state.update { s ->
@@ -1000,6 +1085,7 @@ class SessionEngine private constructor(context: Context) {
                 viewportH = viewportHeight,
                 cursorInVideoOverride = targetSettings.cursorInVideo || targetGameMode,
                 resume = resume,
+                secondScreen = targetScreen,
             )
             res.fold(
                 onSuccess = { (newHandle, newInfo) ->
@@ -1015,7 +1101,7 @@ class SessionEngine private constructor(context: Context) {
                         port = current.port,
                         name = newInfo.hostName,
                         password = savedPasswordFor(current.host, current.port),
-                        displayId = newInfo.displayId,
+                        displayId = if (targetScreen != null) savedDisplayFor(current.host, current.port) else newInfo.displayId,
                         os = newInfo.hostOs,
                     )
                     saveConfig(_state.value.config.copy(settings = targetSettings, hosts = updatedHosts))
@@ -1030,7 +1116,9 @@ class SessionEngine private constructor(context: Context) {
                         settings = targetSettings,
                         combos = combos,
                         gameMode = targetGameMode,
+                        secondScreen = targetScreen,
                     )
+                    if (targetScreen != null) updateMobilePrefs { it.used("${current.host}:${current.port}", targetScreen) }
                     showNotice(doneNotice)
                 },
                 onFailure = {
@@ -1049,6 +1137,7 @@ class SessionEngine private constructor(context: Context) {
                         viewportH = viewportHeight,
                         cursorInVideoOverride = prevSettings.cursorInVideo || prevGameMode,
                         resume = resume,
+                        secondScreen = current.secondScreen,
                     )
                     rollback.fold(
                         onSuccess = { (rbHandle, rbInfo) ->
@@ -1069,6 +1158,7 @@ class SessionEngine private constructor(context: Context) {
                                 settings = prevSettings,
                                 combos = combos,
                                 gameMode = prevGameMode,
+                                secondScreen = current.secondScreen,
                             )
                             showNotice("新设置无法生效，已恢复原设置")
                         },
@@ -1103,6 +1193,10 @@ class SessionEngine private constructor(context: Context) {
         pendingAutoReconnectReason = null
         lastAutoReconnectAtMs = 0L
         intentionalClose = true
+        // Ended here, not broken off: the computer needn't keep the display for a reconnect.
+        if (errorReason == null && _state.value.session?.secondScreen != null) {
+            handleRef.get().takeIf { it != 0L }?.let { UulanNative.netEndSecondScreen(it) }
+        }
         teardownMediaAndNet()
         viewZoom = 1f
         requestPictureSize(null)
@@ -1190,6 +1284,8 @@ class SessionEngine private constructor(context: Context) {
     }
 
     private fun requestPictureSize(info: SessionInfo?) {
+        // A second screen streams its whole monitor, whatever way the phone is being turned.
+        if (_state.value.session?.secondScreen != null) return
         val (w, h) = viewSize
         val display = info?.displays?.find { it.id == info.displayId }
         val mime = if (info?.hevc == true) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -1201,6 +1297,28 @@ class SessionEngine private constructor(context: Context) {
         viewportHeight = ph
         val handle = handleRef.get()
         if (handle != 0L) UulanNative.netViewport(handle, pw, ph)
+    }
+
+    // ---- 副屏: this phone is the computer's second screen ----
+
+    val secondScreenLabels: SecondScreenLabels by lazy { SecondScreenLabels.fromJson(UulanNative.secondScreenLabels()) }
+
+    /** Whether touches, a mouse and a keyboard here work the computer (remembered). */
+    fun setScreenInput(on: Boolean) {
+        val sess = _state.value.session ?: return
+        val h = handleRef.get()
+        if (h == 0L || sess.secondScreen == null) return
+        UulanNative.netSetInput(h, on)
+        updateSettings { it.copy(secondScreenInput = on) }
+        _state.update { s ->
+            val cur = s.session ?: return@update s
+            s.copy(session = cur.copy(settings = cur.settings.copy(secondScreenInput = on)))
+        }
+    }
+
+    fun moveSecondScreen(side: Int) {
+        val h = handleRef.get()
+        if (h != 0L) UulanNative.netMoveSecondScreen(h, side)
     }
 
     // ---- Input helpers ----
@@ -1677,6 +1795,9 @@ class SessionEngine private constructor(context: Context) {
         val parsed = if (!raw.isNullOrBlank()) RemoteCombo.listFromJson(raw) else emptyList()
         return parsed.ifEmpty { RemoteCombo.fallbackForHostOs(hostOs) }
     }
+
+    private fun savedDisplayFor(addr: String, port: Int): Int =
+        _state.value.config.hosts.firstOrNull { it.addr == addr && it.port == port }?.displayId ?: 0
 
     private fun updateSavedHosts(
         existing: List<SavedHost>,

@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use uulan_core::second_screen::{Peer, Side};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0};
 use windows::Win32::Security::{
@@ -899,7 +900,7 @@ pub fn run_system_host() -> Result<()> {
             }
         }
     };
-    let peer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let peer: Arc<Mutex<Option<Peer>>> = Arc::new(Mutex::new(None));
     {
         let peer = peer.clone();
         server.set_on_status(Box::new(move |p| *peer.lock().unwrap() = p));
@@ -964,12 +965,20 @@ pub fn run_system_host() -> Result<()> {
             let cmd = dir.join("service-cmd");
             if let Ok(s) = std::fs::read_to_string(&cmd) {
                 let _ = std::fs::remove_file(&cmd);
-                if s.trim() == "disconnect" {
-                    server.disconnect();
+                match s.trim().split_once(' ') {
+                    None if s.trim() == "disconnect" => server.disconnect(),
+                    Some(("second-screen", side)) => {
+                        if let Some(side) = side.parse().ok().and_then(Side::from_code) {
+                            server.move_second_screen(side);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            let now = peer.lock().unwrap().clone();
             let st = serde_json::json!({
-                "peer": *peer.lock().unwrap(),
+                "peer": now.as_ref().map(|p| &p.text),
+                "second_screen": now.as_ref().and_then(|p| p.second_screen.as_ref()),
                 "enabled": effective(&cfg),
                 "pid": std::process::id(),
                 "time": crate::config::unix_now(),
@@ -983,10 +992,18 @@ pub fn run_system_host() -> Result<()> {
 }
 
 /// The app's side of service-status.json: the current viewer, if the system host is alive.
-pub fn read_status(dir: &Path) -> Option<Option<String>> {
+pub fn read_status(dir: &Path) -> Option<Option<Peer>> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("service-status.json")).ok()?).ok()?;
     let fresh = v["time"].as_u64().is_some_and(|t| crate::config::unix_now().saturating_sub(t) <= 5);
-    fresh.then(|| v["peer"].as_str().map(str::to_string))
+    fresh.then(|| {
+        let text = v["peer"].as_str()?.to_string();
+        Some(Peer { text, second_screen: serde_json::from_value(v["second_screen"].clone()).ok().flatten() })
+    })
+}
+
+/// The app asks the system host to move the second screen it serves.
+pub fn request_second_screen(dir: &Path, side: Side) {
+    let _ = std::fs::write(dir.join("service-cmd"), format!("second-screen {}", side.code()));
 }
 
 /// The app asks the system host to end the current session.

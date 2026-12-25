@@ -377,6 +377,7 @@ unsafe extern "system" fn veh_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         3 => "(kb_hook)",
         4 => "(video_proc)",
         5 => "(edge_proc)",
+        6 => "(card_proc)",
         _ => "(none)",
     });
     out.push_str(" in_cb=");
@@ -672,6 +673,8 @@ pub const WM_APP_STREAM_SIZE: u32 = WM_APP + 12;
 pub const WM_APP_CLIP_IMAGE: u32 = WM_APP + 13;
 /// Windows has stopped taking the video window's pictures: `Ui::free_video`.
 pub const WM_APP_VIDEO_STUCK: u32 = WM_APP + 14;
+/// A key was pressed in a second screen that doesn't take this PC's: `Ui::hands_off`.
+pub const WM_APP_HANDS_OFF: u32 = WM_APP + 15;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {

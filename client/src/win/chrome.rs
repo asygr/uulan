@@ -195,6 +195,9 @@ fn menu_glyph(i: Icon) -> u16 {
         Icon::ExitFullscreen => 0xE73F, // BackToWindow
         Icon::Minimize => 0xE921,       // ChromeMinimize
         Icon::Disconnect => 0xE7E8,     // PowerButton
+        Icon::Place => 0xE7C2,          // Move
+        Icon::Input => 0xE962,          // Mouse
+        Icon::TextSize => 0xE8E9,       // FontSize
     }
 }
 
@@ -440,6 +443,7 @@ impl Ui {
                         Tool::Audio => if t.active { menu_glyph(Icon::Audio) } else { 0xE74F }, // Mute
                         Tool::Fullscreen => menu_glyph(if t.active { Icon::ExitFullscreen } else { Icon::Fullscreen }),
                         Tool::Center => GLYPH_CENTER,
+                        Tool::Place => menu_glyph(Icon::Place),
                     };
                     // Something of this category is on; 声音 and 全屏 say it with their icon.
                     let active = t.active && t.tool.menu().is_some();

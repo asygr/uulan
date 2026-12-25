@@ -10,7 +10,7 @@ use super::displays::{self, Display, Target};
 use super::encoder::{EncStats, Encoded, Encoder, Output};
 use super::input::Injector;
 use super::vdisplay::{Hold, Spec};
-use super::{log, reason};
+use super::{log, reason, second_screen};
 use crate::files::{Browse, ClipFiles};
 use crate::net::now_us;
 use crate::proto::*;
@@ -37,7 +37,7 @@ impl Host for WinHost {
     }
 
     fn caps(&self) -> u32 {
-        legacy_caps(OS_WINDOWS)
+        legacy_caps(OS_WINDOWS) | if second_screen::possible() { CAP_SECOND_SCREEN } else { 0 }
     }
 
     fn name(&self) -> String {
@@ -65,6 +65,7 @@ impl Host for WinHost {
         let WinKept { dark, overlay, .. } = kept.and_then(|k| k.downcast().ok()).map_or_else(WinKept::default, |k| *k);
         let start = match dark.and_then(|d| d.go_on(want, req.display_id)) {
             Some(s) => s,
+            None if req.second_screen.is_some() => Start::second_screen(want, req)?,
             None => Start::new(want, req.display_id)?,
         };
         let l = link.clone();
@@ -86,6 +87,8 @@ impl Host for WinHost {
             kept: Mutex::new((start.dark, overlay)),
             awake: Mutex::new(awake),
             pointer: Mutex::new(Some(super::mouse::Pointer::hold())),
+            second_screen: req.second_screen.is_some(),
+            leaving: AtomicBool::new(false),
         }))
     }
 }
@@ -103,6 +106,18 @@ struct Start {
 }
 
 impl Start {
+    /// 副屏: one more monitor, for that device; nothing else will do.
+    fn second_screen(want: Spec, req: &DisplayRequest) -> Result<Start, Refusal> {
+        let id = req.second_screen.as_ref().map_or("", |d| &d.id);
+        match second_screen::open(want, super::vdisplay::DeviceScreen::new(req.screen, id)) {
+            Ok((hold, on)) => Ok(Start { all: displays::all(), home: Some(on.clone()), on, stand_in: Some(hold), dark: None }),
+            Err(e) => {
+                log(format!("second screen: no virtual monitor: {e:#}"));
+                Err(Refusal { status: 3, why: format!("对方电脑没能给副屏建出虚拟显示器：{e:#}") })
+            }
+        }
+    }
+
     /// The monitor the viewer asked for, or a virtual one if there is none.
     fn new(want: Spec, asked: u32) -> Result<Start, Refusal> {
         let a_real_one = |all: &[Display]| all.iter().any(|d| !d.virt && !d.gone);
@@ -405,6 +420,9 @@ struct WinSession {
     awake: Mutex<Option<super::power::Awake>>,
     /// Keeps a PC without a mouse showing its pointer, let go when it stops.
     pointer: Mutex<Option<super::mouse::Pointer>>,
+    second_screen: bool,
+    /// 副屏, ended by a person: its monitor needn't wait for a reconnect.
+    leaving: AtomicBool,
 }
 
 impl HostSession for WinSession {
@@ -418,6 +436,12 @@ impl HostSession for WinSession {
     }
 
     fn look(&self) -> Option<Seen> {
+        if self.second_screen {
+            // Its picture never goes anywhere else; the person may have dragged it in Windows' settings.
+            super::desktop::follow();
+            self.stream.place();
+            return None;
+        }
         self.stream.look()
     }
 
@@ -501,6 +525,22 @@ impl HostSession for WinSession {
         Some(Box::new(WinPrivacy { overlay, dark, stream: self.stream.clone() }))
     }
 
+    fn desk(&self) -> Option<uulan_core::second_screen::Desk> {
+        second_screen::desk(self.stream.on.lock().unwrap().target)
+    }
+
+    fn place(&self, at: (i32, i32)) -> Result<()> {
+        let on = self.stream.on.lock().unwrap().clone();
+        // Another program's monitor goes back to where that has it.
+        second_screen::place(on.target, at, super::vdisplay::is_ours(&on.adapter_id))?;
+        self.stream.place();
+        Ok(())
+    }
+
+    fn leave(&self) {
+        self.leaving.store(true, Relaxed);
+    }
+
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
         super::copied_files()
     }
@@ -510,7 +550,11 @@ impl HostSession for WinSession {
             v.stop.store(true, Relaxed);
         }
         drop(self.stream.plugged.lock().unwrap().take());
-        drop(self.stream.stand_in.lock().unwrap().take());
+        let hold = self.stream.stand_in.lock().unwrap().take();
+        match hold {
+            Some(h) if self.leaving.load(Relaxed) => h.release_now(),
+            h => drop(h),
+        }
         drop(self.awake.lock().unwrap().take());
         drop(self.pointer.lock().unwrap().take());
     }
@@ -870,7 +914,7 @@ impl Setup<'_> {
         }
         loop {
             let base = base_size(cap.native, req, hevc, software);
-            let size = window_size(cap.native, base, viewport, 0);
+            let size = window_size(base, viewport, 0);
             let (fps, kbps) = match rate {
                 Some((fps, kbps)) => (fps, effective_kbps(kbps, base, size)),
                 None => (self.spec.rates)(base, size),

@@ -4,8 +4,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use uulan_core::net::{self, Event, Params};
+use uulan_core::net::{self, Event, Params, ScreenDevice};
+use uulan_core::placement::Rect;
 use uulan_core::proto::*;
+use uulan_core::second_screen::{self, Side};
 use uulan_host_core::stream::{base_size, window_size};
 use uulan_host_core::*;
 
@@ -24,6 +26,16 @@ struct Seen {
     hotkey: Option<Hotkey>,
     texts: Vec<String>,
     stopped: bool,
+    /// What each session asked to open, and the second screens' places and ends.
+    opened: Vec<DisplayRequest>,
+    at: Option<(i32, i32)>,
+    left: u32,
+    /// How long a session takes to let go of its display, and that one is at it.
+    lets_go_in: Duration,
+    letting_go: bool,
+    /// Sessions that hold a display, and how many did when another was opened.
+    held: u32,
+    held_before: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -59,8 +71,14 @@ impl Host for FakeHost {
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![DisplayInfo { id: 1, width: NATIVE.0 as u16, height: NATIVE.1 as u16, main: true, name: "Fake".into() }]
     }
-    fn open(&self, _req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
-        self.seen.lock().unwrap().privacy.push("open");
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
+        let mut s = self.seen.lock().unwrap();
+        s.privacy.push("open");
+        s.opened.push(req.clone());
+        let held = s.held;
+        s.held_before.push(held);
+        s.held += 1;
+        drop(s);
         let kept = Mutex::new(kept.map(|k| k.downcast::<FakeKept>().unwrap()));
         Ok(Box::new(FakeSession { seen: self.seen.clone(), link, desk: self.desk.clone(), video: Mutex::new(None), kept, move_takes: self.move_takes }))
     }
@@ -84,7 +102,7 @@ impl HostSession for FakeSession {
     }
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>> {
         let base = base_size(NATIVE, spec.req, spec.hevc, false);
-        let size = window_size(NATIVE, base, spec.viewport, 0);
+        let size = window_size(base, spec.viewport, 0);
         let (fps, _) = (spec.rates)(base, size);
         let v = Arc::new(FakeVideo {
             info: Mutex::new(VideoInfo {
@@ -144,8 +162,27 @@ impl HostSession for FakeSession {
         self.link.video_switched(info, v.next_id.load(Relaxed), false);
         Ok(())
     }
+    fn desk(&self) -> Option<second_screen::Desk> {
+        let (x, y) = self.seen.lock().unwrap().at.unwrap_or((5000, 0));
+        Some(second_screen::Desk { main: Rect::new(0, 0, 1920, 1080), others: vec![], screen: Rect::new(x, y, x + 1280, y + 720) })
+    }
+    fn place(&self, at: (i32, i32)) -> anyhow::Result<()> {
+        self.seen.lock().unwrap().at = Some(at);
+        Ok(())
+    }
+    fn leave(&self) {
+        self.seen.lock().unwrap().left += 1;
+    }
     fn stop(&self) {
-        self.seen.lock().unwrap().stopped = true;
+        let time = {
+            let mut s = self.seen.lock().unwrap();
+            s.letting_go = true;
+            s.lets_go_in
+        };
+        std::thread::sleep(time);
+        let mut s = self.seen.lock().unwrap();
+        s.stopped = true;
+        s.held -= 1;
     }
 }
 
@@ -277,8 +314,9 @@ fn params(password: &str) -> Params {
         viewport: None,
         screen: None,
         regions: false,
-        sharp_pointer: false,
-        resume_privacy: false,
+            sharp_pointer: false,
+            resume_privacy: false,
+            second_screen: None,
     }
 }
 
@@ -545,4 +583,132 @@ fn region_updates_and_full_chroma_are_agreed_on_together() {
             assert_eq!(i.host_id, uulan_core::device::id());
         }
     }
+}
+
+fn side_told(client: &net::Client) -> Option<Side> {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        if let Ok(Event::SecondScreen(side)) = client.events.recv_timeout(Duration::from_millis(100)) {
+            return side;
+        }
+    }
+    panic!("the host didn't say where the second screen is");
+}
+
+#[test]
+fn a_second_screen_over_loopback() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let host = Arc::new(FakeHost { seen: seen.clone(), caps: CAP_SECOND_SCREEN, ..Default::default() });
+    let dir = std::env::temp_dir().join(format!("uulan-second-screen-{}", std::process::id()));
+    let opts = Options {
+        port: 0,
+        password: "pw".into(),
+        discovery: false,
+        second_screens: Some(dir.join("second-screens.json")),
+        ..Default::default()
+    };
+    let server = Server::start(host, opts).unwrap();
+    let statuses = Arc::new(Mutex::new(Vec::<Option<Status>>::new()));
+    {
+        let st = statuses.clone();
+        server.set_on_status(move |s| st.lock().unwrap().push(s));
+    }
+    let shown = || statuses.lock().unwrap().iter().flatten().last().and_then(|s| s.second_screen.clone());
+    let screen = |id: &str| Params {
+        clipboard: false,
+        screen: Some((1280, 720, 100)),
+        second_screen: Some(ScreenDevice { name: "iPad".into(), id: id.into() }),
+        ..params("pw")
+    };
+
+    let client = net::connect("127.0.0.1", server.port(), &screen("ipad")).unwrap();
+    assert_eq!(seen.lock().unwrap().opened[0].second_screen, Some(ScreenDevice { name: "iPad".into(), id: "ipad".into() }));
+    assert_eq!(client.info.displays.len(), 1);
+    client.signal_video_ready();
+    // A new device's goes to the right, level with the main display's middle.
+    assert_eq!(side_told(&client), Some(Side::Right));
+    assert_eq!(seen.lock().unwrap().at, Some((1920, 180)));
+    let s = shown().expect("the computer's own UI knows it has a second screen");
+    assert_eq!((s.name.as_str(), s.side, s.width), ("iPad", Some(Side::Right), NATIVE.0));
+
+    // Nothing done here reaches the computer until the person turns that on.
+    assert!(!client.input.input_on());
+    client.input.key(0x1E, true);
+    client.input.mouse_move(1, 1);
+    client.input.set_input_on(true);
+    client.input.key(0x30, true);
+    client.input.mouse_move(7, 8);
+    wait_for("input", || !seen.lock().unwrap().keys.is_empty() && !seen.lock().unwrap().moves.is_empty());
+    assert_eq!(seen.lock().unwrap().keys, [(0x30, true)]);
+    assert_eq!(seen.lock().unwrap().moves, [(7, 8)]);
+
+    // Moved from here, and from the computer.
+    client.input.move_second_screen(Side::Left);
+    assert_eq!(side_told(&client), Some(Side::Left));
+    assert_eq!(seen.lock().unwrap().at, Some((-1280, 180)));
+    server.move_second_screen(Side::Above);
+    assert_eq!(side_told(&client), Some(Side::Above));
+    wait_for("status", || shown().is_some_and(|s| s.side == Some(Side::Above)));
+    // Its real displays are none of a second screen's business.
+    client.input.privacy(PRIVACY_MODE_COVER, None);
+
+    // The connection drops: the display is kept for it, and it is where it was.
+    seen.lock().unwrap().at = Some((-1280, 300));
+    drop(client);
+    wait_for("the end", || seen.lock().unwrap().stopped);
+    {
+        let mut s = seen.lock().unwrap();
+        assert_eq!((s.left, &s.privacy[..]), (0, &["open"][..]));
+        s.at = None;
+    }
+    let client = net::connect("127.0.0.1", server.port(), &screen("ipad")).unwrap();
+    assert_eq!(side_told(&client), Some(Side::Left), "where the person dragged it");
+    assert_eq!(seen.lock().unwrap().at, Some((-1280, 300)));
+
+    // Another device takes over: a display of its own.
+    seen.lock().unwrap().at = None;
+    let other = net::connect("127.0.0.1", server.port(), &screen("phone")).unwrap();
+    assert_eq!(seen.lock().unwrap().left, 1);
+    assert_eq!(side_told(&other), Some(Side::Right));
+    // Ended at the device: nothing to keep.
+    seen.lock().unwrap().stopped = false;
+    other.input.end_second_screen();
+    wait_for("the end", || seen.lock().unwrap().stopped);
+    assert_eq!(seen.lock().unwrap().left, 2);
+    // Ended at the computer.
+    let last = net::connect("127.0.0.1", server.port(), &screen("phone")).unwrap();
+    assert_eq!(side_told(&last), Some(Side::Right));
+    server.disconnect();
+    assert_eq!(seen.lock().unwrap().left, 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Turned upright, a device comes back at once and wants a display of another shape, while the
+/// session it left is still letting go of the old one.
+#[test]
+fn a_second_screen_of_another_shape_waits_for_the_old_display() {
+    let seen = Arc::new(Mutex::new(Seen { lets_go_in: Duration::from_millis(400), ..Default::default() }));
+    let host = Arc::new(FakeHost { seen: seen.clone(), caps: CAP_SECOND_SCREEN, ..Default::default() });
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(host, opts).unwrap();
+    let screen = |size: (u16, u16)| Params {
+        screen: Some((size.0, size.1, 100)),
+        second_screen: Some(ScreenDevice { name: "iPhone".into(), id: "phone".into() }),
+        ..params("pw")
+    };
+    let client = net::connect("127.0.0.1", server.port(), &screen((1280, 720))).unwrap();
+    drop(client);
+    wait_for("the old session's end", || seen.lock().unwrap().letting_go);
+    let _client = net::connect("127.0.0.1", server.port(), &screen((720, 1280))).unwrap();
+    assert_eq!(seen.lock().unwrap().held_before, [0, 0]);
+}
+
+#[test]
+fn a_host_from_before_second_screens_is_not_controlled_instead() {
+    let host = Arc::new(FakeHost::default());
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(host, opts).unwrap();
+    let p = Params { second_screen: Some(ScreenDevice { name: "iPad".into(), id: "ipad".into() }), ..params("pw") };
+    let err = format!("{:#}", net::connect("127.0.0.1", server.port(), &p).err().unwrap());
+    assert!(err.contains("副屏"), "{err}");
 }

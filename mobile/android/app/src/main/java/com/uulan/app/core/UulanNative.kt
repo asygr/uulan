@@ -30,6 +30,8 @@ object UulanNative {
     const val EV_NOTICE = 8
     const val EV_TRANSFER = 9
     const val EV_CHROMA = 10
+    /** a = the side this second screen is on (0: the computer has no other display), data = SecondScreenWords. */
+    const val EV_SECOND_SCREEN = 11
 
     /** EV_CLOSED flags in parameter `a`. */
     const val CLOSE_RETRY_RECOMMENDED = 1
@@ -60,6 +62,7 @@ object UulanNative {
     const val CAP_VIRTUAL_DISPLAY = 1 shl 7
     const val CAP_INPUT_BLOCKED = 1 shl 8
     const val CAP_STREAM_RESIZE = 1 shl 9
+    const val CAP_SECOND_SCREEN = 1 shl 12
 
     const val BUTTON_LEFT = 0
     const val BUTTON_RIGHT = 1
@@ -99,6 +102,29 @@ object UulanNative {
         nativeH: Int,
         hevcAvailable: Boolean,
     ): String
+
+    /** [buildParams] for being the second screen (副屏) of a computer: [screenW]×[screenH] held the way it is now. */
+    @JvmStatic external fun secondScreenParams(
+        settingsJson: String,
+        password: String,
+        hostOs: Int,
+        screenW: Int,
+        screenH: Int,
+        scale: Int,
+        deviceName: String,
+        hevcAvailable: Boolean,
+    ): String
+
+    /** What the two ways to use a computer are called, the sides and the text sizes (SecondScreenLabels). */
+    @JvmStatic external fun secondScreenLabels(): String
+
+    /** Whether touches, the mouse and the keyboard here work the host. */
+    @JvmStatic external fun netSetInput(handle: Long, on: Boolean)
+
+    @JvmStatic external fun netMoveSecondScreen(handle: Long, side: Int)
+
+    /** The person ended it: before netClose, so that the computer takes the display away at once. */
+    @JvmStatic external fun netEndSecondScreen(handle: Long)
 
     @JvmStatic external fun netConnect(paramsJson: String): Long
 

@@ -9,18 +9,35 @@ import UulanAppleCore
 /// the viewer's screen size and scale (Hello's screen trailer) and goes away 15 s after the last
 /// session using it ends (a reconnect in between keeps it, and the windows on it), or at once
 /// when a real display is back during one.
+///
+/// Also the display a second screen (副屏: SecondScreen.swift) shows, beside the Mac's own.
 final class VirtualScreen {
+    /// Whose second screen it is.
+    struct Device: Equatable {
+        var id: String
+        var name: String
+    }
+
     struct Spec: Equatable, CustomStringConvertible {
         var pixelWidth: Int
         var pixelHeight: Int
         var hiDPI: Bool
         var hz: Int
+        var device: Device?
+
+        /// What System Settings calls it.
+        var name: String { device.map { "\($0.name.isEmpty ? "uulan" : $0.name) 副屏" } ?? "uulan 虚拟屏幕" }
 
         var logicalWidth: Int { hiDPI ? pixelWidth / 2 : pixelWidth }
         var logicalHeight: Int { hiDPI ? pixelHeight / 2 : pixelHeight }
         /// macOS remembers a display's resolution and arrangement by vendor, product and serial: one per
         /// spec (distinguishing 60 / 120 / 144 Hz), so another spec's never comes back.
         var serial: UInt32 {
+            // A second screen: one per device, too (FNV-1a).
+            if let device {
+                let key = "\(device.id) \(pixelWidth)x\(pixelHeight) \(hiDPI) \(hz)"
+                return key.utf8.reduce(0x811C_9DC5) { ($0 ^ UInt32($1)) &* 0x0100_0193 }
+            }
             let hzBits: UInt32 = hz > 120 ? 2 : (hz > 60 ? 1 : 0)
             return (hiDPI ? 1 << 31 : 0) | (hzBits << 29) | (UInt32(pixelWidth & 0x7FFF) << 14) | UInt32(pixelHeight & 0x3FFF)
         }
@@ -116,16 +133,21 @@ final class VirtualScreen {
         // and past 3440x1800, keeping logical height usable on ultrawides like 3840x1080.
         let hiDPI = (scale >= 175 && w / 2 >= 960 && h / 2 >= 540)
             || ((w > 3440 || h > 1800) && h / 2 >= 600 && !plain)
-        // A virtual display exactly 3840 or 4096 points wide never comes online (macOS 27.3,
-        // whatever its height, scale and rate); two points less does.
-        let points = hiDPI ? 2 : 1
-        if w == 3840 * points || w == 4096 * points { w -= 2 * points }
+        w = usableWidth(w, hiDPI: hiDPI)
         let hz = fps > 120 ? 144 : (fps > 60 ? 120 : 60)
         return Spec(pixelWidth: w, pixelHeight: h, hiDPI: hiDPI, hz: hz)
     }
 
-    /// The virtual display for a session starting while the Mac has no display of its own: made,
-    /// or the one still there from the last session (at `spec` now, unless another session has it).
+    /// A virtual display exactly 3840 or 4096 points wide never comes online (macOS 27.3,
+    /// whatever its height, scale and rate); two points less does.
+    static func usableWidth(_ w: Int, hiDPI: Bool) -> Int {
+        let points = hiDPI ? 2 : 1
+        return w == 3840 * points || w == 4096 * points ? w - 2 * points : w
+    }
+
+    /// The virtual display for a session starting while the Mac has no display of its own, or for a
+    /// second screen: made, or the one still there from the last session (at `spec` now, unless another
+    /// session has it), if that was for the same device.
     /// Held until `release()`. Nil if it can't be made.
     static func acquire(_ spec: Spec) -> CGDirectDisplayID? {
         lock.lock()
@@ -133,7 +155,7 @@ final class VirtualScreen {
         removal?.cancel()
         removal = nil
         // (Gone if macOS dropped it.)
-        if let cur = current, activeDisplays().contains(cur.id), users > 0 || cur.resize(to: spec) {
+        if let cur = current, activeDisplays().contains(cur.id), cur.spec.device == spec.device, users > 0 || cur.resize(to: spec) {
             users += 1
             return cur.id
         }
@@ -141,7 +163,7 @@ final class VirtualScreen {
             current = nil
             log("virtual display \(old.id) removed (remade as \(spec))")
         }
-        guard let made = VirtualScreen(spec, .standIn) else { return nil }
+        guard let made = VirtualScreen(spec, spec.device == nil ? .standIn : .secondScreen) else { return nil }
         current = made
         users += 1
         return made.id
@@ -190,15 +212,15 @@ final class VirtualScreen {
     /// A display of its own (超级屏: SuperScreen), not the one sessions share; gone with the object.
     static func make(_ spec: Spec) -> VirtualScreen? { VirtualScreen(spec, .superScreen) }
 
-    /// Two products to macOS, which remembers what mirrored a display: the real ones do 超级屏, and
+    /// Products of their own to macOS, which remembers what mirrored a display: the real ones do 超级屏, and
     /// must not do the same to a stand-in when they come back. (1 was both, until 2026-12-23.)
-    private enum Product: UInt32 { case standIn = 2, superScreen }
+    private enum Product: UInt32 { case standIn = 2, superScreen, secondScreen }
 
     private init?(_ spec: Spec, _ product: Product) {
         var displayId: CGDirectDisplayID = 0
         var actualHz: UInt32 = 0
         guard let handle = uulan_vd_create(
-            "uulan 虚拟屏幕", UInt32(spec.pixelWidth), UInt32(spec.pixelHeight), spec.hiDPI, UInt32(spec.hz),
+            spec.name, UInt32(spec.pixelWidth), UInt32(spec.pixelHeight), spec.hiDPI, UInt32(spec.hz),
             Self.vendor, product.rawValue, spec.serial, &displayId, &actualHz
         ) else {
             log("virtual display: could not be made (\(spec))")

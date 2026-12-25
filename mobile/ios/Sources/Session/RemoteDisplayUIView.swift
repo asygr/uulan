@@ -64,7 +64,9 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     private let cursorLayer = CALayer()
     let softKeyboardProxy = SoftKeyboardProxyView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
 
-    private var streamSize: CGSize
+    private var streamSize: CGSize {
+        didSet { if streamSize != oldValue { setNeedsLayout() } }
+    }
     private var currentCursor: RemoteCursorShape?
     /// Normalized remote pointer position in 0...65535.
     private var cursorNormalized = CGPoint(x: 32768, y: 32768)
@@ -217,13 +219,19 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     func syncState(from vm: SessionViewModel) {
         takeStreamSize(vm.streamSize)
-        let isDirect = vm.inputMode == .directTouch
-        trackpadPanGR.isEnabled = !isDirect
-        doubleTapDragGR.isEnabled = !isDirect
-        holdDragGR.isEnabled = !isDirect
-        threeFingerTapGR.isEnabled = !isDirect
-        doubleTapGR.isEnabled = !isDirect
-        singleTapGR.isEnabled = !isDirect
+        // A second screen with input off only looks at touches to say so (touchesBegan).
+        let listens = vm.inputOn
+        if !listens { resetDirectTouchState() }
+        let isTrackpad = vm.inputMode != .directTouch && listens
+        trackpadPanGR.isEnabled = isTrackpad
+        doubleTapDragGR.isEnabled = isTrackpad
+        holdDragGR.isEnabled = isTrackpad
+        threeFingerTapGR.isEnabled = isTrackpad
+        doubleTapGR.isEnabled = isTrackpad
+        singleTapGR.isEnabled = isTrackpad
+        for gr in [twoFingerTapGR, twoFingerPanGR, pinchGR, pointerScrollGR, hoverGR] as [UIGestureRecognizer] {
+            gr.isEnabled = listens
+        }
 
         let wantsIme = vm.showKeyboard && vm.keyboardTab == .ime
         if wantsIme && !isSoftKeyboardPresented {
@@ -979,6 +987,10 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
+        guard viewModel.inputOn else {
+            viewModel.handsOff()
+            return
+        }
         for touch in touches where touch.type == .indirectPointer {
             let (x, y) = normalizedPoint(forViewPoint: touch.location(in: self))
             let btn: UInt8 = (event?.buttonMask.contains(.secondary) == true) ? 1 : 0
@@ -1153,6 +1165,10 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
             let usage = UInt16(truncatingIfNeeded: key.keyCode.rawValue)
             guard let rawSc = MobileBridge.scancode(hidUsage: usage) else { continue }
             handled = true
+            guard viewModel.inputOn else {
+                viewModel.handsOff()
+                break
+            }
             if rawSc == UulanScancode.capsLock {
                 viewModel.input?.key(UulanScancode.capsLock, down: true)
                 viewModel.input?.key(UulanScancode.capsLock, down: false)

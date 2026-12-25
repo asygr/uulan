@@ -36,6 +36,7 @@ final class ViewerView: NSView {
     let statsPanel = StatsPanelView(frame: .zero)
     let toastView = ToastView(frame: .zero)
     let transferBar = TransferBarView(frame: .zero)
+    let screenCard = SecondScreenCard(frame: .zero)
     var streamSize = CGSize(width: 16, height: 9) {
         didSet { window?.invalidateCursorRects(for: self) }
     }
@@ -59,6 +60,7 @@ final class ViewerView: NSView {
         addSubview(edgeChrome)
         addSubview(toastView)
         addSubview(transferBar)
+        addSubview(screenCard)
         registerForDraggedTypes([.fileURL])
     }
 
@@ -73,13 +75,13 @@ final class ViewerView: NSView {
     }
 
     override func draggingEntered(_ info: NSDraggingInfo) -> NSDragOperation {
-        guard !droppedPaths(info).isEmpty else { return [] }
+        guard controller?.asScreen != true, !droppedPaths(info).isEmpty else { return [] }
         controller?.showToast("松开鼠标，把文件发送到对方电脑")
         return .copy
     }
 
     override func draggingUpdated(_ info: NSDraggingInfo) -> NSDragOperation {
-        droppedPaths(info).isEmpty ? [] : .copy
+        controller?.asScreen == true || droppedPaths(info).isEmpty ? [] : .copy
     }
 
     override func performDragOperation(_ info: NSDraggingInfo) -> Bool {
@@ -103,6 +105,7 @@ final class ViewerView: NSView {
         statsPanel.layoutInSuperview()
         toastView.layoutInSuperview()
         transferBar.layoutInSuperview()
+        screenCard.layoutInSuperview()
     }
 
     /// Where the picture is drawn (aspect fit).
@@ -206,6 +209,17 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var closed = false
     private var scrollAcc = (x: 0.0, y: 0.0)
 
+    /// This window is the host's second screen (副屏): the host's own mouse and keyboard go on
+    /// working it, and until `inputOn` this Mac's do nothing here but what they do on this Mac.
+    var asScreen: Bool { session.params.secondScreen != nil }
+    private(set) var inputOn = true
+    private var place: SecondScreenPlace?
+    /// Nobody touches a second screen: without this it would go dark after a while.
+    private var awake: DisplayAwake?
+    private var idleCursor: DispatchWorkItem?
+    /// The mouse here rests: the floating button, which would lie over the desktop's windows, is away.
+    private var mouseRests = true
+
     private(set) var isFullscreen = false
     private(set) var gameMode = false
     private var pendingMinimize = false
@@ -237,6 +251,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     var onReconnected: ((ViewerInfo) -> Void)?
     var onReconnectFailed: ((String, Bool, ViewerInfo?) -> Void)?
     var onChromaChanged: ((Bool) -> Void)?
+    /// This second screen is on that side of the host's display (second_screen::Side::code; 0: none).
+    var onSecondScreen: ((UInt8) -> Void)?
     /// The host's privacy screen state changed (P.privacy*), with what to tell the user.
     var onPrivacy: ((UInt8, String) -> Void)?
     /// Files / folders to send (dropped on the window or picked in the panel).
@@ -280,7 +296,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     init(session: ViewerSession, keys: UulanKeyMap, showStats: Bool = false, fullscreen: Bool = false,
-         showToolbar: Bool = true, edge: ViewerEdge = .top, edgePos: CGFloat = 0.5, placement: WindowPlacement? = nil) {
+         showToolbar: Bool = true, edge: ViewerEdge = .top, edgePos: CGFloat = 0.5, placement: WindowPlacement? = nil,
+         screenInput: Bool = false) {
         self.session = session
         self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
         let info = session.info
@@ -330,6 +347,13 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         view.edgeChrome.onMoved = { [weak self] edge, pos in self?.onEdgePos?(edge, pos) }
         view.edgeChrome.update(edge: edge, pos: edgePos)
 
+        if asScreen {
+            inputOn = screenInput
+            session.setInput(screenInput)
+            view.screenCard.onAllow = { [weak self] in self?.emitCommand(1520) }
+            view.screenCard.onEnd = { [weak self] in self?.window.performClose(nil) }
+        }
+
         wireSessionCallbacks(session)
         applyCursor()
         updateChromeVisibility()
@@ -368,8 +392,12 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             guard let self, !self.closed, !self.menuOpen, e.window === self.window, self.window.isKeyWindow else { return e }
             return self.handleKey(e) ? nil : e
         }
-        installKeyTap()
+        if inputOn { installKeyTap() }
         updateSystemKeys()
+        if asScreen {
+            awake = DisplayAwake(label: "second screen of \(session.info.hostName)")
+            NSCursor.setHiddenUntilMouseMoves(true)
+        }
         let nc = NotificationCenter.default
         appObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.updateSystemKeys()
@@ -640,6 +668,57 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: 副屏 (this window is the host's second screen)
+
+    /// Whether the mouse and keyboard here work the host.
+    func setScreenInput(_ on: Bool) {
+        guard !closed, asScreen else { return }
+        if !on { releaseKeys() }
+        inputOn = on
+        session.setInput(on)
+        view.screenCard.hide()
+        if let place { showToast(on ? place.inputOn : place.handsOff) }
+        if !on { removeKeyTap() }
+        updateSystemKeys()
+        applyCursor()
+    }
+
+    func moveSecondScreen(_ side: UInt8) {
+        guard !closed, asScreen else { return }
+        session.moveSecondScreen(side)
+    }
+
+    private func placed(_ p: SecondScreenPlace) {
+        let was = place
+        place = p
+        if was?.side != p.side { view.screenCard.showEnter(p) }
+        onSecondScreen?(p.side)
+    }
+
+    /// Someone works this screen with the mouse or keyboard here, which it doesn't take.
+    private func handsOff() {
+        guard let place else { return }
+        view.screenCard.showHandsOff(place)
+    }
+
+    /// The pointer and the floating button show while the mouse moves, then leave the picture alone.
+    private func hideIdleCursor() {
+        idleCursor?.cancel()
+        if mouseRests {
+            mouseRests = false
+            updateChromeVisibility()
+        }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed else { return }
+            if self.menuOpen { return self.hideIdleCursor() }
+            self.mouseRests = true
+            self.updateChromeVisibility()
+            if !self.inputOn && self.window.isKeyWindow { NSCursor.setHiddenUntilMouseMoves(true) }
+        }
+        idleCursor = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: w)
+    }
+
     // MARK: live clipboard toggle & in-place reconnect
 
     private func withdrawLocalFilesIfNeeded() {
@@ -776,6 +855,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func attachNewSession(_ next: ViewerSession) {
         session = next
         let info = next.info
+        if asScreen { next.setInput(inputOn) }
         renderer.reset(hevc: info.hevc, chroma444: info.chroma444, regions: info.regions ? RegionParser.rust() : nil) {
             [weak next] in next?.requestKeyframeThrottled()
         }
@@ -814,7 +894,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func reconnect(to newParams: ViewerParams) {
         guard !closed else { return }
         var params = newParams
-        if let sc = windowScreen() {
+        // (A second screen's is the monitor it asks for, worked out in Rust.)
+        if params.secondScreen == nil, let sc = windowScreen() {
             params.screen = sc
         }
         let px = view.convertToBacking(view.bounds).size
@@ -840,7 +921,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     private func autoReconnect(reason: String) {
         guard !closed else { return }
-        let sc = windowScreen()
+        let sc = asScreen ? nil : windowScreen()
         let px = view.convertToBacking(view.bounds).size
         let vp: (width: Int, height: Int)? = (px.width >= 64 && px.height >= 64)
             ? (width: Int(px.width.rounded()), height: Int(px.height.rounded()))
@@ -898,6 +979,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             onHostCopied?(clip)
         case let .privacy(state, note):
             onPrivacy?(state, note)
+        case let .secondScreen(p):
+            placed(p)
         case let .notice(text):
             // Long enough to read (about 7 characters a second), 4 to 12 s.
             view.toastView.show(text, duration: min(max(Double(text.count) * 0.15, 4), 12))
@@ -938,7 +1021,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func applyCursor() {
         guard !gameMode else { return }
         let c: NSCursor
-        if session.info.cursorInVideo {
+        if !inputOn {
+            c = .arrow
+        } else if session.info.cursorInVideo {
             c = Self.invisibleCursor
         } else if let id = cursorId, let s = shapes[id] {
             let k = view.videoRect.width / max(view.streamSize.width, 1)
@@ -972,6 +1057,14 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     // MARK: input
 
     private func handleKey(_ e: NSEvent) -> Bool {
+        if !inputOn {
+            // This Mac's own keys: its menus' go on, the rest get the reason why nothing happens.
+            guard e.type == .keyDown else { return e.type == .keyUp }
+            if hotkey(e) { return true }
+            if e.modifierFlags.contains(.command) { return false }
+            if !e.isARepeat { handsOff() }
+            return true
+        }
         switch e.type {
         case .flagsChanged:
             if e.keyCode == 0x39 {
@@ -1012,7 +1105,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     /// focus, so they reach it (and the host) as ordinary keys; back on the
     /// moment it isn't. The event tap covers the same keys; this covers what a tap can't see.
     private func updateSystemKeys() {
-        let off = !closed && NSApp.isActive && window.isKeyWindow
+        let off = !closed && inputOn && NSApp.isActive && window.isKeyWindow
         guard off != systemKeysOff else { return }
         systemKeysOff = off
         SystemHotkeys.set(owner: ObjectIdentifier(self), off: off)
@@ -1060,7 +1153,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             if let tap = keyTap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         }
-        guard !closed, !menuOpen, NSApp.isActive, window.isKeyWindow, window.attachedSheet == nil,
+        guard !closed, inputOn, !menuOpen, NSApp.isActive, window.isKeyWindow, window.attachedSheet == nil,
               event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()),
               let e = NSEvent(cgEvent: event)
         else { return false }
@@ -1173,6 +1266,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         default: return false
         }
         guard !e.isARepeat else { return true }
+        if asScreen && cmdId == 1501 { return true }
         releaseKeys()
         if let id = cmdId {
             if id == 0 {
@@ -1192,6 +1286,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     func mouseMoved(_ e: NSEvent) {
+        if asScreen { hideIdleCursor() }
+        guard inputOn else { return }
         if mouseLocked {
             if ignoreNextWarpDelta {
                 ignoreNextWarpDelta = false
@@ -1212,6 +1308,10 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     func mouseButton(_ e: NSEvent, _ b: UInt8, down: Bool) {
         guard b < 5 else { return }
+        guard inputOn else {
+            if down { handsOff() }
+            return
+        }
         if mouseLocked {
             session.mouseButton(b, down: down, 0, 0, atCurrent: true)
             return
@@ -1223,6 +1323,10 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     /// To 1/120 notches: a wheel line is one notch; trackpad pixels use the inverse of the Mac
     /// host's 0.4 px per unit, so Mac -> Mac scrolls 1:1.
     func scroll(_ e: NSEvent) {
+        guard inputOn else {
+            if e.phase == .began || e.phase == [] && e.momentumPhase == [] { handsOff() }
+            return
+        }
         let k = e.hasPreciseScrollingDeltas ? 2.5 : 120.0
         scrollAcc.x += -Double(e.scrollingDeltaX) * k
         scrollAcc.y += Double(e.scrollingDeltaY) * k
@@ -1253,12 +1357,12 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func refresh() { session.requestKeyframe() }
 
     private func updateChromeVisibility() {
-        view.edgeChrome.setShown(isFullscreen && showToolbar && !gameMode)
+        view.edgeChrome.setShown(isFullscreen && showToolbar && !gameMode && !(asScreen && mouseRests))
     }
 
     private func updateStatsDisplay() {
         toolbarController.updateStats(lastStatsText, showStats: showStats, gameMode: gameMode)
-        view.statsPanel.update(lastStatsRows, shown: showStats && isFullscreen)
+        view.statsPanel.update(lastStatsRows, shown: showStats && isFullscreen && !asScreen)
     }
 
     private func scheduleViewport(delay: Double = 0.3) {
@@ -1375,6 +1479,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         view.statsPanel.layoutInSuperview()
         view.toastView.layoutInSuperview()
         view.transferBar.layoutInSuperview()
+        view.screenCard.layoutInSuperview()
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
@@ -1387,6 +1492,10 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         if v != visible {
             visible = v
             session.visibility(v)
+            if asScreen {
+                awake?.release()
+                awake = v ? DisplayAwake(label: "second screen of \(session.info.hostName)") : nil
+            }
         }
     }
 
@@ -1434,6 +1543,11 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         viewportWork?.cancel()
         session.onFrame = nil
         session.onEvent = nil
+        idleCursor?.cancel()
+        awake?.release()
+        awake = nil
+        // (`closeReason`: it ended by itself.)
+        if asScreen && closeReason == nil { session.endSecondScreen() }
         session.close()
         audio?.stop()
         audio = nil

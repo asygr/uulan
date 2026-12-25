@@ -13,6 +13,8 @@ struct DiscoveredHost: Identifiable, Equatable, Codable {
     var via: String?
     var macVia: String?
     var displays: [DiscoveredDisplay]
+    /// "yes", "no" (it lacks what it takes) or "old" (its uulan is).
+    var secondScreen: String?
 
     var id: String { "\(addr):\(port)" }
     var isWindows: Bool { os == P.osWindows }
@@ -22,6 +24,7 @@ struct DiscoveredHost: Identifiable, Equatable, Codable {
         case addr, port, version, name, os, via
         case macVia = "mac_via"
         case displays
+        case secondScreen = "second_screen"
     }
 
     init(
@@ -108,6 +111,8 @@ struct DesktopConfigSettings: Equatable, Codable {
     var showStats: Bool = true
     var showToolbar: Bool = true
     var edgePos: Double = 0.5
+    var secondScreenText: String = "normal"
+    var secondScreenInput: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case maxResolution = "max_resolution"
@@ -122,6 +127,8 @@ struct DesktopConfigSettings: Equatable, Codable {
         case showStats = "show_stats"
         case showToolbar = "show_toolbar"
         case edgePos = "edge_pos"
+        case secondScreenText = "second_screen_text"
+        case secondScreenInput = "second_screen_input"
     }
 
     init() {}
@@ -143,6 +150,8 @@ struct DesktopConfigSettings: Equatable, Codable {
         showStats = try c.decodeIfPresent(Bool.self, forKey: .showStats) ?? true
         showToolbar = try c.decodeIfPresent(Bool.self, forKey: .showToolbar) ?? true
         edgePos = try c.decodeIfPresent(Double.self, forKey: .edgePos) ?? 0.5
+        secondScreenText = try c.decodeIfPresent(String.self, forKey: .secondScreenText) ?? "normal"
+        secondScreenInput = try c.decodeIfPresent(Bool.self, forKey: .secondScreenInput) ?? false
     }
 
     var connectionSettings: UulanConnectionSettings {
@@ -334,6 +343,9 @@ enum MobileBridge {
         }
         ffi.superScreenCurrent = { h in Int(uulan_net_super_screen_current(h)) }
         ffi.leave = { h in takeString(uulan_net_leave(h)) }
+        ffi.setInput = { h, on in uulan_net_set_input(h, on) }
+        ffi.moveSecondScreen = { h, side in uulan_net_move_second_screen(h, side) }
+        ffi.endSecondScreen = { h in uulan_net_end_second_screen(h) }
         return ffi
     }
 
@@ -388,6 +400,40 @@ enum MobileBridge {
             guard let index = s["index"] as? Int, let label = s["label"] as? String else { return nil }
             return (index, label)
         }
+    }
+
+    // MARK: - 副屏
+
+    /// What the choices are called (shared with the desktop apps: crates/core/src/second_screen.rs).
+    static let secondScreenLabels: SecondScreenLabels = {
+        initialize()
+        return SecondScreenLabels(json: takeString(uulan_mobile_second_screen_labels()) ?? "{}")
+    }()
+
+    /// The params for being `host`'s second screen. `screen`: this screen's pixels the way it is held, and its scale.
+    static func secondScreenParams(
+        settings: UulanConnectionSettings, text: String, host: String, port: UInt16, password: String, hostOS: UInt8,
+        screen: (width: Int, height: Int, scale: Int), deviceName: String
+    ) -> ViewerParams? {
+        var all = DesktopConfigSettings()
+        all.apply(settings)
+        all.secondScreenText = text
+        guard let data = try? JSONEncoder().encode(all), let json = String(data: data, encoding: .utf8),
+              let raw = takeString(uulan_mobile_second_screen_params(
+                  json, password, hostOS, UInt32(screen.width), UInt32(screen.height), UInt32(screen.scale),
+                  deviceName, hevcDecodeSupported()
+              )),
+              var obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+        else { return nil }
+        obj["host"] = host
+        obj["port"] = Int(port)
+        return ViewerParams(json: obj)
+    }
+
+    /// The OS of a host that was typed in and never connected to: asks it.
+    static func hostOS(addr: String, port: UInt16) -> UInt8? {
+        discover(saved: [SavedHostEntry(addr: addr, port: port)], timeoutMs: 700)
+            .first { $0.addr == addr && $0.port == port }?.os
     }
 
     /// A hardware key (USB HID usage, `UIKey.keyCode`) -> PC Set-1 scancode (crates/core/src/keymap.rs).

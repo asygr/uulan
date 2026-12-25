@@ -91,6 +91,43 @@ impl Spec {
     }
 }
 
+/// What makes the monitor a device's own that is this PC's second screen (second_screen.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceScreen {
+    /// The scaling Windows should start it at, in percent.
+    pub scale: u32,
+    /// Its serial number: Windows keeps a scaling the user changes, and the monitor's place, by it.
+    pub serial: u32,
+}
+
+impl DeviceScreen {
+    /// For device `id`, which asked for `screen` (`second_screen::monitor`).
+    pub fn new(screen: Option<(u16, u16, u16)>, id: &str) -> DeviceScreen {
+        let scale = screen.map_or(100, |s| s.2 as u32).clamp(100, 500);
+        // FNV-1a. Another text size is another monitor to Windows: a scaling the user picked for
+        // one says nothing about the other.
+        let serial = id.bytes().chain(scale.to_le_bytes()).fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        DeviceScreen { scale, serial }
+    }
+}
+
+/// What a monitor of ours says about itself. Windows tells them apart by that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Says {
+    /// Its size in mm.
+    size: (u32, u32),
+    /// A second screen's (None: stands in for a monitor).
+    serial: Option<u32>,
+}
+
+/// The one for `s`. A second screen has the size at which its pixels make the device's scaling: 100 %
+/// is about 110 pixels per inch.
+fn says(s: Spec, own: Spec, device: Option<DeviceScreen>) -> Says {
+    let Some(d) = device else { return Says { size: size_for(s, own), serial: None } };
+    let h = (s.height * 2540 / (110 * d.scale)).clamp(1, 4095);
+    Says { size: ((h * s.width / s.height).min(4095), h), serial: Some(d.serial) }
+}
+
 /// The driver's own EDID ("VDD by MTT", EDID MTT 1337), the rest of its 256 bytes zeros.
 #[rustfmt::skip]
 const EDID: [u8; 160] = [
@@ -136,11 +173,16 @@ fn monitors(s: Spec, own: Spec) -> Vec<Spec> {
     v
 }
 
-/// What the monitor says about itself: the driver's EDID, but `mm` in size. (The driver's own says 355 x
+/// What the monitor says about itself: the driver's EDID, but of that size. (The driver's own says 355 x
 /// 200 mm, a 16" laptop: 250 % for 4K.)
-fn edid((w, h): (u32, u32)) -> [u8; 256] {
+fn edid(Says { size: (w, h), serial }: Says) -> [u8; 256] {
     let mut e = [0; 256];
     e[..EDID.len()].copy_from_slice(&EDID);
+    if let Some(n) = serial {
+        e[12..16].copy_from_slice(&n.to_le_bytes());
+        // The name descriptor's 13 characters: what Windows' display settings call it.
+        e[113..126].copy_from_slice(b"uulan screen\n");
+    }
     // In cm, then in mm in the detailed timing.
     (e[21], e[22]) = ((w / 10).min(255) as u8, (h / 10) as u8);
     (e[66], e[67], e[68]) = (w as u8, h as u8, ((w >> 8) << 4 | h >> 8) as u8);
@@ -190,9 +232,9 @@ fn settings_xml(modes: &[Spec]) -> String {
     )
 }
 
-/// For the device that starts next: a monitor for `size` that offers `modes`.
-fn write_settings(size: (u32, u32), modes: &[Spec]) -> Result<()> {
-    for (name, data) in [("user_edid.bin", &edid(size)[..]), ("vdd_settings.xml", settings_xml(modes).as_bytes())] {
+/// For the device that starts next: a monitor that says `what` and offers `modes`.
+fn write_settings(what: Says, modes: &[Spec]) -> Result<()> {
+    for (name, data) in [("user_edid.bin", &edid(what)[..]), ("vdd_settings.xml", settings_xml(modes).as_bytes())] {
         let path = dir().join(name);
         let tmp = dir().join(format!("{name}.tmp"));
         std::fs::write(&tmp, data).with_context(|| format!("写入 {}", tmp.display()))?;
@@ -450,6 +492,17 @@ pub enum Status {
     Missing(String),
 }
 
+/// `status`, looked up every few seconds at most: the UI asks whenever it draws, viewers whenever
+/// they look for devices.
+pub fn status_lately() -> Status {
+    static LAST: Mutex<Option<(Instant, Status)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, s)) = last.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(3)) {
+        return s.clone();
+    }
+    last.insert((Instant::now(), status())).1.clone()
+}
+
 pub fn status() -> Status {
     unsafe {
         let Ok((_set, found)) = find() else { return Status::Missing("查不到这台电脑的显示设备".into()) };
@@ -508,7 +561,7 @@ pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
     }
     set_vddpath(Some(&dst))?;
     let usual = Spec { width: 1920, height: 1080, hz: 60 };
-    write_settings(size_for(usual, usual), &offered(usual, usual, usual))?;
+    write_settings(says(usual, usual, None), &offered(usual, usual, usual))?;
     let inf = dst.join("MttVDD.inf");
     let inf_w = wide(&inf.display().to_string());
     unsafe {
@@ -649,8 +702,8 @@ struct State {
 
 /// Devices, by their instance IDs.
 enum On {
-    /// Ours, for a viewer whose screen is `own`, each with what its monitor says its size is.
-    Ours { own: Spec, devices: Vec<(String, (u32, u32))> },
+    /// Ours, for a viewer whose screen is `own`, each with what its monitor says.
+    Ours { own: Spec, devices: Vec<(String, Says)> },
     /// Another program's. `before`: it was on already, so it stays on, and this is the layout to go back
     /// to.
     Other { id: String, before: Option<Layout> },
@@ -672,13 +725,13 @@ fn monitor_of(id: &str) -> Option<Monitor> {
 
 impl State {
     /// The monitor for `spec`, plugged in if it isn't yet, on the desktop or not. `all`: with it, those
-    /// for the other sizes a session may change to.
-    fn monitor(&mut self, spec: Spec, own: Spec, all: bool) -> Result<Target> {
-        connected(&unsafe { self.device(spec, own, all)? })
+    /// for the other sizes a session may change to. `screen`: it is that device's second screen.
+    fn monitor(&mut self, spec: Spec, own: Spec, screen: Option<DeviceScreen>, all: bool) -> Result<Target> {
+        connected(&unsafe { self.device(spec, own, screen, all)? })
     }
 
     /// Its device.
-    unsafe fn device(&mut self, spec: Spec, own: Spec, all: bool) -> Result<String> {
+    unsafe fn device(&mut self, spec: Spec, own: Spec, screen: Option<DeviceScreen>, all: bool) -> Result<String> {
         let (set, found) = find()?;
         let is_on = |id: &str| found.get(id).is_some_and(|d| enabled(&d.data));
         match &mut self.on {
@@ -709,28 +762,30 @@ impl State {
             self.on = Some(On::Ours { own, devices: Vec::new() });
         }
         let Some(On::Ours { own: was, devices }) = &mut self.on else { bail!("虚拟显示器不见了") };
-        let size = size_for(spec, own);
-        let same_viewer = (was.width, was.height) == (own.width, own.height);
-        if !same_viewer || devices.len() == found.ours.len() && !devices.iter().any(|d| d.1 == size) {
+        let what = says(spec, own, screen);
+        let there = devices.iter().any(|d| d.1 == what);
+        // (A second screen's is only ever its own.)
+        let same_viewer = (was.width, was.height) == (own.width, own.height) && devices.iter().all(|d| d.1.serial == what.serial);
+        if !same_viewer || !there && (screen.is_some() || devices.len() == found.ours.len()) {
             // For another screen, or there is no device left for this one: off, and on again.
             unplug()?;
             devices.clear();
             *was = own;
         }
         for (i, s) in monitors(spec, own).into_iter().take(if all { DEVICES } else { 1 }).enumerate() {
-            let size = size_for(s, own);
-            if devices.iter().any(|d| d.1 == size) {
+            let what = says(s, own, screen);
+            if devices.iter().any(|d| d.1 == what) {
                 continue;
             }
             let Some(d) = found.ours.iter().find(|d| !devices.iter().any(|(id, _)| *id == d.id)) else { break };
-            match plug_in(&set, d, size, &offered(s, spec, own)) {
-                Ok(()) => devices.push((d.id.clone(), size)),
+            match plug_in(&set, d, what, &offered(s, spec, own)) {
+                Ok(()) => devices.push((d.id.clone(), what)),
                 Err(e) if i == 0 => return Err(e),
                 // It does without: the change to that size takes longer.
                 Err(e) => log(format!("virtual monitor for {}x{}: {e:#}", s.width, s.height)),
             }
         }
-        let d = devices.iter().find(|d| d.1 == size).ok_or_else(|| anyhow!("虚拟显示器不见了"))?;
+        let d = devices.iter().find(|d| d.1 == what).ok_or_else(|| anyhow!("虚拟显示器不见了"))?;
         Ok(d.0.clone())
     }
 
@@ -774,13 +829,13 @@ impl State {
     }
 }
 
-/// Turns on our device `d` with a monitor `size` big that offers `modes`. Returns when that is there:
+/// Turns on our device `d` with a monitor that says `what` and offers `modes`. Returns when that is there:
 /// until then the driver may still read its settings, and would get the next device's.
-unsafe fn plug_in(set: &DevSet, d: &Device, size: (u32, u32), modes: &[Spec]) -> Result<()> {
+unsafe fn plug_in(set: &DevSet, d: &Device, what: Says, modes: &[Spec]) -> Result<()> {
     if enabled(&d.data) {
         turn_off(&d.id)?;
     }
-    write_settings(size, modes)?;
+    write_settings(what, modes)?;
     set_state(set, &d.data, true)?;
     let t = connected(&d.id);
     if t.is_err() {
@@ -846,6 +901,7 @@ pub struct Hold {
     stays: bool,
     /// With the monitors for all sizes, see `acquire`.
     all: bool,
+    screen: Option<DeviceScreen>,
 }
 
 impl Drop for Hold {
@@ -894,7 +950,7 @@ impl Hold {
     /// in, but not on the desktop yet. An error: it is as it was, or gone.
     pub fn change(&self, spec: Spec, own: Spec) -> Result<()> {
         super::desktop::follow();
-        let t = STATE.lock().unwrap().monitor(spec, own, self.all)?;
+        let t = STATE.lock().unwrap().monitor(spec, own, self.screen, self.all)?;
         *TARGET.lock().unwrap() = t;
         Ok(())
     }
@@ -1031,6 +1087,13 @@ fn borrowed_from(s: &str) -> Option<BorrowedFrom<'_>> {
     Some(BorrowedFrom { was_on, id, mode })
 }
 
+/// What viewers and this PC's UI call our monitor.
+pub fn name() -> String {
+    // (Not waiting for one being turned on: that asks for the list of monitors meanwhile.)
+    let screen = STATE.try_lock().is_ok_and(|st| matches!(&st.on, Some(On::Ours { devices, .. }) if devices.iter().any(|d| d.1.serial.is_some())));
+    if screen { "副屏" } else { "uulan 虚拟显示器" }.into()
+}
+
 /// Another program's virtual monitor is on, not for us: a PC without a real one has that.
 pub fn other_is_on() -> bool {
     let st = STATE.lock().unwrap();
@@ -1042,17 +1105,26 @@ pub fn other_is_on() -> bool {
 /// `all`: so are the ones for the other sizes `Hold::change` may be asked for later. `own`: the viewer's
 /// screen.
 pub fn acquire(spec: Spec, own: Spec, all: bool) -> Result<Hold> {
+    hold(spec, own, None, all)
+}
+
+/// The same for a device that is this PC's second screen.
+pub fn acquire_for(spec: Spec, screen: DeviceScreen) -> Result<Hold> {
+    hold(spec, spec, Some(screen), false)
+}
+
+fn hold(spec: Spec, own: Spec, screen: Option<DeviceScreen>, all: bool) -> Result<Hold> {
     super::desktop::follow();
     let mut st = STATE.lock().unwrap();
     st.gen += 1;
-    let t = st.monitor(spec, own, all).inspect_err(|_| {
+    let t = st.monitor(spec, own, screen, all).inspect_err(|_| {
         if st.users == 0 {
             let _ = st.let_go().inspect_err(|e| log(format!("virtual monitor: {e:#}")));
         }
     })?;
     *TARGET.lock().unwrap() = t;
     st.users += 1;
-    Ok(Hold { stays: matches!(&st.on, Some(On::Other { before: Some(_), .. })), all })
+    Ok(Hold { stays: matches!(&st.on, Some(On::Other { before: Some(_), .. })), all, screen })
 }
 
 /// The sizes and rates monitor `device` offers.
@@ -1251,12 +1323,38 @@ mod tests {
     fn the_edid_is_a_desktop_monitors() {
         let mm = |e: &[u8; 256]| (e[66] as u32 | (e[68] as u32 >> 4) << 8, e[67] as u32 | (e[68] as u32 & 15) << 8);
         for want in [(597, 336), (1194, 336), (154, 336), (0, 0)] {
-            let e = edid(want);
+            let e = edid(Says { size: want, serial: None });
             assert_eq!(mm(&e), want);
             assert_eq!((e[21] as u32, e[22] as u32), (want.0 / 10, want.1 / 10));
             // Still the monitor displays::virtual_target knows (MTT 1337), and valid.
             assert_eq!(e[..12], EDID[..12]);
             assert!(e.chunks(128).all(|b| b.iter().fold(0u8, |s, x| s.wrapping_add(*x)) == 0));
         }
+    }
+
+    #[test]
+    fn a_devices_monitor_is_as_dense_as_its_screen() {
+        let of = |w, h, scale, id| {
+            let screen = Some((w, h, scale));
+            let spec = Spec::new(screen, (0, 0), 60);
+            says(spec, spec, Some(DeviceScreen::new(screen, id)))
+        };
+        // An iPad (2x), a phone, a 1080p laptop at 100 %.
+        for (w, h, scale) in [(2360, 1640, 200), (2556, 1178, 164), (1920, 1080, 100)] {
+            let e = edid(of(w, h, scale, "a device"));
+            let mm = e[67] as u32 | (e[68] as u32 & 15) << 8;
+            let ppi = h as f64 / (mm as f64 / 25.4);
+            assert!((ppi / 110.0 * 100.0 - scale as f64).abs() < 3.0, "{w}x{h}: {ppi} ppi");
+            assert_eq!(e[8..12], EDID[8..12]);
+            assert_eq!(&e[113..126], b"uulan screen\n");
+            assert!(e.chunks(128).all(|b| b.iter().fold(0u8, |s, x| s.wrapping_add(*x)) == 0));
+        }
+        let serial = |s: Says| s.serial.unwrap();
+        assert_eq!(serial(of(2360, 1640, 200, "a")), serial(of(2360, 1640, 200, "a")));
+        assert_ne!(serial(of(2360, 1640, 200, "a")), serial(of(2360, 1640, 200, "b")));
+        assert_ne!(serial(of(2360, 1640, 200, "a")), serial(of(2360, 1640, 160, "a")));
+        // Not taken for the monitor that stands in for one of this PC's.
+        let hd = Spec::new(Some((1920, 1080, 100)), (0, 0), 60);
+        assert_ne!(of(1920, 1080, 100, "a"), says(hd, hd, None));
     }
 }

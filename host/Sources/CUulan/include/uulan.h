@@ -24,6 +24,9 @@ enum {
     UULAN_EV_NOTICE = 8,        // data = UTF-8 text for the user (shown as a toast)
     UULAN_EV_TRANSFER = 9,      // data = UTF-8 JSON array [{dir, title, detail, fraction, cancelling}]
     UULAN_EV_CHROMA = 10,       // a=mode (0=4:2:0, 1=4:4:4)
+    UULAN_EV_SECOND_SCREEN = 11, // this is the host's second screen: a=side (1 right, 2 left, 3 above,
+                                // 4 below its main display; 0: it has none), data = the words for it,
+                                // JSON {enter, hands_off, input_on}
 };
 
 typedef void (*uulan_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t id, bool key);
@@ -36,7 +39,8 @@ void uulan_free_string(char *s);
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
 /// screen_scale, regions (ask for region updates), decodes_444 (this viewer decodes HEVC
-/// 4:4:4), resume (from uulan_net_leave)}. NULL on failure, reason in *err.
+/// 4:4:4), resume (from uulan_net_leave), second_screen (be the host's second screen, under this device
+/// name; screen_* is then the monitor asked for)}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
 char *uulan_net_info(const UulanNet *h);
@@ -76,6 +80,13 @@ void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
 /// 超级屏: mode 2 with the size of the virtual monitor the host's windows gather on (pixels,
 /// scale in percent; 0 x 0: this viewer's screen).
 void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
+/// 副屏: whether touches, the mouse and the keyboard here work the host. Off in a new session.
+void uulan_net_set_input(const UulanNet *h, bool on);
+/// 副屏: to that side of the host's main display (as in UULAN_EV_SECOND_SCREEN, which answers).
+void uulan_net_move_second_screen(const UulanNet *h, uint8_t side);
+/// 副屏: the person ended it; before uulan_net_close, so the host takes the display away at once
+/// (a session that just breaks off keeps it a while, for coming back). Waits up to 0.2 s.
+void uulan_net_end_second_screen(const UulanNet *h);
 /// Picks 超级屏 size `index` of the shared list (again: off); the note to show (free with
 /// uulan_free_string).
 char *uulan_net_super_screen_pick(const UulanNet *h, uint32_t index);
