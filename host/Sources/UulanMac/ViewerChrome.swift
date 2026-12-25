@@ -4,7 +4,7 @@ import UulanAppleCore
 
 // Native AppKit in-session chrome for the Mac viewer (UI_SPEC.md):
 // - ViewerUIModel: shared in UulanAppleCore (parsed JSON from crates/core/src/session_ui.rs).
-// - ViewerMenuBuilder: builds native NSMenu for Full / Quality / Keys without double shortcuts.
+// - ViewerMenuBuilder: builds the native NSMenu of 控制中心 and of each category in it.
 // - ViewerToolbarController: compact titlebar NSToolbar (.unifiedCompact) for windowed mode.
 // - EdgeChromeView: fullscreen floating button near the top edge (draggable along it), opens the menu.
 // - ToastView: centered click-through translucent status toast.
@@ -22,6 +22,9 @@ extension ViewerChromeStyle {
     static func menuImage(_ icon: String?) -> NSImage? {
         guard let icon, let name = menuSymbol(icon) else { return nil }
         let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        if icon == "disconnect" {
+            return img?.withSymbolConfiguration(.init(paletteColors: [.systemRed]))
+        }
         img?.isTemplate = true
         return img
     }
@@ -46,6 +49,8 @@ enum ViewerMenuBuilder {
             switch entry {
             case .separator:
                 menu.addItem(.separator())
+            case let .header(title):
+                menu.addItem(.sectionHeader(title: title))
             case let .sub(label, icon, items):
                 let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
                 item.image = ViewerChromeStyle.menuImage(icon)
@@ -92,6 +97,10 @@ enum ViewerMenuBuilder {
                         ]
                     ))
                     item.attributedTitle = attr
+                }
+                if icon == "disconnect" {
+                    item.attributedTitle = NSAttributedString(
+                        string: label, attributes: [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.systemRed])
                 }
                 menu.addItem(item)
             }
@@ -322,7 +331,7 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
     private static let toolbarId = NSToolbar.Identifier("uulan.viewer.toolbar")
     private static let statsItemId = NSToolbarItem.Identifier("uulan.viewer.stats")
     private static let displaysItemId = NSToolbarItem.Identifier("uulan.viewer.displays")
-    private static let defaultTools = ["quality", "keys", "files", "audio", "stats", "fullscreen", "more"]
+    private static let defaultTools = ["quality", "security", "devices", "tools", "audio", "fullscreen", "center"]
 
     let toolbar: NSToolbar
     private let statsField: NSTextField
@@ -355,8 +364,8 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
 
         // Pre-populate default toolbar buttons so the titlebar looks populated immediately.
         let placeholders: [(String, String)] = [
-            ("quality", "画质"), ("keys", "按键"), ("files", "文件"),
-            ("audio", "声音"), ("stats", "统计"), ("fullscreen", "全屏"), ("more", "更多"),
+            ("quality", "画质"), ("security", "安全"), ("devices", "外设"), ("tools", "工具"),
+            ("audio", "声音"), ("fullscreen", "全屏"), ("center", "控制中心"),
         ]
         for (name, label) in placeholders {
             let b = makeButton(name: name, label: label)
@@ -455,6 +464,8 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.view = statsField
             item.isNavigational = true
+            // A narrow window: the statistics make room first, the way to everything else stays.
+            item.visibilityPriority = .low
             return item
         }
         let prefix = "uulan.viewer.tool."
@@ -465,6 +476,7 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
         item.view = btn
         item.label = btn.title
         item.toolTip = btn.title
+        if name == "center" || name == "fullscreen" { item.visibilityPriority = .high }
         return item
     }
 }

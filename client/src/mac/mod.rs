@@ -407,7 +407,7 @@ enum FileJob {
 }
 
 /// Finder waits while files copied on the host are fetched for a paste (and gives up after a
-/// very long wait): bigger copies are not offered on the pasteboard; 文件 › 接收对方复制的文件 takes them.
+/// very long wait): bigger copies are not offered on the pasteboard; 工具 › 接收对方复制的文件 takes them.
 const MAC_PASTE_LIMIT: u64 = 1 << 30;
 
 /// The viewer window's command for privacy mode `mode` (PRIVACY_MODE_*), with the size of 超级屏.
@@ -931,7 +931,7 @@ impl MacSession {
                 unsafe { ls_viewer_withdraw_files(self.id) };
                 let size = files::size(t);
                 self.toast(&format!(
-                    "对方复制的{}（{size}）超过直接粘贴上限（1 GB），请用「文件 › 接收对方复制的文件」或「从对方下载…」",
+                    "对方复制的{}（{size}）超过直接粘贴上限（1 GB），请用「工具 › 接收对方复制的文件」或「从对方下载…」",
                     clip.label()
                 ));
             }

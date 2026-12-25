@@ -13,6 +13,8 @@ const CAP_W: f32 = 46.0;
 const FAB: f32 = 34.0;
 const FAB_TOP: f32 = 6.0;
 const FAB_RADIUS: f32 = 10.0;
+/// 控制中心 (Equalizer).
+const GLYPH_CENTER: u16 = 0xE9E9;
 
 pub(super) const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
@@ -187,18 +189,11 @@ fn glyph_font(px: f32, quality: FONT_QUALITY) -> HFONT {
 fn menu_glyph(i: Icon) -> u16 {
     match i {
         Icon::Display => 0xE7F4,        // TVMonitor
-        Icon::Resolution => 0xE799,     // AspectRatio
-        Icon::Fps => 0xE916,            // Stopwatch
         Icon::Quality => 0xE8B9,        // Photo
-        Icon::Codec => 0xE714,          // Video
         Icon::Audio => 0xE767,          // Volume
-        Icon::Clipboard => 0xE77F,      // Paste
-        Icon::Privacy => 0xED1A,        // Hide
-        Icon::DisplayOff => 0xE708,     // QuietHours (moon)
-        Icon::PrivacyImage => 0xE91B,   // Photo2
-        Icon::Game => 0xE7FC,           // Game
-        Icon::Files => 0xE8B7,          // Folder
-        Icon::Keys => 0xE765,           // KeyboardClassic
+        Icon::Security => 0xEA18,       // Shield
+        Icon::Devices => 0xE765,        // KeyboardClassic
+        Icon::Tools => 0xE90F,          // Repair
         Icon::More => 0xE712,           // More
         Icon::Fullscreen => 0xE740,     // FullScreen
         Icon::ExitFullscreen => 0xE73F, // BackToWindow
@@ -248,6 +243,12 @@ fn set_menu_theme(dark: bool) {
 /// A menu icon: the glyph as a 32-bit premultiplied-alpha bitmap (menus draw those with alpha).
 /// None when GDI failed.
 pub(super) fn menu_icon(i: Icon, px: i32, color: COLORREF) -> Option<HBITMAP> {
+    // 断开连接 in red, a lighter one on the dark menu.
+    let color = match i {
+        Icon::Disconnect if color == DARK.text => rgb(255, 99, 89),
+        Icon::Disconnect => CLOSE_HOVER,
+        _ => color,
+    };
     let key = (menu_glyph(i), px, color.0);
     if let Some(b) = MENU_ICONS.with(|c| c.borrow().get(&key).copied()) {
         return Some(b);
@@ -435,15 +436,17 @@ impl Ui {
                 .into_iter()
                 .map(|t| {
                     let glyph = match t.tool {
-                        Tool::Quality => 0xE7F4,
-                        Tool::Keys => 0xE765,
-                        Tool::Files => 0xE8B7,
-                        Tool::Audio => if t.active { 0xE767 } else { 0xE74F },
-                        Tool::Stats => 0xE9D9,
-                        Tool::Fullscreen => if t.active { 0xE73F } else { 0xE740 },
-                        Tool::More => 0xE712,
+                        // (As in 控制中心.)
+                        Tool::Quality => menu_glyph(Icon::Quality),
+                        Tool::Security => menu_glyph(Icon::Security),
+                        Tool::Devices => menu_glyph(Icon::Devices),
+                        Tool::Tools => menu_glyph(Icon::Tools),
+                        Tool::Audio => if t.active { menu_glyph(Icon::Audio) } else { 0xE74F }, // Mute
+                        Tool::Fullscreen => menu_glyph(if t.active { Icon::ExitFullscreen } else { Icon::Fullscreen }),
+                        Tool::Center => GLYPH_CENTER,
                     };
-                    let active = t.tool == Tool::Stats && t.active;
+                    // Something of this category is on; 声音 and 全屏 say it with their icon.
+                    let active = t.active && t.tool.menu().is_some();
                     Item { btn: Btn::Tool(t.tool), glyph, label: t.label, active }
                 })
                 .collect()

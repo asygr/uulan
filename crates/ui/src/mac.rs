@@ -140,7 +140,7 @@ fn set_menus(in_session: bool, swap_enabled: bool, cx: &mut App) {
             MenuItem::action("显示统计", SessionStats).disabled(off),
             MenuItem::action("全屏时显示悬浮按钮", SessionToolbar).disabled(off),
             MenuItem::separator(),
-            MenuItem::action("打开会话菜单", SessionMenu).disabled(off),
+            MenuItem::action("打开控制中心", SessionMenu).disabled(off),
             MenuItem::action("刷新画面", SessionRefresh).disabled(off),
             MenuItem::separator(),
             MenuItem::action("最小化", SessionMinimize).disabled(off),

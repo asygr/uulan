@@ -524,8 +524,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             } else {
                 popupMenu(kind: "full", at: NSPoint(x: view.bounds.midX, y: view.bounds.height - 8), in: view)
             }
-        } else if let moreBtn = toolbarController.buttonView(for: "more"), moreBtn.window === window {
-            popupMenu(kind: "full", anchor: moreBtn)
+        } else if let button = toolbarController.buttonView(for: "center"), button.window === window {
+            popupMenu(kind: "full", anchor: button)
         } else {
             popupMenu(kind: "full", at: NSPoint(x: max(16, view.bounds.width - 220), y: view.bounds.height - 8), in: view)
         }

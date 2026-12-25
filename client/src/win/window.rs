@@ -651,6 +651,7 @@ unsafe fn populate_menu(menu: HMENU, entries: &[Entry], icons: (i32, COLORREF)) 
     for e in entries {
         match e {
             Entry::Separator => add_item(menu, MF_SEPARATOR, 0, ""),
+            Entry::Header(label) => add_item(menu, MF_STRING | MF_GRAYED, 0, label),
             Entry::Sub { label, icon, items } => {
                 if let Ok(sub) = CreatePopupMenu() {
                     populate_menu(sub, items, icons);
@@ -1793,7 +1794,7 @@ impl Ui {
         f(&st)
     }
 
-    /// Hotkey / legacy entry: the full menu under the "more" button (or the floating button).
+    /// Hotkey: 控制中心 under its button in the title bar, or at the floating button.
     fn open_menu(&self) {
         let anchor = if self.fullscreen() {
             let mut r = RECT::default();
@@ -1807,7 +1808,7 @@ impl Ui {
             }
             r
         } else {
-            self.title_button_rect(Btn::Tool(Tool::More))
+            self.title_button_rect(Btn::Tool(Tool::Center))
         };
         self.popup_menu(MenuKind::Full, POINT { x: anchor.left, y: anchor.bottom + 2 });
     }

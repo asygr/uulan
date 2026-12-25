@@ -760,7 +760,7 @@ final class HostSessionAdapter {
         let token = self.token
         if let total = (clip["total"] as? NSNumber)?.uint64Value, total > Self.macPasteLimit {
             withdrawRemoteFiles()
-            let msg = "复制的\(label)（\(Self.formatBytes(total))）超过 Mac 访达直接粘贴上限（1 GB），请拖拽到窗口或使用「文件 › 发送文件…」"
+            let msg = "复制的\(label)（\(Self.formatBytes(total))）超过 Mac 访达直接粘贴上限（1 GB），请拖拽到窗口或使用「发送文件…」"
             log("host: \(msg)")
             msg.withCString { uulan_host_notice(token, $0) }
             return

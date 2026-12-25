@@ -875,9 +875,9 @@ impl MainView {
                 Some(st)
             } else if r.connected() {
                 Some(if cfg!(target_os = "macos") {
-                    "远程窗口已打开。⌃⌥⇧Q 断开，⌃⌥⇧O 打开菜单。".to_string()
+                    "远程窗口已打开。⌃⌥⇧Q 断开，⌃⌥⇧O 打开控制中心。".to_string()
                 } else {
-                    "远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开菜单。".to_string()
+                    "远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开控制中心。".to_string()
                 })
             } else {
                 None
@@ -1048,7 +1048,7 @@ impl MainView {
                     (Some(e), _) => e.clone(),
                     (None, Some(n)) => n.clone(),
                     (None, None) => {
-                        "开启隐私屏时在对方电脑屏幕上显示的画面；不设置就是黑屏。会话中也可以在菜单「隐私屏图片」里随时更换。".into()
+                        "开启隐私屏时在对方电脑屏幕上显示的画面；不设置就是黑屏。会话中也可以在「安全 › 隐私屏图片」里随时更换。".into()
                     }
                 }
                 .into(),
@@ -1566,7 +1566,7 @@ impl MainView {
             .gap_5()
             .child(page_header(
                 "设置",
-                if in_session { "保存在本机，从下次连接起生效：正在进行的会话在它的菜单里改" } else { "保存在本机，下次启动沿用" },
+                if in_session { "保存在本机，从下次连接起生效：正在进行的会话在它的控制中心里改" } else { "保存在本机，下次启动沿用" },
                 None,
                 &theme,
             ))
@@ -1580,7 +1580,7 @@ impl MainView {
                 ))),
             )
             .child(
-                v_flex().gap_2().child(section_with_hint("远程会话", "下次连接生效，会话中可在工具条里改", &theme)).child(
+                v_flex().gap_2().child(section_with_hint("远程会话", "下次连接生效；会话中在标题栏或控制中心里改，改完一样会保存", &theme)).child(
                     group(&theme)
                         .child(toggle("audio", "声音", "播放对方电脑的声音（48 kHz 立体声）", st.audio, |c, v| c.settings.audio = v, true, cx))
                         .child(toggle("clipboard", "剪贴板同步", "两边复制的文本与文件自动同步", st.clipboard, |c, v| c.settings.clipboard = v, false, cx))
@@ -1683,7 +1683,7 @@ impl MainView {
         let keys = [
             ('F', "全屏 / 退出全屏"),
             ('G', "游戏模式（锁定鼠标，发送相对位移）"),
-            ('O', "打开菜单"),
+            ('O', "打开控制中心"),
             ('T', "显示 / 隐藏全屏悬浮按钮"),
             ('S', "显示统计"),
             ('M', "最小化"),

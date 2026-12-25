@@ -5,6 +5,8 @@ import Foundation
 
 public enum ViewerMenuEntry {
     case separator
+    /// The title of a group of entries.
+    case header(String)
     case sub(label: String, icon: String?, items: [ViewerMenuEntry])
     case item(label: String, id: UInt32?, checked: Bool, enabled: Bool, keys: String?, hotkey: String?, icon: String?)
 }
@@ -101,6 +103,10 @@ public struct ViewerUIModel {
                 continue
             }
             guard let label = d["label"] as? String else { continue }
+            if (d["header"] as? Bool) == true {
+                out.append(.header(label))
+                continue
+            }
             if let sub = d["items"] as? [[String: Any]] {
                 out.append(.sub(label: label, icon: d["icon"] as? String, items: parseEntries(sub)))
                 continue
@@ -128,15 +134,11 @@ public struct ViewerUIModel {
 public enum ViewerChromeStyle {
     public static func symbolName(for tool: String, active: Bool) -> String {
         switch tool {
-        case "quality": return "slider.horizontal.3"
-        case "keys": return "keyboard"
-        case "files": return "folder"
+        // (As in 控制中心.)
+        case "quality", "security", "devices", "tools": return menuSymbol(tool) ?? "circle"
         case "audio": return active ? "speaker.wave.2" : "speaker.slash"
-        case "stats": return active ? "chart.bar.fill" : "chart.bar"
         case "fullscreen": return active ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
-        case "minimize": return "minus"
-        case "disconnect": return "power"
-        case "more": return "ellipsis.circle"
+        case "center": return "slider.horizontal.3"
         default: return "circle"
         }
     }
@@ -145,18 +147,11 @@ public enum ViewerChromeStyle {
     public static func menuSymbol(_ icon: String) -> String? {
         switch icon {
         case "display": return "display"
-        case "resolution": return "aspectratio"
-        case "fps": return "speedometer"
         case "quality": return "photo"
-        case "codec": return "film"
         case "audio": return "speaker.wave.2"
-        case "clipboard": return "doc.on.clipboard"
-        case "privacy": return "eye.slash"
-        case "display_off": return "moon"
-        case "privacy_image": return "photo"
-        case "game": return "gamecontroller"
-        case "files": return "folder"
-        case "keys": return "keyboard"
+        case "security": return "lock.shield"
+        case "devices": return "keyboard"
+        case "tools": return "wrench.and.screwdriver"
         case "more": return "ellipsis.circle"
         case "fullscreen": return "arrow.up.left.and.arrow.down.right"
         case "exit_fullscreen": return "arrow.down.right.and.arrow.up.left"
@@ -168,16 +163,15 @@ public enum ViewerChromeStyle {
 
     public static func menuKind(for tool: String) -> String? {
         switch tool {
-        case "quality": return "quality"
-        case "keys": return "keys"
-        case "files": return "files"
-        case "more": return "full"
+        case "quality", "security", "devices", "tools": return tool
+        case "center": return "full"
         default: return nil
         }
     }
 
+    /// Lit while something of its category is on; 声音 and 全屏 say it with their icon.
     public static func isHighlightToggle(_ tool: String) -> Bool {
-        tool == "stats"
+        menuKind(for: tool) != nil
     }
 }
 
