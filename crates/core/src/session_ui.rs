@@ -1030,6 +1030,7 @@ pub fn ui_json(st: &State) -> Value {
         "combos": combos(st.host_os()).iter().map(|c| c.scancodes.to_vec()).collect::<Vec<_>>(),
         "show_stats": s.show_stats,
         "show_toolbar": s.show_toolbar,
+        "edge_side": s.edge_side.id(),
         "edge_pos": s.edge_pos,
         "swap_ctrl_cmd": s.swap_ctrl_cmd && st.swap_applies(),
     })
@@ -1316,6 +1317,7 @@ mod tests {
         assert_eq!(menus, ["devices", "full", "quality", "security", "tools"]);
         assert_eq!(j["menus"]["tools"][0], json!({ "label": "文件", "header": true }));
         assert_eq!((&j["toolbar"][3]["tool"], &j["toolbar"][6]["tool"]), (&json!("tools"), &json!("center")));
+        assert_eq!(j["edge_side"], json!("top"));
         assert_eq!(j["combos"].as_array().unwrap().len(), MAC_COMBOS.len());
         assert!(j["displays"].as_array().unwrap().is_empty());
     }

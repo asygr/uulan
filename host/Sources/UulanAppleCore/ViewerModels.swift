@@ -49,6 +49,7 @@ public struct ViewerUIModel {
     public var combos: [[UInt16]] = []
     public var showStats: Bool = false
     public var showToolbar: Bool = true
+    public var edge = ViewerEdge.top
     public var edgePos: CGFloat = 0.5
     public var swapCtrlCmd: Bool = false
 
@@ -90,6 +91,7 @@ public struct ViewerUIModel {
         if let n = obj["edge_pos"] as? NSNumber {
             m.edgePos = CGFloat(max(0.0, min(1.0, n.doubleValue)))
         }
+        if let s = obj["edge_side"] as? String { m.edge = ViewerEdge(rawValue: s) ?? .top }
         if let b = obj["swap_ctrl_cmd"] as? Bool { m.swapCtrlCmd = b }
         return m
     }
@@ -128,6 +130,38 @@ public struct ViewerUIModel {
             let id = (d["id"] as? NSNumber)?.uint32Value
             return ViewerToolDef(tool: tool, label: label, active: active, id: id)
         }
+    }
+}
+
+/// The edge of the screen the fullscreen floating button is at, and the geometry of it
+/// (uulan_core::overlay; here y goes up).
+public enum ViewerEdge: String, Sendable {
+    case top, left, right, bottom
+
+    /// The floating button (as in uulan_core::overlay): the button itself, the room around it (its
+    /// shadow; the gap to the edge when it is out), and how much of it shows when it is tucked away.
+    public static let body: CGFloat = 36, margin: CGFloat = 8, lip: CGFloat = 11
+
+    /// Where a button of `size` (with the room around it) centered at `pos` (0–1, from the left or
+    /// the top) lies in an area of `area`; `out`: 1 all of it shows, right at the edge, 0 its lip.
+    public func origin(pos: CGFloat, size: CGFloat, out: CGFloat, in area: CGSize) -> CGPoint {
+        func along(_ len: CGFloat) -> CGFloat { min(max(0, (pos * len - size / 2).rounded()), max(0, len - size)) }
+        let hidden = ((size - Self.margin - Self.lip) * (1 - out)).rounded()
+        switch self {
+        case .top: return CGPoint(x: along(area.width), y: area.height - size + hidden)
+        case .bottom: return CGPoint(x: along(area.width), y: -hidden)
+        case .left: return CGPoint(x: -hidden, y: area.height - size - along(area.height))
+        case .right: return CGPoint(x: area.width - size + hidden, y: area.height - size - along(area.height))
+        }
+    }
+
+    /// Let go with its center at `c`: the nearest edge, and where along it.
+    public static func dock(_ c: CGPoint, in area: CGSize) -> (ViewerEdge, CGFloat) {
+        let (w, h) = (max(area.width, 1), max(area.height, 1))
+        let edges: [(ViewerEdge, CGFloat)] = [(.top, h - c.y), (.left, c.x), (.right, w - c.x), (.bottom, c.y)]
+        let edge = edges.min { $0.1 < $1.1 }!.0
+        let pos = edge == .top || edge == .bottom ? c.x / w : (h - c.y) / h
+        return (edge, min(max(0, pos), 1))
     }
 }
 
@@ -280,6 +314,29 @@ public enum ViewerCodecLabel {
 }
 
 public enum ViewerStatsFormatter {
+    /// The lines of the fullscreen statistics panel, name and value (uulan_core::overlay::StatsView).
+    public static func rows(
+        elapsed: Int,
+        width: Int,
+        height: Int,
+        codec: String,
+        fps: Double,
+        mbps: Double,
+        rttUs: UInt64,
+        loss: Double
+    ) -> [(String, String)] {
+        func short(_ v: Double) -> String { String(format: v < 10 ? "%.1f" : "%.0f", v) }
+        return [
+            ("时长", String(format: "%02d:%02d:%02d", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)),
+            ("画面", "\(width)×\(height)"),
+            ("编码", codec),
+            ("帧率", String(format: "%.0f fps", fps)),
+            ("码率", "\(short(mbps)) Mbit/s"),
+            ("网络", "\(short(Double(rttUs) / 1000)) ms"),
+            ("丢包", String(format: "%.1f%%", loss)),
+        ]
+    }
+
     /// UI_SPEC.md: 宽×高 编码 · N fps · RTT N ms · N Mbit/s
     public static func format(
         width: Int,

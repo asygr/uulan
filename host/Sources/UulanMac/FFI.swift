@@ -350,7 +350,7 @@ private func resolveViewer(_ id: UInt64) -> ViewerController? {
 
 /// Connects (in the background) and opens a viewer window. Params JSON: host, port, password,
 /// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, swap_ctrl_cmd,
-/// show_stats, fullscreen, show_toolbar, edge_pos. Events: connected, reconnected,
+/// show_stats, fullscreen, show_toolbar, edge_side, edge_pos. Events: connected, reconnected,
 /// reconnect_failed, cmd, edge_pos, window_state, privacy, files, file_cancel, paste_files,
 /// host_copied, then exactly one closed. Any thread.
 @_cdecl("ls_viewer_open")
@@ -373,6 +373,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
     let stats = bool("show_stats", false)
     let fullscreen = bool("fullscreen", false)
     let showToolbar = bool("show_toolbar", true)
+    let edge = (obj["edge_side"] as? String).flatMap(ViewerEdge.init(rawValue:)) ?? .top
     let edgePos = CGFloat((obj["edge_pos"] as? NSNumber)?.doubleValue ?? 0.5)
     let placeObj = obj["window_place"] as? [String: Any]
 
@@ -398,7 +399,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             let i = session.info
             let c = ViewerController(session: session, swapPref: swap, showStats: stats, fullscreen: fullscreen,
-                                     showToolbar: showToolbar, edgePos: edgePos,
+                                     showToolbar: showToolbar, edge: edge, edgePos: edgePos,
                                      placement: MacDisplayPlacement.parsePlacement(placeObj))
             // Register controller BEFORE emitting "connected" so immediate ls_viewer_set_ui finds it.
             slot.controller = c
@@ -406,8 +407,8 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             c.onCommand = { cmdId in
                 slot.emitEvent(["event": "cmd", "id": Int(cmdId)])
             }
-            c.onEdgePos = { pos in
-                slot.emitEvent(["event": "edge_pos", "pos": Double(pos)])
+            c.onEdgePos = { edge, pos in
+                slot.emitEvent(["event": "edge_pos", "side": edge.rawValue, "pos": Double(pos)])
             }
             c.onWindowState = { fs, next, game in
                 slot.emitEvent(["event": "window_state", "fullscreen": fs, "next_fullscreen": next, "game": game])

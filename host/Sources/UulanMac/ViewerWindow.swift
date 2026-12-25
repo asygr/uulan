@@ -32,13 +32,13 @@ enum ViewerKeys {
     }
 }
 
-/// The video area: hosts the display layer, fullscreen edge chrome, click-through toast,
+/// The video area: hosts the display layer, fullscreen button and statistics, click-through toast,
 /// and maps mouse positions to 0..65535 over the picture.
 final class ViewerView: NSView {
     weak var controller: ViewerController?
     let videoLayer: AVSampleBufferDisplayLayer
-    let statsLayer = CATextLayer()
     let edgeChrome = EdgeChromeView(frame: .zero)
+    let statsPanel = StatsPanelView(frame: .zero)
     let toastView = ToastView(frame: .zero)
     let transferBar = TransferBarView(frame: .zero)
     var streamSize = CGSize(width: 16, height: 9) {
@@ -59,15 +59,8 @@ final class ViewerView: NSView {
         layer?.backgroundColor = CGColor(gray: 0, alpha: 1)
         layer?.addSublayer(videoLayer)
 
-        statsLayer.fontSize = 12
-        statsLayer.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        statsLayer.foregroundColor = CGColor(gray: 1, alpha: 1)
-        statsLayer.backgroundColor = CGColor(gray: 0, alpha: 0.55)
-        statsLayer.cornerRadius = 4
-        statsLayer.isHidden = true
-        layer?.addSublayer(statsLayer)
-
         edgeChrome.isHidden = true
+        addSubview(statsPanel)
         addSubview(edgeChrome)
         addSubview(toastView)
         addSubview(transferBar)
@@ -110,10 +103,9 @@ final class ViewerView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         videoLayer.frame = bounds
-        statsLayer.contentsScale = window?.backingScaleFactor ?? 2
-        statsLayer.frame = CGRect(x: 8, y: bounds.height - 28, width: min(max(bounds.width - 16, 0), 640), height: 20)
         CATransaction.commit()
         edgeChrome.layoutInSuperview()
+        statsPanel.layoutInSuperview()
         toastView.layoutInSuperview()
         transferBar.layoutInSuperview()
     }
@@ -212,6 +204,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var statsTimer: Timer?
     private var lastStats = (time: UInt64(0), bytes: 0, frames: 0)
     private var lastStatsText = ""
+    private var lastStatsRows: [(String, String)] = []
+    /// The session began (reconnects don't count).
+    private let started = Date()
     private var visible = true
     private var closed = false
     private var scrollAcc = (x: 0.0, y: 0.0)
@@ -236,12 +231,11 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     var showToolbar = true {
         didSet { updateChromeVisibility(); updateStatsDisplay() }
     }
-    var edgePos: CGFloat = 0.5
 
     /// Called once, after the window closed: nil when the user closed it, else why it ended.
     var onClosed: ((String?) -> Void)?
     var onCommand: ((UInt32) -> Void)?
-    var onEdgePos: ((CGFloat) -> Void)?
+    var onEdgePos: ((ViewerEdge, CGFloat) -> Void)?
     /// Fullscreen now, fullscreen for the next session, game mode.
     var onWindowState: ((Bool, Bool, Bool) -> Void)?
     var onReconnected: ((ViewerInfo) -> Void)?
@@ -290,7 +284,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     init(session: ViewerSession, swapPref: Bool = true, showStats: Bool = false, fullscreen: Bool = false,
-         showToolbar: Bool = true, edgePos: CGFloat = 0.5, placement: WindowPlacement? = nil) {
+         showToolbar: Bool = true, edge: ViewerEdge = .top, edgePos: CGFloat = 0.5, placement: WindowPlacement? = nil) {
         self.session = session
         self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
         let info = session.info
@@ -299,7 +293,6 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         self.startFullscreen = fullscreen
         self.prefersFullscreen = fullscreen
         self.showToolbar = showToolbar
-        self.edgePos = max(0.0, min(1.0, edgePos))
         self.targetDisplayID = placement?.displayID
         self.restoredFrame = placement?.rect
         self.startZoomed = placement?.zoomed ?? false
@@ -338,11 +331,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
         view.edgeChrome.onMenu = { [weak self] kind, anchor in self?.popupMenu(kind: kind, anchor: anchor) }
         view.transferBar.onCancel = { [weak self] dir in self?.onFileCancel?(dir) }
-        view.edgeChrome.onEdgePosChanged = { [weak self] pos in
-            guard let self else { return }
-            self.edgePos = pos
-            self.onEdgePos?(pos)
-        }
+        view.edgeChrome.onMoved = { [weak self] edge, pos in self?.onEdgePos?(edge, pos) }
+        view.edgeChrome.update(edge: edge, pos: edgePos)
 
         wireSessionCallbacks(session)
         applyCursor()
@@ -419,10 +409,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         uiModel = model
         showStats = model.showStats
         showToolbar = model.showToolbar
-        edgePos = model.edgePos
         swapCmdCtrl = model.swapCtrlCmd
         toolbarController.update(model: model)
-        view.edgeChrome.update(model: model, statsText: lastStatsText)
+        view.edgeChrome.update(edge: model.edge, pos: model.edgePos)
         updateChromeVisibility()
         updateStatsDisplay()
     }
@@ -531,31 +520,47 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
-    /// Below `anchor`; from the fullscreen floating button on the right half of the screen, the
-    /// menu's right edge lines up with the button's (it opens to the left).
+    /// Below `anchor`; from the fullscreen floating button, away from the edge it is at.
     private func popupMenu(kind: String, anchor: NSView) {
-        let pt = NSPoint(x: 0, y: anchor.isFlipped ? anchor.bounds.height + 4 : -4)
-        let fab = anchor === view.edgeChrome
-        let right = fab && view.edgeChrome.frame.midX > view.bounds.midX
-        popupMenu(kind: kind, at: pt, in: anchor, rightEdge: right ? anchor.bounds.width : nil, fromFab: fab)
+        guard anchor === view.edgeChrome else {
+            popupMenu(kind: kind, at: NSPoint(x: 0, y: anchor.isFlipped ? anchor.bounds.height + 4 : -4), in: anchor)
+            return
+        }
+        guard !closed, !menuOpen else { return }
+        let fab = view.edgeChrome
+        fab.setMenuOpen(true)
+        popupMenu(kind: kind, in: fab) { [view] menu in
+            let (right, low) = (fab.frame.midX > view.bounds.midX, fab.frame.midY < view.bounds.midY)
+            // The button itself, without the room around it.
+            let b = fab.bounds.insetBy(dx: ViewerEdge.margin, dy: ViewerEdge.margin), gap: CGFloat = 6
+            let x = right ? b.maxX - menu.width : b.minX, y = low ? b.minY + menu.height : b.maxY
+            switch fab.edge {
+            case .top: return NSPoint(x: x, y: b.minY - gap)
+            case .bottom: return NSPoint(x: x, y: b.maxY + gap + menu.height)
+            case .left: return NSPoint(x: b.maxX + gap, y: y)
+            case .right: return NSPoint(x: b.minX - gap - menu.width, y: y)
+            }
+        }
+        fab.setMenuOpen(false)
     }
 
-    private func popupMenu(kind: String, at point: NSPoint, in anchor: NSView, rightEdge: CGFloat? = nil, fromFab: Bool = false) {
+    private func popupMenu(kind: String, at point: NSPoint, in anchor: NSView) {
+        popupMenu(kind: kind, in: anchor) { _ in point }
+    }
+
+    /// `place`: the menu's top left corner in `anchor`, for its size.
+    private func popupMenu(kind: String, in anchor: NSView, place: (NSSize) -> NSPoint) {
         guard !closed, !menuOpen, let entries = uiModel.menus[kind], !entries.isEmpty else { return }
         let menu = ViewerMenuBuilder.build(entries: entries, target: self, action: #selector(menuItemClicked(_:)), delegate: self, dark: isFullscreen)
         menuOpen = true
         activeMenu = menu
         releaseKeys()
         unlockMouse()
-        if fromFab { view.edgeChrome.setMenuOpen(true) }
 
-        var at = point
-        if let r = rightEdge { at.x = r - menu.size.width }
-        _ = menu.popUp(positioning: nil, at: at, in: anchor)
+        _ = menu.popUp(positioning: nil, at: place(menu.size), in: anchor)
 
         activeMenu = nil
         menuOpen = false
-        if fromFab { view.edgeChrome.setMenuOpen(false) }
         if !closed {
             window.makeFirstResponder(view)
             if gameMode && window.isKeyWindow { lockMouse() }
@@ -951,7 +956,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         let p = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
         if window.isKeyWindow && view.videoRect.contains(p) {
             // Don't override arrow cursor when hovering over the fullscreen edge chrome or the transfer bar.
-            if (view.edgeChrome.isHidden || !view.edgeChrome.frame.contains(p)) && !view.transferBar.covers(p) {
+            if !view.edgeChrome.covers(p) && !view.transferBar.covers(p) {
                 c.set()
             }
         }
@@ -1164,7 +1169,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         case 0x03: cmdId = 1500   // F: Fullscreen
         case 0x05: cmdId = 1501   // G: Game mode
         case 0x1F: cmdId = 0      // O: OpenMenu (local)
-        case 0x11: cmdId = 1508   // T: Toggle fullscreen edge toolbar
+        case 0x11: cmdId = 1508   // T: Toggle the fullscreen button
         case 0x01: cmdId = 1507   // S: Stats
         case 0x02: cmdId = 1531   // D: Next display
         case 0x2E: cmdId = 1700   // M: Minimize
@@ -1202,7 +1207,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             return
         }
         let p = view.convert(e.locationInWindow, from: nil)
-        if (!view.edgeChrome.isHidden && view.edgeChrome.frame.contains(p)) || view.transferBar.covers(p) {
+        if view.edgeChrome.covers(p) || view.transferBar.covers(p) {
             return
         }
         let (x, y) = view.remotePoint(e)
@@ -1252,22 +1257,12 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func refresh() { session.requestKeyframe() }
 
     private func updateChromeVisibility() {
-        let showEdge = isFullscreen && showToolbar && !gameMode
-        view.edgeChrome.isHidden = !showEdge
-        if showEdge {
-            view.edgeChrome.layoutInSuperview()
-        }
+        view.edgeChrome.setShown(isFullscreen && showToolbar && !gameMode)
     }
 
     private func updateStatsDisplay() {
         toolbarController.updateStats(lastStatsText, showStats: showStats, gameMode: gameMode)
-        view.edgeChrome.updateStats(lastStatsText, showStats: showStats)
-        // Fallback top-left overlay only in fullscreen when edge tab is absent (hidden or game mode).
-        let useFallbackOverlay = showStats && isFullscreen && (!showToolbar || gameMode) && !lastStatsText.isEmpty
-        view.statsLayer.isHidden = !useFallbackOverlay
-        if useFallbackOverlay {
-            view.statsLayer.string = " \(lastStatsText) "
-        }
+        view.statsPanel.update(lastStatsRows, shown: showStats && isFullscreen)
     }
 
     private func scheduleViewport(delay: Double = 0.3) {
@@ -1308,6 +1303,16 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             fps: fps,
             rttUs: st.rttUs,
             mbps: mbps
+        )
+        lastStatsRows = ViewerStatsFormatter.rows(
+            elapsed: Int(-started.timeIntervalSinceNow),
+            width: w,
+            height: h,
+            codec: ViewerCodecLabel.label(hevc: session.info.hevc, chroma444: session.info.chroma444, regions: session.info.regions),
+            fps: fps,
+            mbps: mbps,
+            rttUs: st.rttUs,
+            loss: st.loss
         )
         updateStatsDisplay()
     }
@@ -1371,6 +1376,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         scheduleViewport()
         applyCursor()
         view.edgeChrome.layoutInSuperview()
+        view.statsPanel.layoutInSuperview()
         view.toastView.layoutInSuperview()
         view.transferBar.layoutInSuperview()
     }

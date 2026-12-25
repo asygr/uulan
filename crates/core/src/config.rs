@@ -155,6 +155,32 @@ impl CodecPref {
     }
 }
 
+/// A screen edge (the fullscreen floating button's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EdgeSide {
+    #[default]
+    Top,
+    Left,
+    Right,
+    Bottom,
+}
+
+impl EdgeSide {
+    /// The name in `ui_json` and the Mac viewer's events.
+    pub fn id(self) -> &'static str {
+        match self {
+            EdgeSide::Top => "top",
+            EdgeSide::Left => "left",
+            EdgeSide::Right => "right",
+            EdgeSide::Bottom => "bottom",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<EdgeSide> {
+        [EdgeSide::Top, EdgeSide::Left, EdgeSide::Right, EdgeSide::Bottom].into_iter().find(|s| s.id() == id)
+    }
+}
+
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
 /// This viewer composes region updates (client/src/win/regions.rs, ViewerRegions.swift).
@@ -182,9 +208,11 @@ pub struct Settings {
     pub fullscreen: bool,
     pub vsync: bool,
     pub show_stats: bool,
-    /// Fullscreen: the edge tab / toolbar on the top edge.
+    /// Fullscreen: the floating button.
     pub show_toolbar: bool,
-    /// Fullscreen edge tab position along the top edge (0 = left, 1 = right).
+    /// The screen edge the floating button sits at.
+    pub edge_side: EdgeSide,
+    /// Where along that edge (0 = left / top, 1 = right / bottom).
     pub edge_pos: f32,
     /// Windows: where the session window was when it closed, per host, newest first.
     pub window_places: Vec<crate::placement::WindowPlace>,
@@ -208,6 +236,7 @@ impl Default for Settings {
             vsync: false,
             show_stats: true,
             show_toolbar: true,
+            edge_side: EdgeSide::Top,
             edge_pos: 0.5,
             window_places: Vec::new(),
         }

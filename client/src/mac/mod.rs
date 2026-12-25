@@ -8,7 +8,7 @@ mod host;
 mod pool;
 
 use pool::swift;
-use uulan_core::config::{Config, Settings};
+use uulan_core::config::{Config, EdgeSide, Settings};
 use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
 use uulan_core::proto;
@@ -371,6 +371,7 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "swap_ctrl_cmd": req.settings.swap_ctrl_cmd,
         "show_stats": req.settings.show_stats,
         "show_toolbar": req.settings.show_toolbar,
+        "edge_side": req.settings.edge_side.id(),
         "edge_pos": req.settings.edge_pos,
         "fullscreen": req.settings.fullscreen,
     });
@@ -1140,7 +1141,8 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 sess.cancel_files(Some(if v["dir"] == "recv" { Dir::Recv } else { Dir::Send }));
             }
             Ok(v) if v["event"] == "edge_pos" => {
-                if let Some(pos) = v["pos"].as_f64() {
+                if let (Some(pos), Some(side)) = (v["pos"].as_f64(), v["side"].as_str().and_then(EdgeSide::from_id)) {
+                    sess.req.settings.edge_side = side;
                     sess.req.settings.edge_pos = (pos as f32).clamp(0.0, 1.0);
                     save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
                 }

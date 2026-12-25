@@ -152,6 +152,8 @@ void uulan_net_file_pull(const UulanNet *h);
 void uulan_net_request_keyframe(const UulanNet *h, bool throttled);
 
 void uulan_net_stats(const UulanNet *h, uint64_t *frames, uint64_t *bytes, uint64_t *rtt_us);
+/// Percent of the packets that did not come the first time, between the last two uulan_net_stats.
+double uulan_net_loss(const UulanNet *h);
 bool uulan_net_audio_format(const UulanNet *h, uint32_t *rate, uint16_t *channels);
 size_t uulan_net_audio_pop(const UulanNet *h, int16_t *out, size_t n, uint32_t prebuffer_ms);
 

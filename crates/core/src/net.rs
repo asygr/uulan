@@ -316,6 +316,8 @@ pub struct Stats {
     telem_mft_queued_max: AtomicU32,
     telem_decode_queue_max: AtomicU32,
     telem_samples: Mutex<TelemetrySamples>,
+    /// Packets (expected, missing at first) at the last take().
+    taken_pkts: Mutex<(u32, u32)>,
 }
 
 pub struct StatsSnapshot {
@@ -340,6 +342,8 @@ pub struct StatsSnapshot {
     pub target_fps: u32,
     #[allow(dead_code)]
     pub target_kbps: u32,
+    /// Percent of the packets that did not come the first time.
+    pub loss: f64,
 }
 
 impl Stats {
@@ -460,7 +464,11 @@ impl Stats {
             let n = n.swap(0, Relaxed);
             if n == 0 { 0.0 } else { s as f64 / n as f64 / 1000.0 }
         };
+        let pkts = (self.telem_pkts_expected.load(Relaxed), self.telem_pkts_missing_orig.load(Relaxed));
+        let last = std::mem::replace(&mut *self.taken_pkts.lock().unwrap(), pkts);
+        let (expected, missing) = (pkts.0.wrapping_sub(last.0), pkts.1.wrapping_sub(last.1));
         StatsSnapshot {
+            loss: if expected == 0 { 0.0 } else { (missing as f64 * 100.0 / expected as f64).min(100.0) },
             frames: self.frames.swap(0, Relaxed),
             bytes: self.bytes.swap(0, Relaxed),
             nacks: self.nacks.swap(0, Relaxed),

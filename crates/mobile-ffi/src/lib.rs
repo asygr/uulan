@@ -63,6 +63,8 @@ pub(crate) enum CombinedEvent {
 struct Totals {
     frames: u64,
     bytes: u64,
+    /// Percent of the packets lost, over the last interval asked for.
+    loss: f64,
     win: Window,
 }
 
@@ -910,6 +912,7 @@ pub(crate) fn net_stats_impl(s: &NetSession) -> (u64, u64, u64) {
     let mut t = s.totals.lock().unwrap();
     t.frames += snap.frames;
     t.bytes += snap.bytes;
+    t.loss = snap.loss;
     let frames = t.frames;
     let bytes = t.bytes;
     let rtt_us = s.stats.rtt_us.load(Relaxed);
@@ -1111,6 +1114,16 @@ pub unsafe extern "C" fn uulan_net_stats(h: *const NetSession, frames: *mut u64,
     if !rtt_us.is_null() {
         *rtt_us = r;
     }
+}
+
+/// Percent of the packets that did not come the first time, between the last two
+/// `uulan_net_stats` calls.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_loss(h: *const NetSession) -> f64 {
+    if h.is_null() {
+        return 0.0;
+    }
+    (*h).totals.lock().unwrap().loss
 }
 
 #[no_mangle]

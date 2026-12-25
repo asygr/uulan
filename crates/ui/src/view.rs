@@ -1537,9 +1537,9 @@ impl MainView {
             "连接后直接无边框全屏（Ctrl+Alt+Shift+F 切换）"
         };
         let toolbar_tip = if cfg!(target_os = "macos") {
-            "全屏时屏幕顶部的小按钮，点一下打开菜单（⌃⌥⇧T）"
+            "屏幕边上的小按钮，点一下打开控制中心；不用时只露出一小片边，可以拖到任意一边（⌃⌥⇧T）"
         } else {
-            "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）"
+            "屏幕边上的小按钮，点一下打开控制中心；不用时只露出一小片边，可以拖到任意一边（Ctrl+Alt+Shift+T）"
         };
         let privacy_img = self.privacy_image_row(false, &theme, cx);
         let save_dir = self.save_dir_row(&theme, cx);
@@ -1634,7 +1634,7 @@ impl MainView {
                         .child(toggle(
                             "stats",
                             "显示统计",
-                            "在标题栏和工具条显示帧率、延迟、码率",
+                            "帧率、码率、网络延迟等：窗口模式在标题栏，全屏时在右下角的半透明浮层",
                             st.show_stats,
                             |c, v| c.settings.show_stats = v,
                             false,

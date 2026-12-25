@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod files;
 pub mod headless;
 pub mod net;
+pub mod overlay;
 pub mod placement;
 pub mod proto;
 pub mod regions;

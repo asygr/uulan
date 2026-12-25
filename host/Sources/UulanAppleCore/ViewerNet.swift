@@ -224,11 +224,14 @@ public struct ViewerStats: Sendable {
     public var frames = 0
     public var bytes = 0
     public var rttUs: UInt64 = 0
+    /// Percent of the packets that did not come the first time, since the last `stats()`.
+    public var loss = 0.0
 
-    public init(frames: Int = 0, bytes: Int = 0, rttUs: UInt64 = 0) {
+    public init(frames: Int = 0, bytes: Int = 0, rttUs: UInt64 = 0, loss: Double = 0) {
         self.frames = frames
         self.bytes = bytes
         self.rttUs = rttUs
+        self.loss = loss
     }
 }
 
@@ -401,7 +404,7 @@ public struct UulanViewerFFI {
             stats: { h in
                 var frames: UInt64 = 0, bytes: UInt64 = 0, rtt: UInt64 = 0
                 uulan_net_stats(h, &frames, &bytes, &rtt)
-                return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt)
+                return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt, loss: uulan_net_loss(h))
             },
             audioFormat: { h in
                 var rate: UInt32 = 0, ch: UInt16 = 0
