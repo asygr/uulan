@@ -21,14 +21,130 @@ pub const ALT_RIGHT: u16 = 0xE038;
 pub const WIN: u16 = 0xE05B;
 pub const WIN_RIGHT: u16 = 0xE05C;
 
-/// Command <-> Control, so Cmd+C on an Apple viewer is Ctrl+C on a Windows host (and back).
-pub fn swap_cmd_ctrl(sc: u16) -> u16 {
-    match sc {
-        CTRL => WIN,
-        WIN => CTRL,
-        CTRL_RIGHT => WIN_RIGHT,
-        WIN_RIGHT => CTRL_RIGHT,
-        x => x,
+/// The modifier keys that differ between a PC and a Mac keyboard, by their PC name: on a Mac
+/// `Ctrl` is ⌃ Control, `Alt` ⌥ Option and `Win` ⌘ Command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModKey {
+    Ctrl,
+    Alt,
+    Win,
+}
+
+impl ModKey {
+    pub const ALL: [ModKey; 3] = [ModKey::Ctrl, ModKey::Alt, ModKey::Win];
+
+    /// What a computer running `os` (proto::OS_*) calls it.
+    pub fn name(self, os: u8) -> &'static str {
+        let mac = os == crate::proto::OS_MAC;
+        match self {
+            ModKey::Ctrl if mac => "⌃ Control",
+            ModKey::Alt if mac => "⌥ Option",
+            ModKey::Win if mac => "⌘ Command",
+            ModKey::Ctrl => "Ctrl",
+            ModKey::Alt => "Alt",
+            ModKey::Win => "Win",
+        }
+    }
+
+    fn of(sc: u16) -> Option<(ModKey, bool)> {
+        Some(match sc {
+            CTRL => (ModKey::Ctrl, false),
+            CTRL_RIGHT => (ModKey::Ctrl, true),
+            ALT => (ModKey::Alt, false),
+            ALT_RIGHT => (ModKey::Alt, true),
+            WIN => (ModKey::Win, false),
+            WIN_RIGHT => (ModKey::Win, true),
+            _ => return None,
+        })
+    }
+
+    fn scancode(self, right: bool) -> u16 {
+        match (self, right) {
+            (ModKey::Ctrl, false) => CTRL,
+            (ModKey::Ctrl, true) => CTRL_RIGHT,
+            (ModKey::Alt, false) => ALT,
+            (ModKey::Alt, true) => ALT_RIGHT,
+            (ModKey::Win, false) => WIN,
+            (ModKey::Win, true) => WIN_RIGHT,
+        }
+    }
+}
+
+/// 按键映射: which modifier of the host each modifier on this keyboard is, one to one (a Mac viewer
+/// of a Windows host, or the other way round; between two of a kind keys go as they are).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeyMap {
+    pub ctrl: ModKey,
+    pub alt: ModKey,
+    pub win: ModKey,
+}
+
+impl Default for KeyMap {
+    /// Command <-> Control, so Cmd+C on a Mac is Ctrl+C on a Windows host (and back).
+    fn default() -> Self {
+        KeyMap { ctrl: ModKey::Win, alt: ModKey::Alt, win: ModKey::Ctrl }
+    }
+}
+
+impl KeyMap {
+    /// Every key as it is.
+    pub const DIRECT: KeyMap = KeyMap { ctrl: ModKey::Ctrl, alt: ModKey::Alt, win: ModKey::Win };
+
+    /// As the switch it was before (「Ctrl 与 Command 互换」), and still is on the phones.
+    pub fn from_swap(swap: bool) -> KeyMap {
+        if swap {
+            KeyMap::default()
+        } else {
+            KeyMap::DIRECT
+        }
+    }
+
+    pub fn get(&self, key: ModKey) -> ModKey {
+        match key {
+            ModKey::Ctrl => self.ctrl,
+            ModKey::Alt => self.alt,
+            ModKey::Win => self.win,
+        }
+    }
+
+    fn slot(&mut self, key: ModKey) -> &mut ModKey {
+        match key {
+            ModKey::Ctrl => &mut self.ctrl,
+            ModKey::Alt => &mut self.alt,
+            ModKey::Win => &mut self.win,
+        }
+    }
+
+    /// `key` becomes `to`. The key that was `to` gets what `key` had, so that none is left out.
+    pub fn set(&mut self, key: ModKey, to: ModKey) {
+        let had = self.get(key);
+        if let Some(other) = ModKey::ALL.into_iter().find(|k| self.get(*k) == to) {
+            *self.slot(other) = had;
+        }
+        *self.slot(key) = to;
+    }
+
+    /// Each modifier once (a config edited by hand may say anything).
+    pub fn is_one_to_one(&self) -> bool {
+        ModKey::ALL.iter().all(|to| ModKey::ALL.iter().any(|k| self.get(*k) == *to))
+    }
+
+    /// The scancode to send for the key with `sc`: left stays left, right stays right.
+    pub fn map(&self, sc: u16) -> u16 {
+        match ModKey::of(sc) {
+            Some((key, right)) => self.get(key).scancode(right),
+            None => sc,
+        }
+    }
+
+    /// In a number, for an atomic (`InputSender`).
+    pub fn pack(self) -> u32 {
+        self.ctrl as u32 | (self.alt as u32) << 8 | (self.win as u32) << 16
+    }
+
+    pub fn unpack(v: u32) -> KeyMap {
+        let key = |n: u32| ModKey::ALL[(v >> n & 0xFF).min(2) as usize];
+        KeyMap { ctrl: key(0), alt: key(8), win: key(16) }
     }
 }
 
@@ -403,10 +519,22 @@ mod tests {
     }
 
     #[test]
-    fn swap() {
-        assert_eq!(swap_cmd_ctrl(CTRL), WIN);
-        assert_eq!(swap_cmd_ctrl(WIN_RIGHT), CTRL_RIGHT);
-        assert_eq!(swap_cmd_ctrl(0x1E), 0x1E);
+    fn modifiers_map_one_to_one() {
+        let mut m = KeyMap::default();
+        assert_eq!((m.map(CTRL), m.map(WIN_RIGHT), m.map(ALT_RIGHT), m.map(0x1E)), (WIN, CTRL_RIGHT, ALT_RIGHT, 0x1E));
+        assert_eq!(KeyMap::from_swap(false).map(CTRL), CTRL);
+        // Win takes Alt's: Alt gets the Ctrl that Win had, Ctrl keeps its own.
+        m.set(ModKey::Win, ModKey::Alt);
+        assert_eq!(m, KeyMap { ctrl: ModKey::Win, alt: ModKey::Ctrl, win: ModKey::Alt });
+        for key in ModKey::ALL {
+            for to in ModKey::ALL {
+                let mut n = m;
+                n.set(key, to);
+                assert!(n.get(key) == to && n.is_one_to_one(), "{key:?} -> {to:?}: {n:?}");
+                assert_eq!(KeyMap::unpack(n.pack()), n);
+            }
+        }
+        assert!(!KeyMap { alt: ModKey::Win, ..m }.is_one_to_one());
         assert!(is_modifier(ALT_RIGHT) && !is_modifier(SPACE));
     }
 }

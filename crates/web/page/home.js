@@ -155,7 +155,11 @@ export class Home {
       row('4:4:4 色彩', can.regions_444 || can.hevc_444 ? '彩色文字更清晰，占用更多带宽' : '这个浏览器拿不到完整的色彩', flag('chroma_444', !can.regions_444 && !can.hevc_444)),
       row('声音', null, flag('audio')),
       row('剪贴板同步', null, flag('clipboard')),
-      row('Ctrl 与 ⌘ 互换', '控制另一种系统的电脑时，复制粘贴仍按自己的习惯', flag('swap_ctrl_cmd')),
+      row('Ctrl 与 ⌘ 互换', '控制另一种系统的电脑时，复制粘贴仍按自己的习惯', el('input', { type: 'checkbox', checked: !!v.swap_ctrl_cmd, onchange: (e) => {
+        // As a whole: what was mapped key by key in a session (「外设」) goes with it.
+        v.key_map = null;
+        keep('swap_ctrl_cmd', e.target.checked);
+      } })),
       row('显示统计', null, flag('show_stats')),
     ];
     if (s.coarse) {

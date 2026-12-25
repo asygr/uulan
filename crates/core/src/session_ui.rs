@@ -4,6 +4,7 @@
 //! uses them as menu ids, the Mac viewer as NSMenuItem tags and in its events.
 
 use crate::config::{CodecPref, Quality, Resolution, Settings, FPS_CHOICES};
+use crate::keymap::{KeyMap, ModKey};
 use crate::net::SessionInfo;
 use crate::proto::{self, DisplayInfo, OS_MAC, OS_WINDOWS};
 use crate::session::{super_screens, SUPER_SCREENS};
@@ -55,7 +56,10 @@ pub enum Cmd {
     CursorInVideo,
     /// Region updates on / off.
     Regions,
-    SwapCtrlCmd,
+    /// 按键映射: this key of the viewer's keyboard is that one on the host.
+    MapKey(ModKey, ModKey),
+    /// 按键映射 back to the default.
+    ResetKeys,
     Vsync,
     Stats,
     Toolbar,
@@ -95,6 +99,7 @@ const ID_FPS: u32 = 1200;
 const ID_QUALITY: u32 = 1300;
 const ID_CODEC: u32 = 1400;
 const ID_SUPER_SCREEN: u32 = 1540;
+const ID_KEY: u32 = 1550;
 const ID_COMBO: u32 = 1600;
 
 impl Cmd {
@@ -111,7 +116,6 @@ impl Cmd {
             Cmd::Audio => 1502,
             Cmd::Clipboard => 1503,
             Cmd::CursorInVideo => 1504,
-            Cmd::SwapCtrlCmd => 1505,
             Cmd::Vsync => 1506,
             Cmd::Stats => 1507,
             Cmd::Toolbar => 1508,
@@ -127,7 +131,9 @@ impl Cmd {
             Cmd::PickPrivacyImage => 1517,
             Cmd::ClearPrivacyImage => 1518,
             Cmd::Regions => 1519,
+            Cmd::ResetKeys => 1530,
             Cmd::NextDisplay => 1531,
+            Cmd::MapKey(key, to) => ID_KEY + key as u32 * 3 + to as u32,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -148,7 +154,6 @@ impl Cmd {
             1502 => Cmd::Audio,
             1503 => Cmd::Clipboard,
             1504 => Cmd::CursorInVideo,
-            1505 => Cmd::SwapCtrlCmd,
             1506 => Cmd::Vsync,
             1507 => Cmd::Stats,
             1508 => Cmd::Toolbar,
@@ -164,7 +169,9 @@ impl Cmd {
             1517 => Cmd::PickPrivacyImage,
             1518 => Cmd::ClearPrivacyImage,
             1519 => Cmd::Regions,
+            1530 => Cmd::ResetKeys,
             1531 => Cmd::NextDisplay,
+            _ if at(ID_KEY, 9).is_some() => Cmd::MapKey(ModKey::ALL[at(ID_KEY, 9)? / 3], ModKey::ALL[at(ID_KEY, 9)? % 3]),
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -341,16 +348,17 @@ pub struct State<'a> {
 }
 
 impl State<'_> {
-    /// Ctrl⇄Command only means something between a Mac and a Windows machine.
-    fn swap_applies(&self) -> bool {
+    /// The host's keyboard is the other kind: 按键映射 applies.
+    fn keys_differ(&self) -> bool {
         self.stream.is_some_and(|s| s.host_os != self.viewer.os())
     }
 
-    fn swap_label(&self) -> &'static str {
-        if self.viewer.os() == OS_MAC {
-            "⌘ 与 Control 互换"
+    /// The modifier keys as this host gets them.
+    pub fn keys(&self) -> KeyMap {
+        if self.keys_differ() {
+            self.settings.keys()
         } else {
-            "Ctrl 与 Command 互换"
+            KeyMap::DIRECT
         }
     }
 
@@ -628,8 +636,15 @@ fn device_items(st: &State) -> Vec<Entry> {
         Entry::header("键盘"),
         Entry::Sub { label: "发送组合键".into(), icon: None, items: combo_items(st) },
     ];
-    if st.swap_applies() {
-        out.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, st.settings.swap_ctrl_cmd));
+    if st.keys_differ() {
+        // One line per key of this keyboard, saying what it is over there.
+        let keys = st.settings.keys();
+        for key in ModKey::ALL {
+            let items = ModKey::ALL.iter().map(|to| Entry::cmd(to.name(st.host_os()), Cmd::MapKey(key, *to), keys.get(key) == *to)).collect();
+            let label = format!("{} → {}", key.name(v.os()), keys.get(key).name(st.host_os()));
+            out.push(Entry::Sub { label, icon: None, items });
+        }
+        out.push(Entry::cmd("还原默认按键", Cmd::ResetKeys, false).enabled_if(keys != KeyMap::default()));
     }
     out.extend([
         Entry::Separator,
@@ -925,8 +940,14 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
             s.regions = !s.regions;
             true
         }
-        Cmd::SwapCtrlCmd => {
-            s.swap_ctrl_cmd = !s.swap_ctrl_cmd;
+        Cmd::MapKey(key, to) => {
+            let mut keys = s.keys();
+            keys.set(key, to);
+            s.set_keys(keys);
+            false
+        }
+        Cmd::ResetKeys => {
+            s.set_keys(KeyMap::default());
             false
         }
         Cmd::Vsync => {
@@ -1032,8 +1053,13 @@ pub fn ui_json(st: &State) -> Value {
         "show_toolbar": s.show_toolbar,
         "edge_side": s.edge_side.id(),
         "edge_pos": s.edge_pos,
-        "swap_ctrl_cmd": s.swap_ctrl_cmd && st.swap_applies(),
+        "keys": key_indexes(&st.keys()),
     })
+}
+
+/// What Ctrl (⌃), Alt (⌥) and Win (⌘) are on the host, as indexes into these three.
+pub fn key_indexes(keys: &KeyMap) -> [u8; 3] {
+    ModKey::ALL.map(|k| keys.get(k) as u8)
 }
 
 #[cfg(test)]
@@ -1124,7 +1150,9 @@ mod tests {
         assert!(all.len() > 40);
         all.sort();
         all.dedup();
-        assert!(all.contains(&Cmd::NextDisplay.id()));
+        assert!([Cmd::MapKey(ModKey::Ctrl, ModKey::Ctrl), Cmd::MapKey(ModKey::Win, ModKey::Win), Cmd::ResetKeys, Cmd::NextDisplay]
+            .iter()
+            .all(|c| all.contains(&c.id())));
         for id in all {
             assert_eq!(Cmd::from_id(id).map(Cmd::id), Some(id), "id {id}");
         }
@@ -1195,13 +1223,34 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_and_command_are_swapped_between_the_systems_only() {
-        let s = Settings::default();
+    fn key_mapping() {
+        let mut s = Settings::default();
         let (mac, win) = (stream(OS_MAC, 1), stream(OS_WINDOWS, 1));
-        let swap = |v, st| lines(&menu(MenuKind::Devices, &state(v, &s, Some(st))))[2].clone();
-        assert_eq!(swap(Viewer::Mac, &mac), "-");
-        assert_eq!(swap(Viewer::Windows, &mac), "✓Ctrl 与 Command 互换");
-        assert_eq!(swap(Viewer::Mac, &win), "✓⌘ 与 Control 互换");
+        let keyboard = |s: &Settings, v, st| {
+            let m = lines(&menu(MenuKind::Devices, &state(v, s, Some(st))));
+            m[..m.iter().position(|l| l == "-").unwrap()].to_vec()
+        };
+        // Between two of a kind there is nothing to map.
+        assert_eq!(keyboard(&s, Viewer::Mac, &mac), ["# 键盘", "发送组合键 ▸"]);
+        assert_eq!(state(Viewer::Mac, &s, Some(&mac)).keys(), KeyMap::DIRECT);
+        // A browser has the keys of the computer it runs on.
+        assert_eq!((state(WEB, &s, Some(&mac)).keys(), state(WEB, &s, Some(&win)).keys()), (KeyMap::DIRECT, KeyMap::default()));
+        assert_eq!(
+            keyboard(&s, Viewer::Windows, &mac),
+            ["# 键盘", "发送组合键 ▸", "Ctrl → ⌘ Command ▸", "Alt → ⌥ Option ▸", "Win → ⌃ Control ▸", "还原默认按键"]
+        );
+        // Alt becomes ⌘: Ctrl, which was that, gets ⌥. (Applied at once, without a reconnect.)
+        assert_eq!(apply(Cmd::MapKey(ModKey::Alt, ModKey::Win), &mut s, false), Some(false));
+        assert_eq!(keyboard(&s, Viewer::Mac, &win)[2..5], ["⌃ Control → Alt ▸", "⌥ Option → Win ▸", "⌘ Command → Ctrl ▸"]);
+        let j = ui_json(&state(Viewer::Mac, &s, Some(&win)));
+        assert_eq!(j["keys"], json!([1, 2, 0]));
+        let reset = |s: &Settings| {
+            let m = menu(MenuKind::Devices, &state(Viewer::Mac, s, Some(&win)));
+            m.iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::ResetKeys), enabled: true, .. }))
+        };
+        assert!(reset(&s) && !s.swap_ctrl_cmd);
+        apply(Cmd::ResetKeys, &mut s, false);
+        assert!(!reset(&s) && s.swap_ctrl_cmd && s.keys() == KeyMap::default());
     }
 
     #[test]
@@ -1317,7 +1366,7 @@ mod tests {
         assert_eq!(menus, ["devices", "full", "quality", "security", "tools"]);
         assert_eq!(j["menus"]["tools"][0], json!({ "label": "文件", "header": true }));
         assert_eq!((&j["toolbar"][3]["tool"], &j["toolbar"][6]["tool"]), (&json!("tools"), &json!("center")));
-        assert_eq!(j["edge_side"], json!("top"));
+        assert_eq!((&j["edge_side"], &j["keys"]), (&json!("top"), &json!([0, 1, 2])));
         assert_eq!(j["combos"].as_array().unwrap().len(), MAC_COMBOS.len());
         assert!(j["displays"].as_array().unwrap().is_empty());
     }

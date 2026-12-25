@@ -463,6 +463,7 @@ impl Web {
         }));
         let switched = format!("已切换：{}×{} @ {} fps · {codec}", info.width, info.height, info.fps);
         self.stream = Some(stream);
+        self.map_keys();
         if why != Why::Restore {
             self.good = self.req.clone();
             self.good_game = self.game;
@@ -546,8 +547,8 @@ impl Web {
 
     // ---- settings and menus ----
 
-    fn push_ui(&self) {
-        let st = session_ui::State {
+    fn ui_state(&self) -> session_ui::State<'_> {
+        session_ui::State {
             viewer: Viewer::Web { mac: self.can.mac, regions: self.can.regions, regions_444: self.can.regions_444 },
             settings: &self.req.settings,
             stream: self.stream.as_ref(),
@@ -558,10 +559,20 @@ impl Web {
             game: self.game,
             privacy: self.privacy,
             transfers: self.transfers.is_active(),
-        };
-        let mut ui = session_ui::ui_json(&st);
+        }
+    }
+
+    fn push_ui(&self) {
+        let mut ui = session_ui::ui_json(&self.ui_state());
         ui["game"] = json!(self.game);
         self.page.event(json!({ "event": "ui", "ui": ui }));
+    }
+
+    /// 按键映射, for this host: a browser may have either system's keys.
+    fn map_keys(&self) {
+        if let Some(s) = self.session() {
+            s.input.set_keys(self.ui_state().keys());
+        }
     }
 
     /// The page keeps changed settings.
@@ -613,9 +624,8 @@ impl Web {
     fn command(&mut self, cmd: Cmd) {
         let before = params_key(&self.params());
         if let Some(reconnect) = session_ui::apply(cmd, &mut self.req.settings, self.game) {
-            if let (Cmd::SwapCtrlCmd, Some(s)) = (cmd, self.session()) {
-                let own = if self.can.mac { proto::OS_MAC } else { proto::OS_WINDOWS };
-                s.input.swap_ctrl_cmd.store(self.req.settings.swap_ctrl_cmd && s.info.host_os != own, Relaxed);
+            if matches!(cmd, Cmd::MapKey(..) | Cmd::ResetKeys) {
+                self.map_keys();
             }
             if cmd == Cmd::Chroma444 {
                 self.no_444 = false;
@@ -1203,11 +1213,15 @@ mod tests {
     }
 
     fn ack(fps: u16) -> Vec<u8> {
+        ack_from(OS_MAC, fps)
+    }
+
+    fn ack_from(os: u8, fps: u16) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(0).u32(7).u16(47801).u16(1920).u16(1080).u16(fps).u32(50_000).u8(1);
         w.u8(F_TELEMETRY | F_AUDIO | F_CLIPBOARD).u32(1);
         write_displays(&mut w, &[DisplayInfo { id: 1, width: 1920, height: 1080, main: true, name: "D".into() }]);
-        w.str8("host").u8(OS_MAC).u32(CAP_STREAM_RESIZE);
+        w.str8("host").u8(os).u32(CAP_STREAM_RESIZE);
         w.u32(0).str8("id");
         frame_msg(T_HELLO_ACK, &w.0)
     }
@@ -1252,6 +1266,26 @@ mod tests {
         w.ask(&json!({ "do": "cmd", "id": Cmd::Disconnect.id() }));
         assert_eq!(names(&page.events()), ["disconnect", "closed"]);
         assert!(w.is_closed());
+    }
+
+    /// ⌘ is Ctrl on the other system only, whichever of the two this browser runs on.
+    #[test]
+    fn keys_are_mapped_between_the_systems() {
+        use keymap::{ModKey, CTRL, WIN};
+        for (mac, os, ctrl, win) in [(true, OS_MAC, CTRL, WIN), (true, OS_WINDOWS, WIN, CTRL), (false, OS_MAC, WIN, CTRL), (false, OS_WINDOWS, CTRL, WIN)] {
+            let (page, mut w) = start();
+            w.can.mac = mac;
+            w.control(&ack_from(os, 120));
+            let sends = |w: &mut Web, sc| {
+                page.sent();
+                w.key(sc, true);
+                let sent = std::mem::take(&mut page.0.lock().unwrap().control);
+                u16::from_le_bytes([sent[5], sent[6]])
+            };
+            assert_eq!((sends(&mut w, CTRL), sends(&mut w, WIN)), (ctrl, win), "mac browser: {mac}, host {os}");
+            w.ask(&json!({ "do": "cmd", "id": Cmd::MapKey(ModKey::Ctrl, ModKey::Ctrl).id() }));
+            assert_eq!((sends(&mut w, CTRL), sends(&mut w, WIN)), (CTRL, WIN));
+        }
     }
 
     #[test]

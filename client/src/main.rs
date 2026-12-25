@@ -175,7 +175,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--no-audio" => s.audio = false,
             "--no-clipboard" => s.clipboard = false,
             "--cursor-in-video" => s.cursor_in_video = true,
-            "--no-swap-ctrl-cmd" => s.swap_ctrl_cmd = false,
+            "--no-swap-ctrl-cmd" => s.set_keys(uulan_core::keymap::KeyMap::DIRECT),
             "--fullscreen" => s.fullscreen = true,
             "--vsync" => s.vsync = true,
             "--headless" => headless = true,

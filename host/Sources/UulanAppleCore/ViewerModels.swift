@@ -51,7 +51,7 @@ public struct ViewerUIModel {
     public var showToolbar: Bool = true
     public var edge = ViewerEdge.top
     public var edgePos: CGFloat = 0.5
-    public var swapCtrlCmd: Bool = false
+    public var keys = UulanKeyMap.direct
 
     public init() {}
 
@@ -92,7 +92,7 @@ public struct ViewerUIModel {
             m.edgePos = CGFloat(max(0.0, min(1.0, n.doubleValue)))
         }
         if let s = obj["edge_side"] as? String { m.edge = ViewerEdge(rawValue: s) ?? .top }
-        if let b = obj["swap_ctrl_cmd"] as? Bool { m.swapCtrlCmd = b }
+        if let a = obj["keys"] as? [NSNumber] { m.keys = UulanKeyMap(a.map(\.intValue)) ?? .direct }
         return m
     }
 

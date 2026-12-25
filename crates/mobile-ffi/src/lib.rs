@@ -341,7 +341,7 @@ pub(crate) fn mobile_build_params_impl(
         "clipboard": p.clipboard,
         "display_id": p.display_id,
         "password": p.password,
-        "swap_ctrl_cmd": p.swap_ctrl_cmd,
+        "swap_ctrl_cmd": settings.swap_ctrl_cmd,
     })
     .to_string()
 }
@@ -389,7 +389,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         chroma_444: (hevc || regions) && flag("chroma_444"),
         display_id: int("display_id", 0) as u32,
         password: v["password"].as_str().unwrap_or_default().to_string(),
-        swap_ctrl_cmd: flag("swap_ctrl_cmd"),
+        keys: uulan_core::keymap::KeyMap::from_swap(flag("swap_ctrl_cmd")),
         viewport: (vw > 0 && vh > 0).then_some((vw, vh)),
         screen: {
             let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);

@@ -18,6 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, SavedHost, FPS_CHOICES};
 use uulan_core::discovery::Found;
+use uulan_core::keymap::{KeyMap, ModKey};
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
 type Choices = Vec<SharedString>;
@@ -1526,11 +1527,7 @@ impl MainView {
         } else {
             "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
         };
-        let (swap_title, swap_tip) = if cfg!(target_os = "macos") {
-            ("⌘ 与 Control 互换", "控制 Windows 时，⌘C/V/Z 等快捷键自动变成对方的 Ctrl+C/V/Z")
-        } else {
-            ("Ctrl 与 Command 互换", "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control")
-        };
+        let key_map = self.key_map_rows(st.keys(), &theme, cx);
         let fullscreen_tip = if cfg!(target_os = "macos") {
             "连接后直接无边框全屏（⌃⌥⇧F 切换）"
         } else {
@@ -1602,7 +1599,6 @@ impl MainView {
                             false,
                             &theme,
                         ))
-                        .child(toggle("swap", swap_title, swap_tip, st.swap_ctrl_cmd, |c, v| c.settings.swap_ctrl_cmd = v, false, cx))
                         .child(toggle("fullscreen", "全屏启动", fullscreen_tip, st.fullscreen, |c, v| c.settings.fullscreen = v, false, cx))
                         .when(cfg!(windows), |g| {
                             g.child(toggle(
@@ -1644,6 +1640,7 @@ impl MainView {
                         .child(privacy_img),
                 ),
             )
+            .child(key_map)
             .child(
                 v_flex()
                     .gap_2()
@@ -1675,6 +1672,58 @@ impl MainView {
                 ),
             )
             .into_any_element()
+    }
+
+    /// 按键映射: what each modifier key here is on a computer of the other kind, one to one.
+    fn key_map_rows(&self, keys: KeyMap, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (here, there, hint) = if cfg!(target_os = "macos") {
+            (OS_MAC, OS_WINDOWS, "控制 Windows 时，这台 Mac 的修饰键对应对方的哪个键")
+        } else {
+            (OS_WINDOWS, OS_MAC, "控制 Mac 时，这台电脑的修饰键对应对方的哪个键")
+        };
+        let mut rows = group(theme);
+        for (i, key) in ModKey::ALL.into_iter().enumerate() {
+            let choice = segmented(
+                ["key-ctrl", "key-alt", "key-win"][i],
+                ModKey::ALL.iter().map(|k| k.name(there).to_string()).collect(),
+                ModKey::ALL.iter().position(|k| *k == keys.get(key)),
+                false,
+                theme,
+                cx.listener(move |this, ix: &usize, _, cx| {
+                    let Some(to) = ModKey::ALL.get(*ix).copied() else { return };
+                    this.set_key_map(cx, |keys| keys.set(key, to));
+                }),
+            );
+            let tip = match (key, keys == KeyMap::default()) {
+                (ModKey::Ctrl, true) if cfg!(windows) => Some("Ctrl+C/V/Z 就是对方的 ⌘C/V/Z".into()),
+                (ModKey::Win, true) if cfg!(target_os = "macos") => Some("⌘C/V/Z 就是对方的 Ctrl+C/V/Z".into()),
+                _ => None,
+            };
+            rows = rows.child(setting_row(format!("{} 键", key.name(here)), tip, choice, i == 0, theme));
+        }
+        let reset = Button::new("reset-keys")
+            .label("还原默认按键")
+            .small()
+            .disabled(keys == KeyMap::default())
+            .on_click(cx.listener(|this, _, _, cx| this.set_key_map(cx, |keys| *keys = KeyMap::default())));
+        rows = rows.child(setting_row(
+            "一一对应",
+            Some("改了一个键，原来占用它的键会自动换过来，不会有两个键变成同一个".into()),
+            reset,
+            false,
+            theme,
+        ));
+        v_flex().gap_2().child(section_with_hint("按键映射", hint, theme)).child(rows)
+    }
+
+    fn set_key_map(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut KeyMap)) {
+        self.state.update(cx, |s, cx| {
+            let mut keys = s.cfg.settings.keys();
+            change(&mut keys);
+            s.cfg.settings.set_keys(keys);
+            s.save();
+            cx.notify();
+        });
     }
 
     fn about_page(&mut self, cx: &mut Context<Self>) -> AnyElement {

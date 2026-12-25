@@ -25,11 +25,6 @@ enum ViewerKeys {
         0x3D: 0x0040,   // right option
         0x3E: 0x2000,   // right control
     ]
-
-    /// Command <-> Control, so Cmd+C on this Mac is Ctrl+C on a Windows host.
-    static func swapCmdCtrl(_ sc: UInt16) -> UInt16 {
-        UulanScancode.swapCmdCtrl(sc)
-    }
 }
 
 /// The video area: hosts the display layer, fullscreen button and statistics, click-through toast,
@@ -222,8 +217,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var menuOpen = false
     private var activeMenu: NSMenu?
 
-    var swapCmdCtrl: Bool {
-        didSet { if swapCmdCtrl != oldValue { releaseKeys() } }
+    /// 按键映射: the modifier keys as this host gets them.
+    private var keys: UulanKeyMap {
+        didSet { if keys != oldValue { releaseKeys() } }
     }
     var showStats = false {
         didSet { updateStatsDisplay() }
@@ -283,13 +279,13 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         let zoomed: Bool
     }
 
-    init(session: ViewerSession, swapPref: Bool = true, showStats: Bool = false, fullscreen: Bool = false,
+    init(session: ViewerSession, keys: UulanKeyMap, showStats: Bool = false, fullscreen: Bool = false,
          showToolbar: Bool = true, edge: ViewerEdge = .top, edgePos: CGFloat = 0.5, placement: WindowPlacement? = nil) {
         self.session = session
         self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
         let info = session.info
         // Cmd+C should mean Ctrl+C on Windows; a Mac host takes Command as it is.
-        self.swapCmdCtrl = swapPref && info.hostOS == P.osWindows
+        self.keys = info.hostOS == P.osWindows ? keys : .direct
         self.startFullscreen = fullscreen
         self.prefersFullscreen = fullscreen
         self.showToolbar = showToolbar
@@ -409,7 +405,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         uiModel = model
         showStats = model.showStats
         showToolbar = model.showToolbar
-        swapCmdCtrl = model.swapCtrlCmd
+        keys = model.keys
         toolbarController.update(model: model)
         view.edgeChrome.update(edge: model.edge, pos: model.edgePos)
         updateChromeVisibility()
@@ -498,7 +494,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
-    /// Sends a remote key combo verbatim (press in order, release in reverse), bypassing swapCmdCtrl.
+    /// Sends a remote key combo verbatim (press in order, release in reverse), bypassing the key map.
     func sendCombo(_ scancodes: [UInt16]) {
         guard !closed, !scancodes.isEmpty else { return }
         for sc in scancodes { session.key(sc, down: true) }
@@ -990,7 +986,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             if hotkey(e) { return true }
             if session.info.fileClipBidir {
                 if !e.isARepeat, clipboard != nil, let sc0 = ViewerKeys.scancode(e.keyCode),
-                   session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) {
+                   session.isPaste(keys.map(sc0)) {
                     // Flush any brand-new local copy before forwarding the paste key so T_CLIPBOARD
                     // precedes T_KEY on the wire without intercepting Cmd+V / Ctrl+V.
                     clipboard?.checkNow()
@@ -1075,7 +1071,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     /// pasteboard: they go over and are pasted there, and the key stays here.
     private func pasteFiles(_ e: NSEvent) -> Bool {
         guard !e.isARepeat, clipboard != nil, session.info.fileClip, let sc0 = ViewerKeys.scancode(e.keyCode) else { return false }
-        guard session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) else { return false }
+        guard session.isPaste(keys.map(sc0)) else { return false }
         let pb = NSPasteboard.general
         // Files copied on the host: the host pastes them itself.
         guard pb.changeCount != hostFilesChange,
@@ -1152,7 +1148,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     private func sendKey(_ sc0: UInt16, down: Bool, isRepeat: Bool = false) {
-        let sc = swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0
+        let sc = keys.map(sc0)
         if down {
             pressed.insert(sc)
             session.key(sc, down: true, isRepeat: isRepeat)

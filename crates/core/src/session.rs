@@ -509,7 +509,7 @@ mod tests {
             clipboard: false,
             display_id: 0,
             password: "123456".into(),
-            swap_ctrl_cmd: false,
+            keys: crate::keymap::KeyMap::DIRECT,
             viewport: None,
             screen: None,
             regions: false,

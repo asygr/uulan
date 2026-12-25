@@ -4,6 +4,7 @@
 pub mod carried;
 
 pub use crate::audio::AudioQueue;
+use crate::keymap::KeyMap;
 use crate::proto::*;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -56,7 +57,8 @@ pub struct Params {
     /// 0 = the host's main display.
     pub display_id: u32,
     pub password: String,
-    pub swap_ctrl_cmd: bool,
+    /// The modifier keys, for a host with the other system.
+    pub keys: KeyMap,
     /// The window's video area in physical pixels, when the window already exists (an in-place
     /// reconnect): sent after the password so the host starts the stream at that size.
     pub viewport: Option<(u16, u16)>,
@@ -576,15 +578,15 @@ pub struct InputSender {
     pressed: Mutex<HashMap<u16, u64>>,
     stats: Arc<Stats>,
     last_kf_req_us: AtomicU64,
-    /// Ctrl <-> Win swap; switchable during the session.
-    pub swap_ctrl_cmd: AtomicBool,
+    /// The modifier keys as this host gets them (KeyMap::pack); switchable during the session.
+    keys: AtomicU32,
     /// Hash of the privacy-screen picture last sent on this TCP connection (None = not synced yet,
     /// Some(None) = cleared/black, Some(Some(h)) = sent that picture).
     sent_privacy_image: Mutex<Option<Option<u64>>>,
 }
 
 impl InputSender {
-    fn new(tcp: Sender<Vec<u8>>, udp: PacketOut, token: u32, stats: Arc<Stats>, swap_ctrl_cmd: bool) -> Arc<Self> {
+    fn new(tcp: Sender<Vec<u8>>, udp: PacketOut, token: u32, stats: Arc<Stats>, keys: KeyMap) -> Arc<Self> {
         Arc::new(InputSender {
             tcp: Mutex::new(tcp),
             udp,
@@ -593,7 +595,7 @@ impl InputSender {
             pressed: Mutex::new(HashMap::new()),
             stats,
             last_kf_req_us: AtomicU64::new(0),
-            swap_ctrl_cmd: AtomicBool::new(swap_ctrl_cmd),
+            keys: AtomicU32::new(keys.pack()),
             sent_privacy_image: Mutex::new(None),
         })
     }
@@ -661,7 +663,7 @@ impl InputSender {
         }
     }
 
-    /// Press `keys` in order and release them in reverse, bypassing the Ctrl/Win swap
+    /// Press `keys` in order and release them in reverse, bypassing the key mapping
     /// (scancodes are what the Mac should see: 0xE05B = Command, 0x38 = Option, 0x1D = Control).
     pub fn combo(&self, keys: &[u16]) {
         for &k in keys {
@@ -684,16 +686,15 @@ impl InputSender {
     }
 
     fn remap(&self, sc: u16) -> u16 {
-        if !self.swap_ctrl_cmd.load(Relaxed) {
-            return sc;
-        }
-        // Ctrl <-> Win so that Ctrl+C/V/Z on Windows become Cmd+C/V/Z on the Mac.
-        match sc {
-            0x001D => 0xE05B,
-            0xE05B => 0x001D,
-            0xE01D => 0xE05C,
-            0xE05C => 0xE01D,
-            x => x,
+        KeyMap::unpack(self.keys.load(Relaxed)).map(sc)
+    }
+
+    /// The modifier keys from now on (DIRECT for a host with this viewer's system). Those held
+    /// down are lifted first: their key-up would come as another key.
+    pub fn set_keys(&self, keys: KeyMap) {
+        if self.keys.load(Relaxed) != keys.pack() {
+            self.release_all();
+            self.keys.store(keys.pack(), Relaxed);
         }
     }
 
@@ -729,7 +730,7 @@ impl InputSender {
         self.tcp_send(T_KEY, &w.0);
     }
 
-    /// Whether pressing `scancode` now (before the Ctrl/Win swap, as passed to `key`) would be the
+    /// Whether pressing `scancode` now (before the key mapping, as passed to `key`) would be the
     /// paste shortcut on a host running `host_os` (OS_WINDOWS / OS_MAC).
     pub fn is_paste(&self, scancode: u16, host_os: u8) -> bool {
         let held: Vec<u16> = self.pressed.lock().unwrap().keys().copied().collect();
@@ -1049,9 +1050,14 @@ impl SessionInfo {
         parse().ok_or_else(|| anyhow!(SHORT_HELLO_ACK))
     }
 
-    /// Ctrl<->Win only makes Ctrl+C mean Cmd+C on a Mac; a Windows host gets keys as they are.
-    fn swaps_ctrl_cmd(&self, p: &Params) -> bool {
-        p.swap_ctrl_cmd && self.host_os == OS_MAC
+    /// As a viewer with a PC's keys sends them: only a Mac host's differ. (The Mac viewer maps them
+    /// itself, ViewerWindow.swift; the web viewer, which may have either, sets its own.)
+    fn keys(&self, p: &Params) -> KeyMap {
+        if self.host_os == OS_MAC {
+            p.keys
+        } else {
+            KeyMap::DIRECT
+        }
     }
 
     fn new_stats(&self) -> Arc<Stats> {
@@ -1165,7 +1171,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     };
     let input_udp = UdpSocket::bind(input_bind).context("bind input UDP socket")?;
     input_udp.set_nonblocking(true)?;
-    let input = InputSender::new(tcp_tx, packets_to(input_udp, host_udp), info.token, stats.clone(), info.swaps_ctrl_cmd(p));
+    let input = InputSender::new(tcp_tx, packets_to(input_udp, host_udp), info.token, stats.clone(), info.keys(p));
 
     let (ev_tx, ev_rx) = channel();
     for ev in early_events {
@@ -2191,7 +2197,7 @@ mod tests {
         stats.video_ready.store(true, Relaxed);
         let ((tcp, control), (ev_tx, events)) = (channel(), channel());
         let to_host = || packets_to(UdpSocket::bind("127.0.0.1:0").unwrap(), host.local_addr().unwrap());
-        let input = InputSender::new(tcp, to_host(), TOKEN, stats, false);
+        let input = InputSender::new(tcp, to_host(), TOKEN, stats, KeyMap::DIRECT);
         let ip = host.local_addr().unwrap().ip();
         let (rx, frames) = UdpRx::new(to_host(), ip, TOKEN, false, input, Arc::default(), Arc::default(), ev_tx);
         (rx, host, frames, control, events)
@@ -2496,7 +2502,7 @@ mod tests {
             clipboard: true,
             display_id: 0,
             password: "secret".into(),
-            swap_ctrl_cmd: true,
+            keys: KeyMap::default(),
             viewport: None,
             screen: None,
             regions: false,

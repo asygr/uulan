@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use crate::config::Settings;
 use crate::net::{Client, Closer, Event, InputSender, SessionInfo, Stats};
 use crate::session::{bye_message, SessionCtl, SessionRequest};
+use uulan_core::keymap::KeyMap;
 use uulan_core::proto::ScrollKind;
 use uulan_core::overlay::StatsView;
 use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
@@ -614,6 +615,15 @@ impl Drop for Handle {
     }
 }
 
+/// The modifier keys as a host with `os` gets them: only a Mac's keyboard is another.
+fn host_keys(s: &Settings, os: u8) -> KeyMap {
+    if os == crate::proto::OS_MAC {
+        s.keys()
+    } else {
+        KeyMap::DIRECT
+    }
+}
+
 /// A precision touchpad, or a wheel some tool smooths, sends anything but whole notches.
 fn scroll_kind(delta: i16) -> ScrollKind {
     if delta % 120 != 0 {
@@ -721,11 +731,7 @@ impl Ui {
                 }
             });
         }
-        // Ctrl<->Command only applies to a Mac host.
-        input.swap_ctrl_cmd.store(
-            self.req.borrow().settings.swap_ctrl_cmd && info.host_os == crate::proto::OS_MAC,
-            Relaxed,
-        );
+        input.set_keys(host_keys(&self.req.borrow().settings, info.host_os));
         let _ = self.streams.send(Stream {
             frames,
             video: (info.width, info.height),
@@ -1892,12 +1898,9 @@ impl Ui {
                 match cmd {
                     Cmd::Resolution(_) => r.size_override = None,
                     Cmd::Quality(_) => r.bitrate_override = None,
-                    Cmd::SwapCtrlCmd => {
+                    Cmd::MapKey(..) | Cmd::ResetKeys => {
                         if let Some(c) = self.conn.borrow().as_ref() {
-                            c.input.release_all();
-                            c.input
-                                .swap_ctrl_cmd
-                                .store(r.settings.swap_ctrl_cmd && c.info.host_os == crate::proto::OS_MAC, Relaxed);
+                            c.input.set_keys(host_keys(&r.settings, c.info.host_os));
                         }
                     }
                     Cmd::Vsync => self.shared.vsync.store(r.settings.vsync, Relaxed),

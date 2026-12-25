@@ -10,6 +10,7 @@ mod pool;
 use pool::swift;
 use uulan_core::config::{Config, EdgeSide, Settings};
 use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
+use uulan_core::keymap::KeyMap;
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
 use uulan_core::proto;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
@@ -247,10 +248,14 @@ impl HostBackend for MacHost {
 static SESSION_TXS: Mutex<Vec<(u64, mpsc::Sender<Value>)>> = Mutex::new(Vec::new());
 
 fn dispatch_app_command(cmd: &str) {
+    let event = match cmd {
+        // ⌘ and ⌃ swapped or as they are; 外设 has the whole key map.
+        "swap" => Some(json!({ "event": "swap_keys" })),
+        _ => None,
+    };
     let mapped = match cmd {
         "fullscreen" => Some(Cmd::Fullscreen),
         "game" => Some(Cmd::Game),
-        "swap" => Some(Cmd::SwapCtrlCmd),
         "next_display" => Some(Cmd::NextDisplay),
         "stats" => Some(Cmd::Stats),
         "toolbar" => Some(Cmd::Toolbar),
@@ -262,7 +267,7 @@ fn dispatch_app_command(cmd: &str) {
     // The viewer window in front (the key one, else the main one, else frontmost); while none is
     // open yet, the newest session (still connecting).
     let id = unsafe { ls_viewer_active() };
-    if let Some(c) = mapped {
+    if let Some(event) = event.or(mapped.map(|c| json!({ "event": "cmd", "id": c.id() }))) {
         let txs = SESSION_TXS.lock().unwrap();
         let target = if id != 0 {
             txs.iter().find(|(v, _)| *v == id)
@@ -270,7 +275,7 @@ fn dispatch_app_command(cmd: &str) {
             txs.last()
         };
         if let Some((_, tx)) = target {
-            if tx.send(json!({ "event": "cmd", "id": c.id() })).is_ok() {
+            if tx.send(event).is_ok() {
                 return;
             }
         }
@@ -368,7 +373,8 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "clipboard": p.clipboard,
         "display_id": p.display_id,
         "cursor_in_video": p.cursor_in_video,
-        "swap_ctrl_cmd": req.settings.swap_ctrl_cmd,
+        // (Only taken for a host with the other keyboard.)
+        "keys": session_ui::key_indexes(&req.settings.keys()),
         "show_stats": req.settings.show_stats,
         "show_toolbar": req.settings.show_toolbar,
         "edge_side": req.settings.edge_side.id(),
@@ -713,11 +719,6 @@ impl MacSession {
                 Cmd::Resolution(_) => self.req.size_override = None,
                 Cmd::Quality(_) => self.req.bitrate_override = None,
                 Cmd::Stats => self.viewer_cmd(if self.req.settings.show_stats { "stats_on" } else { "stats_off" }),
-                Cmd::SwapCtrlCmd => {
-                    let effective = self.req.settings.swap_ctrl_cmd
-                        && self.stream.as_ref().is_some_and(|s| s.host_os != proto::OS_MAC);
-                    self.viewer_cmd(if effective { "swap_on" } else { "swap_off" });
-                }
                 Cmd::Clipboard => {
                     self.viewer_cmd(if self.req.settings.clipboard { "clipboard_on" } else { "clipboard_off" });
                 }
@@ -1090,6 +1091,13 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 if let Some(cmd) = v["id"].as_u64().and_then(|n| Cmd::from_id(n as u32)) {
                     sess.on_cmd(cmd, &ctl);
                 }
+            }
+            Ok(v) if v["event"] == "swap_keys" => {
+                let direct = sess.req.settings.keys() == KeyMap::DIRECT;
+                sess.req.settings.set_keys(if direct { KeyMap::default() } else { KeyMap::DIRECT });
+                save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
+                sess.push_ui();
+                sess.toast(if direct { "⌘ 与 Control 已互换" } else { "修饰键已按原样发送" });
             }
             Ok(v) if v["event"] == "privacy" => {
                 sess.on_privacy(v["state"].as_u64().unwrap_or(0) as u8, v["note"].as_str().unwrap_or(""));

@@ -93,7 +93,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     cx.observe(state, move |state, cx| {
         let s = state.read(cx);
         let in_session = !s.running.is_empty();
-        // ⌘ / ⌃ swap is for a session to a Windows host (which one is in front is the viewer's call).
+        // The ⌘ / ⌃ swap is for a session to a Windows host (which one is in front is the viewer's call).
         let swap_enabled = s.running.iter().any(|r| *r.ctl.host_os.lock().unwrap() != Some(uulan_core::proto::OS_MAC));
         let regular = in_session || main_window_open(cx);
         if last != Some((regular, in_session, swap_enabled)) {
