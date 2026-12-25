@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.hardware.display.DisplayManager
+import android.media.MediaFormat
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -17,7 +18,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.Display
+import com.uulan.app.input.DisplaySwitcher
 import com.uulan.app.input.Keys
+import com.uulan.app.input.PictureRequest
 import com.uulan.app.media.AudioPlayer
 import com.uulan.app.media.DeviceCodecSummary
 import com.uulan.app.media.DeviceCodecs
@@ -79,6 +82,8 @@ data class ActiveSessionState(
     /** 超级屏: the index (see SessionEngine.superScreens) that is on, or -1. */
     val superScreen: Int = -1,
     val gameMode: Boolean = false,
+    /** 仅观看: the picture goes on, nothing is sent to the host. */
+    val viewOnly: Boolean = false,
     val combos: List<RemoteCombo> = emptyList(),
     val stats: StatsSnapshot = StatsSnapshot(),
     val transfers: List<TransferItem> = emptyList(),
@@ -152,8 +157,12 @@ class SessionEngine private constructor(context: Context) {
     private val hostClipGen = java.util.concurrent.atomic.AtomicLong(0)
     /** The picture copied on the host that we put on the clipboard / the last one sent: not sent (again). */
     @Volatile private var lastClipImageUri: Uri? = null
+    /** What the picture is asked for at (PictureRequest): kept for the next connection too. */
     @Volatile private var viewportWidth: Int = 0
     @Volatile private var viewportHeight: Int = 0
+    /** Where it is shown: the view and its zoom. */
+    @Volatile private var viewSize: Pair<Int, Int> = 0 to 0
+    @Volatile private var viewZoom: Float = 1f
     @Volatile private var closingEpoch: Long = 0L
     @Volatile private var connectEpoch: Long = 0L
     @Volatile private var reconnectEpoch: Long = 0L
@@ -551,6 +560,10 @@ class SessionEngine private constructor(context: Context) {
             put("password", password)
             put("display_id", displayId)
             put("cursor_in_video", effectiveCursorInVideo)
+            // Every key is sent as what it is to the host: the setting is for a real keyboard, and
+            // SessionSurfaceView goes by it. Swapped here too, the on-screen ⌘ and ⌃ (shortcuts,
+            // 展示所有窗口, pasting text) came out as each other.
+            put("swap_ctrl_cmd", false)
             put("viewport_w", viewportW)
             put("viewport_h", viewportH)
             localScreen()?.let { (w, h, scale) ->
@@ -596,6 +609,7 @@ class SessionEngine private constructor(context: Context) {
         combos: List<RemoteCombo>,
         gameMode: Boolean = false,
     ) {
+        val viewOnly = _state.value.session?.viewOnly == true
         teardownMediaAndNet()
         intentionalClose = false
         val epoch = ++closingEpoch
@@ -663,6 +677,7 @@ class SessionEngine private constructor(context: Context) {
                     nativeHeight = nativeHeight,
                     settings = settings,
                     gameMode = gameMode,
+                    viewOnly = viewOnly,
                     combos = combos,
                     stats = StatsSnapshot(
                         width = info.width,
@@ -679,6 +694,8 @@ class SessionEngine private constructor(context: Context) {
             wifiLatency.hold(true)
         }
         startStatsPolling(handle)
+        // Another codec or frame rate: this phone may decode more now, or less.
+        requestPictureSize(info)
     }
 
     private fun startStatsPolling(handle: Long) {
@@ -1066,12 +1083,29 @@ class SessionEngine private constructor(context: Context) {
         }
     }
 
+    /** A swipe along the quick rail: the host's next display, or the one before. */
+    fun switchDisplayBySwipe(along: Float) {
+        val sess = _state.value.session ?: return
+        if (sess.reconnecting) return
+        val displays = sess.info.displays
+        val now = displays.indexOfFirst { it.id == sess.info.displayId }.coerceAtLeast(0)
+        val next = DisplaySwitcher.nextDisplayIndex(now, displays.size, along, 0f) ?: return
+        val label = displays[next].displayLabel(next)
+        reconnectWith(
+            newDisplayId = displays[next].id,
+            pendingNotice = "正在切换到 $label…",
+            doneNotice = "已切换到 $label",
+        )
+    }
+
     fun disconnect(errorReason: String? = null) {
         reconnectEpoch++
         pendingAutoReconnectReason = null
         lastAutoReconnectAtMs = 0L
         intentionalClose = true
         teardownMediaAndNet()
+        viewZoom = 1f
+        requestPictureSize(null)
         _state.update {
             it.copy(
                 session = null,
@@ -1141,31 +1175,64 @@ class SessionEngine private constructor(context: Context) {
         if (foreground) checkUpdates()
     }
 
-    fun updateViewport(w: Int, h: Int) {
-        viewportWidth = w
-        viewportHeight = h
-        val handle = handleRef.get()
-        if (handle != 0L && w > 0 && h > 0) {
-            UulanNative.netViewport(handle, w, h)
+    /** The window before there is a session: what its first picture is asked for at, sideways as the
+     *  session will start. */
+    fun windowSized(w: Int, h: Int) {
+        if (_state.value.session == null) showPictureAt(maxOf(w, h), minOf(w, h), 1f)
+    }
+
+    /** The picture is shown in a view of [w] x [h] pixels at this zoom. */
+    fun showPictureAt(w: Int, h: Int, zoom: Float) {
+        if (w <= 0 || h <= 0) return
+        viewSize = w to h
+        viewZoom = zoom
+        requestPictureSize(_state.value.session?.info)
+    }
+
+    private fun requestPictureSize(info: SessionInfo?) {
+        val (w, h) = viewSize
+        val display = info?.displays?.find { it.id == info.displayId }
+        val mime = if (info?.hevc == true) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val (pw, ph) = PictureRequest.size(w, h, viewZoom, display?.width ?: 0, display?.height ?: 0) { sw, sh ->
+            DeviceCodecs.decodesInTime(mime, sw, sh, info?.fps ?: 60)
         }
+        if (pw <= 0 || ph <= 0 || (pw == viewportWidth && ph == viewportHeight)) return
+        viewportWidth = pw
+        viewportHeight = ph
+        val handle = handleRef.get()
+        if (handle != 0L) UulanNative.netViewport(handle, pw, ph)
     }
 
     // ---- Input helpers ----
 
+    /** Where the user's own input goes: nowhere (0) while only watching. */
+    private fun inputHandle(): Long = if (_state.value.session?.viewOnly == true) 0L else handleRef.get()
+
+    fun toggleViewOnly() {
+        val sess = _state.value.session ?: return
+        val next = !sess.viewOnly
+        if (next) releaseAllInput()
+        _state.update { s ->
+            val cur = s.session ?: return@update s
+            s.copy(session = cur.copy(viewOnly = next))
+        }
+        showNotice(if (next) "仅观看：不会操作对方电脑" else "已恢复操作")
+    }
+
     fun sendKey(scancode: Int, down: Boolean) {
-        val h = handleRef.get()
+        val h = inputHandle()
         if (h != 0L) UulanNative.netKey(h, scancode, down)
     }
 
     fun sendCombo(scancodes: List<Int>) {
-        val h = handleRef.get()
+        val h = inputHandle()
         if (h == 0L) return
         for (code in scancodes) UulanNative.netKey(h, code, true)
         for (code in scancodes.reversed()) UulanNative.netKey(h, code, false)
     }
 
     fun sendText(text: String) {
-        val h = handleRef.get()
+        val h = inputHandle()
         if (h == 0L || text.isEmpty()) return
         if (text.all { Keys.forChar(it) != null }) {
             for (ch in text) {
@@ -1192,17 +1259,17 @@ class SessionEngine private constructor(context: Context) {
     }
 
     fun sendMouseMove(xU16: Int, yU16: Int) {
-        val h = handleRef.get()
+        val h = inputHandle()
         if (h != 0L) UulanNative.netMouseMove(h, xU16.coerceIn(0, 65535), yU16.coerceIn(0, 65535))
     }
 
     fun sendMouseRelative(dx: Int, dy: Int) {
-        val h = handleRef.get()
+        val h = inputHandle()
         if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netMouseRelative(h, dx, dy)
     }
 
     fun sendMouseButton(button: Int, down: Boolean, xU16: Int, yU16: Int, here: Boolean = false) {
-        val h = handleRef.get()
+        val h = inputHandle()
         if (h != 0L) {
             UulanNative.netMouseButton(
                 h,
@@ -1218,7 +1285,7 @@ class SessionEngine private constructor(context: Context) {
     /** 1/120 notch units. [precise]: continuous scrolling (a finger drag, a touchpad), which the
      *  host passes on without smoothing it again; false for whole mouse-wheel notches. */
     fun sendScroll(dx: Int, dy: Int, precise: Boolean) {
-        val h = handleRef.get()
+        val h = inputHandle()
         if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netScroll(h, dx, dy, precise)
     }
 
@@ -1359,15 +1426,6 @@ class SessionEngine private constructor(context: Context) {
         _state.update { s ->
             val sess = s.session ?: return@update s
             s.copy(session = sess.copy(settings = sess.settings.copy(swapCtrlCmd = next)))
-        }
-    }
-
-    fun updateEdgePos(pos: Float) {
-        val clamped = pos.coerceIn(0f, 1f)
-        updateSettings { it.copy(edgePos = clamped) }
-        _state.update { s ->
-            val sess = s.session ?: return@update s
-            s.copy(session = sess.copy(settings = sess.settings.copy(edgePos = clamped)))
         }
     }
 

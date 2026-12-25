@@ -95,7 +95,7 @@ struct SettingsView: View {
             } header: {
                 Text("画面与编码")
             } footer: {
-                Text("画质只影响压缩程度（码率），不改变画面大小。传输分辨率默认按对方屏幕的原尺寸，对方显卡编码太慢、帧率上不去时可以限制。自动编码会在 4K 及以上或启用 4:4:4 时优先使用 HEVC，其余低延迟场景使用 H.264。")
+                Text("画质只影响压缩程度（码率），不改变画面大小。传输分辨率默认按手机屏幕的大小，放大时自动更清楚；对方显卡编码太慢、帧率上不去时可以限制。自动编码会在 4K 及以上或启用 4:4:4 时优先使用 HEVC，其余低延迟场景使用 H.264。")
             }
 
             Section("功能与会话") {
@@ -172,19 +172,26 @@ struct SettingsView: View {
 
                 VStack(alignment: .leading) {
                     HStack {
-                        Text("触控板指针灵敏度")
+                        Text("指针速度")
                         Spacer()
-                        Text(String(format: "%.1fx", appState.mobilePrefs.pointerSensitivity))
+                        Text(String(format: "%.2fx", appState.mobilePrefs.pointerSensitivity))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
-                    Slider(value: $appState.mobilePrefs.pointerSensitivity, in: 0.5...2.5, step: 0.1)
+                    Slider(value: $appState.mobilePrefs.pointerSensitivity, in: 0.25...2.5, step: 0.05)
                 }
+
+                Toggle("显示鼠标按键", isOn: $appState.mobilePrefs.showMouseButtons)
 
                 Toggle("自然滚动方向", isOn: $appState.mobilePrefs.naturalScroll)
                 Toggle("显示本地虚拟光标", isOn: $appState.mobilePrefs.showTouchCursor)
                 Toggle("点击触觉反馈", isOn: $appState.mobilePrefs.hapticFeedback)
                 Toggle("会话期间保持屏幕常亮", isOn: $appState.mobilePrefs.keepScreenAwake)
+                Picker("自动隐藏工具栏", selection: $appState.mobilePrefs.toolbarHiding) {
+                    ForEach(ToolbarHiding.allCases) { h in
+                        Text(h.label).tag(h)
+                    }
+                }
             } header: {
                 Text("移动端操控")
             }
