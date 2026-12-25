@@ -637,6 +637,12 @@ impl Web {
                     self.apply(false);
                 }
             }
+            Cmd::NextDisplay => {
+                let next = self.stream.as_ref().and_then(|s| session_ui::next_display(&s.displays, self.req.display_id));
+                if let Some(k) = next {
+                    self.command(Cmd::Display(k));
+                }
+            }
             Cmd::Fullscreen => self.page.event(json!({ "event": "fullscreen", "on": !self.fullscreen })),
             Cmd::Game => self.set_game(!self.game),
             Cmd::Privacy | Cmd::DisplayOff => {

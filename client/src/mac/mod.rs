@@ -251,6 +251,7 @@ fn dispatch_app_command(cmd: &str) {
         "fullscreen" => Some(Cmd::Fullscreen),
         "game" => Some(Cmd::Game),
         "swap" => Some(Cmd::SwapCtrlCmd),
+        "next_display" => Some(Cmd::NextDisplay),
         "stats" => Some(Cmd::Stats),
         "toolbar" => Some(Cmd::Toolbar),
         "minimize" => Some(Cmd::Minimize),
@@ -738,6 +739,13 @@ impl MacSession {
                         self.push_ui();
                         self.start_reconnect(false);
                     }
+                }
+            }
+            Cmd::NextDisplay => {
+                let next = self.stream.as_ref().and_then(|s| session_ui::next_display(&s.displays, self.req.display_id));
+                match next {
+                    Some(k) => self.on_cmd(Cmd::Display(k), ctl),
+                    None => self.toast("对方只有一个显示屏"),
                 }
             }
             Cmd::Fullscreen => self.viewer_cmd("fullscreen"),

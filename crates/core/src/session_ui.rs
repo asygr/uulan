@@ -42,6 +42,8 @@ impl Viewer {
 pub enum Cmd {
     /// Index into the host's display list.
     Display(usize),
+    /// The one after the current, from the last to the first.
+    NextDisplay,
     Resolution(Resolution),
     Fps(u16),
     Quality(Quality),
@@ -125,6 +127,7 @@ impl Cmd {
             Cmd::PickPrivacyImage => 1517,
             Cmd::ClearPrivacyImage => 1518,
             Cmd::Regions => 1519,
+            Cmd::NextDisplay => 1531,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -161,6 +164,7 @@ impl Cmd {
             1517 => Cmd::PickPrivacyImage,
             1518 => Cmd::ClearPrivacyImage,
             1519 => Cmd::Regions,
+            1531 => Cmd::NextDisplay,
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -184,10 +188,11 @@ pub enum Action {
 }
 
 /// Ctrl+Alt+Shift (⌃⌥⇧) + letter. These stay on the viewer.
-pub const HOTKEYS: [(char, Action); 7] = [
+pub const HOTKEYS: [(char, Action); 8] = [
     ('F', Action::Cmd(Cmd::Fullscreen)),
     ('G', Action::Cmd(Cmd::Game)),
     ('O', Action::OpenMenu),
+    ('D', Action::Cmd(Cmd::NextDisplay)),
     ('T', Action::Cmd(Cmd::Toolbar)),
     ('S', Action::Cmd(Cmd::Stats)),
     ('M', Action::Cmd(Cmd::Minimize)),
@@ -379,6 +384,7 @@ impl State<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Display,
+    NextDisplay,
     Quality,
     Audio,
     Security,
@@ -397,6 +403,7 @@ impl Icon {
     pub fn name(self) -> &'static str {
         match self {
             Icon::Display => "display",
+            Icon::NextDisplay => "next_display",
             Icon::Quality => "quality",
             Icon::Audio => "audio",
             Icon::Security => "security",
@@ -729,6 +736,9 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
 fn full_menu(st: &State) -> Vec<Entry> {
     let v = st.viewer;
     let mut out = vec![Entry::sub(display_label(st), Icon::Display, display_items(st))];
+    if st.stream.is_some_and(|i| i.displays.len() > 1) {
+        out.push(Entry::cmd("切换下一个屏幕", Cmd::NextDisplay, false).with_hotkey(v).with_icon(Icon::NextDisplay));
+    }
     out.push(Entry::Separator);
     out.push(Entry::sub("画质", Icon::Quality, quality_items(st)));
     out.push(Entry::cmd("声音", Cmd::Audio, st.settings.audio).with_icon(Icon::Audio));
@@ -865,6 +875,12 @@ pub fn display_tabs(st: &State) -> Vec<DisplayTab> {
             DisplayTab { label, short, tip, cmd: Cmd::Display(k), current: d.id == i.display_id }
         })
         .collect()
+}
+
+/// 切换下一个屏幕: the index of the display after the current one (None: there is only one).
+pub fn next_display(displays: &[DisplayInfo], current: u32) -> Option<usize> {
+    let at = displays.iter().position(|d| d.id == current).unwrap_or(0);
+    (displays.len() > 1).then(|| (at + 1) % displays.len())
 }
 
 // ---- applying commands ----
@@ -1107,6 +1123,7 @@ mod tests {
         assert!(all.len() > 40);
         all.sort();
         all.dedup();
+        assert!(all.contains(&Cmd::NextDisplay.id()));
         for id in all {
             assert_eq!(Cmd::from_id(id).map(Cmd::id), Some(id), "id {id}");
         }
@@ -1206,7 +1223,7 @@ mod tests {
         let mut fst = state(Viewer::Windows, &s, Some(&two));
         fst.fullscreen = true;
         let w = menu(MenuKind::Full, &fst);
-        assert_eq!(lines(&w)[..2], ["显示屏 2 (D2) ▸", "-"]);
+        assert_eq!(lines(&w)[..3], ["显示屏 2 (D2) ▸", "切换下一个屏幕", "-"]);
         assert_eq!(lines(&w)[lines(&w).len() - 3..], ["退出全屏", "最小化", "断开连接"]);
         // (超级屏: Windows hosts only.)
         assert_eq!(lines(sub(&w, "显示屏 2 (D2)")), ["D1  2560×1440（主）", "✓D2  2560×1440", "-", "传输分辨率上限 ▸"]);
@@ -1215,7 +1232,7 @@ mod tests {
             Entry::Item { keys: Some(k), .. } => Some(k.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(keys, ["Ctrl+Alt+Shift+F"]);
+        assert_eq!(keys, ["Ctrl+Alt+Shift+D", "Ctrl+Alt+Shift+F"]);
         assert!(w.iter().all(|e| match e {
             Entry::Item { icon, .. } | Entry::Sub { icon, .. } => icon.is_some(),
             _ => true,
@@ -1252,6 +1269,14 @@ mod tests {
         // The Mac's panel picks files and folders alike.
         let m = lines(&menu(MenuKind::Tools, &state(Viewer::Mac, &s, Some(&st))));
         assert!(!m.contains(&"发送文件夹…".to_string()) && m.len() == names.len() - 1);
+    }
+
+    #[test]
+    fn next_display_goes_round() {
+        let d = stream(OS_MAC, 3).displays;
+        assert_eq!([1, 2, 3, 9].map(|id| next_display(&d, id)), [Some(1), Some(2), Some(0), Some(1)]);
+        assert_eq!(next_display(&d[..1], 1), None);
+        assert_eq!(hotkey('d'), Some(Action::Cmd(Cmd::NextDisplay)));
     }
 
     #[test]

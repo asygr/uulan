@@ -147,6 +147,7 @@ public enum ViewerChromeStyle {
     public static func menuSymbol(_ icon: String) -> String? {
         switch icon {
         case "display": return "display"
+        case "next_display": return "rectangle.2.swap"
         case "quality": return "photo"
         case "audio": return "speaker.wave.2"
         case "security": return "lock.shield"

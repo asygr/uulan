@@ -1156,7 +1156,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
-    /// Control+Option+Shift + F / G / O / T / S / M / Q stay on this Mac (same 7 hotkeys as Windows).
+    /// Control+Option+Shift + F / G / O / T / S / D / M / Q stay on this Mac (the same hotkeys as Windows).
     private func hotkey(_ e: NSEvent) -> Bool {
         guard e.modifierFlags.intersection([.control, .option, .shift, .command]) == [.control, .option, .shift] else { return false }
         let cmdId: UInt32?
@@ -1166,6 +1166,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         case 0x1F: cmdId = 0      // O: OpenMenu (local)
         case 0x11: cmdId = 1508   // T: Toggle fullscreen edge toolbar
         case 0x01: cmdId = 1507   // S: Stats
+        case 0x02: cmdId = 1531   // D: Next display
         case 0x2E: cmdId = 1700   // M: Minimize
         case 0x0C: cmdId = 1701   // Q: Disconnect
         default: return false

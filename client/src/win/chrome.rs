@@ -189,6 +189,7 @@ fn glyph_font(px: f32, quality: FONT_QUALITY) -> HFONT {
 fn menu_glyph(i: Icon) -> u16 {
     match i {
         Icon::Display => 0xE7F4,        // TVMonitor
+        Icon::NextDisplay => 0xE8AB,    // Switch
         Icon::Quality => 0xE8B9,        // Photo
         Icon::Audio => 0xE767,          // Volume
         Icon::Security => 0xEA18,       // Shield

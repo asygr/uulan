@@ -79,12 +79,14 @@ const SC_M: u16 = 0x32;
 const SC_G: u16 = 0x22;
 const SC_T: u16 = 0x14;
 const SC_O: u16 = 0x18;
+const SC_D: u16 = 0x20;
 
 fn scancode_hotkey(sc: u16) -> Option<Action> {
     let letter = match sc {
         SC_F => 'F',
         SC_G => 'G',
         SC_O => 'O',
+        SC_D => 'D',
         SC_T => 'T',
         SC_S => 'S',
         SC_M => 'M',
@@ -1865,6 +1867,13 @@ impl Ui {
 
     fn run_cmd(&self, cmd: Cmd) {
         let conn_info = self.conn.borrow().as_ref().map(|c| (c.info.host_os, c.info.displays.clone()));
+        let cmd = match (cmd, &conn_info) {
+            (Cmd::NextDisplay, Some((_, displays))) => match session_ui::next_display(displays, self.req.borrow().display_id) {
+                Some(k) => Cmd::Display(k),
+                None => return self.set_notice("对方只有一个显示屏"),
+            },
+            _ => cmd,
+        };
         let mut reconnect = false;
         {
             let mut r = self.req.borrow_mut();
