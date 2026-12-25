@@ -2,21 +2,23 @@
 // decided in the core (engine.js, web-viewer/src/session.rs); this shows it and passes on what
 // the user does.
 
+import { Bar, drawStats, Fab } from './bar.js';
+import { $, el, icon, toast } from './dom.js';
 import { Browser, drawTransfers, dropped, picked, save, shrink } from './files.js';
-import { Home, store } from './home.js';
+import { Home, store, theme } from './home.js';
 import { Keyboard, Mouse } from './input.js';
 import { Layout, u16 } from './layout.js';
 import * as menu from './menu.js';
-import { SoftKeyboard, VirtualMouse } from './phone.js';
+import { Panel, Rail } from './panel.js';
+import { MouseButtons, SoftKeyboard } from './phone.js';
 import { Touch } from './touch.js';
 
-const { el, toast } = menu;
-const $ = (id) => document.getElementById(id);
 const stage = $('stage'), screenEl = $('screen');
 
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 const coarse = matchMedia('(hover: none) and (pointer: coarse)').matches;
 const iphone = !document.documentElement.requestFullscreen;
+const buzzes = coarse && !!navigator.vibrate;
 
 const engine = new Worker('engine.js', { type: 'module' });
 const send = (m, transfer) => engine.postMessage(m, transfer ?? []);
@@ -34,9 +36,14 @@ let settings = store.get('settings');
 let cursors = new Map(), cursorId = null;
 let using = coarse ? 'touch' : 'mouse';
 let game = false;
-let stats = '';
+/** The last `stats` event. */
+let stats = null;
 
 // ---- the picture's place, and what of the window it gets ----
+
+/** What this browser keeps for fingers: the core's settings are the same on a computer. */
+const prefs = { mode: 'trackpad', sensitivity: 1, natural: true, buttons: true, buzz: true, hide: 'never', awake: true, ...store.get('touch', {}) };
+const buzz = () => prefs.buzz && navigator.vibrate?.(15);
 
 const touch = new Touch(layout, {
   move: (x, y) => {
@@ -50,22 +57,60 @@ const touch = new Touch(layout, {
     place();
     sharpen();
   },
-  buzz: () => navigator.vibrate?.(15),
+  buzz,
 });
-Object.assign(touch, store.get('touch', {}));
+const fingers = () => Object.assign(touch, { mode: prefs.mode, sensitivity: prefs.sensitivity, natural: prefs.natural });
+fingers();
+
+function pref(key, value) {
+  prefs[key] = value;
+  store.set('touch', prefs);
+  fingers();
+  drawPointer();
+  chrome();
+  awake();
+}
 
 function place() {
-  const s = layout.shown();
+  const s = layout.shown(), chip = $('zoom');
   Object.assign(screenEl.style, { left: `${s.x}px`, top: `${s.y}px`, width: `${s.w}px`, height: `${s.h}px` });
+  chip.hidden = !(coarse && session?.up && layout.zoomed);
+  if (!chip.hidden) chip.lastChild.textContent = `${layout.zoom.toFixed(1)}×`;
   drawPointer();
+}
+$('zoom').append(icon('whole'), el('span'));
+$('zoom').onclick = () => whole();
+
+/** The picture goes to its new place rather than jumping there. */
+let gliding = 0;
+function glide() {
+  clearTimeout(gliding);
+  $('session').classList.add('glide');
+  gliding = setTimeout(() => $('session').classList.remove('glide'), 260);
+}
+
+function whole() {
+  glide();
+  layout.whole();
+  place();
+  sharpen();
+  panel.draw();
+}
+
+function fill() {
+  glide();
+  layout.zoomAt(layout.fillZoom(), 0.5, 0.5);
+  place();
+  sharpen();
+  panel.draw();
 }
 
 let telling = 0;
 function resized() {
   const r = stage.getBoundingClientRect();
   if (!r.width) return;
-  layout.view = { w: r.width, h: r.height };
-  layout.clamp();
+  layout.resize(r.width, r.height);
+  arrange();
   place();
   drawCursor();
   clearTimeout(telling);
@@ -84,7 +129,7 @@ function sharpen() {
   sharpening = setTimeout(() => {
     detail = want;
     ask({ do: 'viewport', ...viewport() });
-  }, want > detail ? 250 : 3000);
+  }, want > detail ? 200 : 1500);
 }
 
 function viewport() {
@@ -92,17 +137,62 @@ function viewport() {
   return { w: Math.round(layout.view.w * k), h: Math.round(layout.view.h * k) };
 }
 
-/** On a phone, and in a window too narrow for the bar, a button floats over the picture. */
+/** What there is around the picture: a computer's window has a bar, its fullscreen a button at an
+ * edge, and what one uses with fingers the toolbar and its panel. */
 function chrome() {
-  const full = !!document.fullscreenElement, bare = coarse || full || innerWidth < 640;
+  const full = !!document.fullscreenElement, bare = coarse || full;
   $('session').classList.toggle('bare', bare);
-  const button = bare && (coarse || !full);
-  $('fab').hidden = !button || (game && !coarse);
-  $('edge').hidden = !full || button || game || !ui?.show_toolbar;
-  $('edge').style.left = `${8 + (ui?.edge_pos ?? 0.5) * 84}%`;
-  $('stats').hidden = !(bare && ui?.show_stats && stats);
+  $('session').classList.toggle('touch', coarse);
+  fab.show(!!session?.up && full && !coarse && !game && !!ui?.show_toolbar);
+  // Messages come below the bar, or the button.
+  document.documentElement.style.setProperty('--bar', !session ? '0px' : !bare ? '40px' : !fab.b.hidden && fab.side === 'top' ? '52px' : '0px');
+  showStats();
+  arrange();
+}
+
+function showStats() {
+  const on = !!(session?.up && ui?.show_stats && stats), box = $('stats'), bare = coarse || !!document.fullscreenElement;
+  bar.status(on && !bare ? stats.text : '');
+  box.hidden = !on || !bare;
+  if (box.hidden) return;
+  if (!coarse) return drawStats(stats.rows);
+  // In the black beside the picture, where it covers nothing.
+  const beside = layout.shown().x >= 72;
+  box.classList.toggle('beside', beside);
+  box.style.setProperty('--picture', `${layout.shown().x}px`);
+  if (!beside) return void (box.textContent = stats.short);
+  const value = (name) => stats.rows.find(([k]) => k === name)?.[1];
+  box.replaceChildren(...['帧率', '延迟', '码率'].map(value).filter(Boolean).map((v) => el('div', {}, v)));
+}
+
+/** On a phone: which of its controls are out, and what they leave for the picture. */
+let taken = '';
+function arrange() {
+  if (!coarse) return;
+  const up = !!session?.up, w = innerWidth, h = innerHeight, wide = w > h;
+  $('session').classList.toggle('camera-left', wide && (screen.orientation?.angle ?? window.orientation) === 90);
+  const out = rail.place(up, panel.on), box = $('rail');
+  $('veil').hidden = !panel.on;
+  let right = 0, bottom = soft.on ? soft.height : 0;
+  if (out && wide) right = box.offsetWidth + (panel.on ? $('panel').offsetWidth : 0);
+  if (out && !wide) bottom = Math.max(bottom, box.offsetHeight + (panel.on ? $('panel').offsetHeight : 0));
+  const buttons = up && prefs.mode === 'trackpad' && prefs.buttons && !touch.watching && !panel.on && !soft.on;
+  $('mouse').hidden = !buttons;
+  if (buttons) mouse.place(w, h, right, bottom);
+  for (const [k, v] of [['right', right], ['bottom', bottom]]) document.documentElement.style.setProperty(`--taken-${k}`, `${v}px`);
+  if (taken === `${right} ${bottom}`) return;
+  taken = `${right} ${bottom}`;
+  const more = bottom > layout.bottom;
+  [layout.right, layout.bottom] = [right, bottom];
+  glide();
+  layout.clamp();
+  // What one types into is where the pointer is.
+  if (more && soft.on) layout.bringIntoSight(touch.x, touch.y, 40);
+  place();
+  showStats();
 }
 addEventListener('resize', chrome);
+screen.orientation?.addEventListener?.('change', chrome);
 
 // ---- the pointer ----
 
@@ -147,7 +237,7 @@ function seen({ px, w, h }) {
 /** A finger has no pointer of its own: the host's, drawn where it is. */
 function drawPointer() {
   const p = $('pointer'), c = cursors.get(cursorId) ?? ARROW;
-  const on = session?.up && using === 'touch' && (touch.mode === 'trackpad' || mouse.on) && !game && !session.cursorInVideo;
+  const on = session?.up && using === 'touch' && touch.mode === 'trackpad' && !touch.watching && !game && !session.cursorInVideo;
   p.hidden = !on;
   if (!on) return;
   if (p.shape !== c) {
@@ -166,14 +256,14 @@ function drawPointer() {
 // ---- keyboard, mouse, phone controls ----
 
 const typing = () => document.activeElement === $('typing');
-const active = () => !!session?.up && !menu.isOpen() && !document.querySelector('dialog[open]');
+const active = () => !!session?.up && !menu.isOpen() && !panel.on && !document.querySelector('dialog[open]');
 const locked = () => document.pointerLockElement === stage;
 
 const keyboard = new Keyboard({
   core,
   mac,
   codes: {},
-  active: () => active() && !typing(),
+  active: () => active() && !typing() && !touch.watching,
   hotkey,
   paste,
 });
@@ -195,20 +285,103 @@ const soft = new SoftKeyboard({
   ask,
   codes: {},
   os: () => (session?.os === 0 ? 'mac' : 'windows'),
-  covered: (px) => {
-    const before = layout.covered;
-    layout.covered = px;
-    layout.clamp();
-    if (px > before) layout.bringIntoSight(touch.y, 40);
-    place();
-  },
+  combos: () => ui?.items.Combo ?? [],
+  pick: (id) => pick(id),
+  arrange: () => arrange(),
 });
-const mouse = new VirtualMouse({
-  touch,
+const mouse = new MouseButtons({
   button: (b, down) => touch.sink.button(b, down, touch.x, touch.y),
+  nudge: (dx, dy, dt) => touch.nudge(dx, dy, dt),
   scroll: (dy) => core('scroll', 0, dy, 1),
-  shown: () => drawPointer(),
+  buzz,
 });
+
+const back = () => stage.focus({ preventScroll: true });
+const bar = new Bar({ pick: (id) => pick(id), closed: back });
+const fab = new Fab({ click: openMenu, dropped: (side, pos) => ask({ do: 'edge_pos', side, pos }) });
+const panel = new Panel({
+  ui: () => ui,
+  settings: () => settings,
+  stats: () => stats,
+  host: () => session?.device.name ?? '',
+  decoder: () => decoder,
+  qualities: () => options.stream.qualities.map((q) => q.label),
+  prefs,
+  pref,
+  pick: (id) => pick(id),
+  ask,
+  arrange,
+  layout,
+  whole,
+  fill,
+  watching: () => touch.watching,
+  watch,
+  paste: pasteHere,
+  release: () => {
+    keyboard.release();
+    soft.lift();
+    toast('已释放所有按键');
+  },
+  buzzes,
+  get fullscreen() { return iphone ? null : () => fullscreen(); },
+  full: () => !!document.fullscreenElement,
+  get turn() { return turns ? () => turn(!turned) : null; },
+});
+$('veil').addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  panel.shut();
+});
+
+/** Keys the host's own keyboard would have them on. */
+const DESKTOP = [[0xe05b, 0x3d], [0xe05b, 0x20]], WINDOWS = [[0x1d, 0xe048], [0xe05b, 0x0f]];
+const combo = (both) => ask({ do: 'combo', keys: both[session.os === 0 ? 0 : 1] });
+const rail = new Rail({
+  panel: () => {
+    if (panel.on) return panel.shut();
+    soft.show(false);
+    panel.open();
+  },
+  keyboard: () => {
+    panel.shut();
+    soft.show(!soft.on);
+  },
+  desktop: () => combo(DESKTOP),
+  windows: () => combo(WINDOWS),
+  display: (step) => {
+    const all = ui.displays, at = all.findIndex((d) => d.current), to = all[at + step];
+    if (to) pick(to.id);
+  },
+  hides: () => prefs.hide === 'always' || (prefs.hide === 'game' && game),
+  arrange,
+  buzz,
+});
+
+/** 仅观看: nothing done here reaches the host. */
+function watch(on) {
+  touch.watching = on;
+  if (on) {
+    soft.show(false);
+    keyboard.release();
+  }
+  rail.draw(ui, on);
+  toast(on ? '仅观看：触摸只移动和缩放画面' : '已恢复控制');
+  drawPointer();
+  arrange();
+}
+
+/** 控制中心, wherever it is opened from. */
+function openMenu() {
+  if (!ui) return;
+  if (coarse) return panel.open();
+  if (!document.fullscreenElement) return bar.center();
+  const b = fab.b, shown = !b.hidden, middle = { left: innerWidth / 2, right: innerWidth / 2, top: 0, bottom: 0 };
+  b.classList.toggle('open', shown);
+  menu.open({ list: ui.menus.full, anchor: shown ? b : { getBoundingClientRect: () => middle }, side: shown ? fab.side : 'top', night: true, pick, onclose: () => {
+    b.classList.remove('open');
+    fab.tuck(900);
+    back();
+  } });
+}
 
 function hotkey(letter) {
   if (letter === 'F') fullscreen();
@@ -253,7 +426,7 @@ function setGame(on) {
   touch.relative = on;
   if (on) {
     menu.close();
-    stage.focus({ preventScroll: true });
+    back();
     if (!coarse && stage.requestPointerLock) lock();
   } else if (locked()) {
     document.exitPointerLock();
@@ -384,86 +557,11 @@ function clearPrivacy() {
 
 // ---- menus ----
 
-const entry = (id) => pick(id);
 function pick(id) {
   // What a browser only does on the user's own click doesn't go round by the core.
   if (id === ui.toolbar.find((t) => t.tool === 'fullscreen')?.id) return fullscreen();
   ask({ do: 'cmd', id });
 }
-
-function fullMenu(anchor) {
-  menu.open({ list: ui.menus.full, anchor, head: anchor ? null : quick(), pick: entry, onclose: () => stage.focus({ preventScroll: true }) });
-}
-
-/** The phone's own things, above the menu. */
-function quick() {
-  const b = (label, on, run, note) => el('button', { class: on ? 'on' : '', onclick: () => {
-    menu.close();
-    run();
-  } }, label, note ? el('small', {}, note) : null);
-  const direct = touch.mode === 'direct';
-  return el('div', {},
-    el('div', { class: 'quick' }, ...[
-      b('键盘', soft.on, () => soft.show(!soft.on)),
-      b('触摸方式', false, () => {
-        touch.mode = direct ? 'trackpad' : 'direct';
-        saveTouch();
-        toast(direct ? '触控板：滑动移动指针，轻点单击，双指轻点右键' : '直接触摸：点哪里就是哪里，长按右键');
-        drawPointer();
-      }, direct ? '直接触摸' : '触控板'),
-      b('虚拟鼠标', mouse.on, () => mouse.show(!mouse.on)),
-      turns && b('横屏', turned, () => turn(!turned)),
-      b('粘贴', false, pasteHere, '本机文字'),
-      ...ui.displays.map((d) => b(d.short, d.current, () => pick(d.id)))].filter(Boolean)),
-    el('hr'));
-}
-
-function drawBar() {
-  const tools = ui.toolbar.map((t) => {
-    const b = el('button', { class: t.active ? 'on' : '', 'aria-pressed': t.active }, t.label);
-    const list = { quality: 'quality', security: 'security', devices: 'devices', tools: 'tools', center: 'full' }[t.tool];
-    b.onclick = () => (list ? menu.open({ list: ui.menus[list], anchor: b, pick: entry, onclose: () => stage.focus({ preventScroll: true }) }) : pick(t.id));
-    return b;
-  });
-  $('tools').replaceChildren(...tools);
-  $('tabs').replaceChildren(...ui.displays.map((d) => el('button', { role: 'tab', class: d.current ? 'on' : '', 'aria-selected': d.current, title: d.tip, onclick: () => pick(d.id) }, innerWidth > 1100 ? d.label : d.short)));
-}
-
-/** A button over the picture that is dragged elsewhere or clicked. */
-function floating(b, move, click) {
-  let from = null, far = false;
-  b.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    b.setPointerCapture(e.pointerId);
-    [from, far] = [e, false];
-  });
-  b.addEventListener('pointermove', (e) => {
-    if (!from) return;
-    far ||= Math.hypot(e.clientX - from.clientX, e.clientY - from.clientY) > 6;
-    if (far) move(e.clientX, e.clientY, false);
-  });
-  for (const t of ['pointerup', 'pointercancel']) {
-    b.addEventListener(t, (e) => {
-      if (from && far) move(e.clientX, e.clientY, true);
-      from = null;
-    });
-  }
-  // (Not on pointerup: the click would follow, onto what has just opened there.)
-  b.addEventListener('click', () => far || click());
-}
-floating($('edge'), (x, _, done) => {
-  const pos = Math.min(1, Math.max(0, (x / innerWidth - 0.08) / 0.84));
-  $('edge').style.left = `${8 + pos * 84}%`;
-  if (done) ask({ do: 'edge_pos', pos });
-}, () => fullMenu($('edge')));
-const parkFab = (at) => Object.assign($('fab').style, { left: `clamp(8px, ${at.x * 100}% - 23px, 100% - 54px)`, top: `clamp(8px, ${at.y * 100}% - 23px, 100% - 54px)` });
-parkFab(store.get('button', { x: 1, y: 0.4 }));
-floating($('fab'), (x, y, done) => {
-  // It comes to rest at a side.
-  const at = { x: done ? Math.round(x / innerWidth) : x / innerWidth, y: y / innerHeight };
-  parkFab(at);
-  if (done) store.set('button', at);
-}, () => ui && fullMenu(coarse || innerWidth < 640 ? null : $('fab')));
 
 // ---- sound ----
 
@@ -487,18 +585,30 @@ const home = new Home({
   connect,
   get settings() { return settings; },
   saveSettings: () => store.set('settings', settings),
-  touch,
-  saveTouch,
+  prefs,
+  pref,
   coarse,
+  mac,
+  buzzes,
   pickPrivacy: () => $('pick-picture').click(),
   clearPrivacy,
 });
 
-function saveTouch() {
-  const { mode, sensitivity, natural } = touch;
-  store.set('touch', { mode, sensitivity, natural });
+/** What this browser can do: [name, value, why]. */
+let about = [];
+const drawSettings = () => options && home.drawSettings(can, options.stream, about);
+
+/** The screen stays on during a session, if it is to. */
+let wake = null;
+async function awake() {
+  if (!session || !prefs.awake || document.hidden) {
+    wake?.release();
+    wake = null;
+  } else if (!wake || wake.released) {
+    wake = (await navigator.wakeLock?.request('screen').catch(() => null)) ?? null;
+    if (!session) awake();
+  }
 }
-const drawSettings = () => options && home.drawSettings(can, options.stream);
 
 function connect(device, password, keep) {
   if (!can) return;
@@ -508,14 +618,11 @@ function connect(device, password, keep) {
   cursors = new Map();
   cursorId = null;
   ui = null;
-  stats = '';
-  layout.zoom = detail = 1;
-  layout.x = layout.y = 0;
+  stats = null;
+  detail = 1;
+  layout.whole();
   clearTimeout(sharpening);
-  $('host').textContent = device.name;
-  $('status').textContent = '';
-  $('tools').replaceChildren();
-  $('tabs').replaceChildren();
+  bar.clear(device.name);
   $('home').hidden = true;
   $('session').hidden = false;
   dark(true);
@@ -533,7 +640,7 @@ function connect(device, password, keep) {
     screen: [Math.round(screen.width * k), Math.round(screen.height * k), Math.round(k * 100)], viewport: [v.w, v.h], settings,
     no_quic: new URLSearchParams(location.search).has('websocket'),
   } });
-  navigator.wakeLock?.request('screen').then((w) => (session ? (session.wake = w) : w.release()), () => {});
+  awake();
 }
 
 /** What a phone's browser shows around the page, black around a screen. */
@@ -553,10 +660,11 @@ function over(why) {
   const s = session;
   if (!s) return;
   session = null;
-  s.wake?.release();
+  awake();
   if (game) setGame(false);
+  touch.watching = false;
   soft.show(false);
-  mouse.show(false);
+  panel.shut();
   menu.close();
   curtain();
   drawTransfers([], ask);
@@ -566,6 +674,7 @@ function over(why) {
   $('session').hidden = true;
   $('home').hidden = false;
   dark(false);
+  chrome();
   document.title = 'uulan 网页控制';
   if (history.state?.session) history.back();
   if (!why) return;
@@ -578,8 +687,9 @@ addEventListener('popstate', () => {
   if (!session) return;
   history.pushState({ session: true }, '');
   if (menu.isOpen()) menu.close();
+  else if (panel.on) panel.back();
   else if (soft.on) soft.show(false);
-  else if (ui) fullMenu(coarse ? null : $('fab').hidden ? $('host') : $('fab'));
+  else openMenu();
 });
 addEventListener('beforeunload', (e) => session?.up && e.preventDefault());
 // Nothing the engine says now gets out any more.
@@ -589,7 +699,7 @@ document.addEventListener('visibilitychange', () => {
   ask({ do: 'visible', on });
   if (on && session) {
     audio?.resume();
-    navigator.wakeLock?.request('screen').then((w) => session && (session.wake = w), () => {});
+    awake();
   }
 });
 addEventListener('online', () => ask({ do: 'retry' }));
@@ -599,10 +709,9 @@ const events = {
     can = e.can;
     const where = { gpu: '显卡解码', cpu: '处理器解码' }[e.decode.h264];
     decoder = `${where ?? '不能解码'}，${can.regions ? `${e.way === 'gpu' ? 'WebGPU' : 'WebGL'} 合成局部更新` : '不支持局部更新'}`;
-    $('about').textContent = `这个浏览器：H.264 ${where ?? '不支持'} · HEVC ${{ gpu: '显卡解码', cpu: '处理器解码' }[e.decode.hevc] ?? '不支持'} · 局部更新${can.regions ? '可用' : '不可用'}`;
-    $('about').title = e.why ?? '';
-    // (Touch screens show no titles: a tap says why.)
-    $('about').onclick = () => { if (e.why && !$('about').textContent.includes(e.why)) $('about').append(` · ${e.why}`); };
+    const by = (codec) => ({ gpu: '显卡解码', cpu: '处理器解码' })[e.decode[codec]] ?? '不支持';
+    about = [['H.264', by('h264')], ['HEVC', by('hevc')], ['局部更新', can.regions ? '可用' : '不可用', can.regions ? null : e.why]];
+    console.log(`pictures: ${e.way}, ${e.why}`);
     if (!e.decode.h264) home.trouble('这个浏览器不能解码视频（没有 WebCodecs）。请用新版的 Chrome、Edge、Safari 16.4 以上或 Firefox 130 以上打开。');
     const p = store.get('privacy');
     if (p) send({ op: 'privacy_image', data: Uint8Array.from(atob(p), (c) => c.charCodeAt(0)) });
@@ -611,7 +720,7 @@ const events = {
     options = e;
     settings = { ...e.settings, ...settings };
     keyboard.s.codes = soft.s.codes = e.keys;
-    $('about').textContent += ` · 版本 ${e.version}`;
+    about.push(['版本', e.version]);
     drawSettings();
   },
   broken: (e) => home.trouble(`网页出错了：${e.why}`),
@@ -629,24 +738,27 @@ const events = {
     session.device = d;
     home.remember(d);
     drawCursor();
+    chrome();
     if (first) {
-      stage.focus({ preventScroll: true });
+      back();
       if (coarse && !store.get('greeted')) {
         store.set('greeted', true);
-        toast(touch.mode === 'direct' ? '点哪里就是哪里；双指捏合放大，右边的圆钮打开菜单' : '滑动移动指针，轻点单击，双指轻点右键、滑动滚动；右边的圆钮打开菜单', null, 7000);
+        toast(prefs.mode === 'direct' ? '点哪里就是哪里，双指捏合放大。画质、触控方式等都在「操作」里' : '滑动移动指针，轻点单击，双指轻点右键、滑动滚动。其他都在「操作」里', null, 7000);
       }
     }
     fromClipboard(false);
   },
   picture(e) {
-    layout.picture = { w: e.w, h: e.h };
-    layout.clamp();
+    layout.take(e.w, e.h);
     place();
     drawCursor();
   },
   ui(e) {
     ui = e.ui;
-    drawBar();
+    bar.draw(ui);
+    if (!fab.b.classList.contains('drag')) fab.place(ui.edge_side, ui.edge_pos);
+    rail.draw(ui, touch.watching);
+    panel.draw();
     chrome();
   },
   settings(e) {
@@ -679,7 +791,7 @@ const events = {
   },
   game: (e) => setGame(e.on),
   fullscreen: (e) => fullscreen(e.on),
-  menu: () => fullMenu(document.fullscreenElement ? $('edge') : $('tools').lastChild),
+  menu: openMenu,
   pick: (e) => $(`pick-${e.what}`).click(),
   browse: () => browser.open(),
   dir: (e) => browser.show(e),
@@ -690,16 +802,16 @@ const events = {
     drawSettings();
   },
   stats(e) {
-    stats = coarse ? e.short : e.text;
-    $('status').textContent = ui?.show_stats ? e.text : '';
-    $('stats').textContent = stats;
+    stats = e;
+    showStats();
+    panel.tick();
     window.uulanStats = e;
-    chrome();
   },
 };
 engine.onmessage = ({ data }) => events[data.event]?.(data);
 engine.onerror = (e) => home.trouble(`网页出错了：${e.message}`);
 
+theme();
 if (!isSecureContext) {
   home.trouble('要用 https:// 打开这个网页，浏览器才允许它解码视频。');
 } else {

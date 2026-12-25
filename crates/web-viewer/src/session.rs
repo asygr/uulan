@@ -9,14 +9,15 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use uulan_core::net::carried::{Carried, Running};
-use uulan_core::config::{self, Settings};
+use uulan_core::config::{self, EdgeSide, Quality, Settings};
 use uulan_core::files::carried::{Answer, CarriedFiles, Item, Page as FilePage, Save};
 use uulan_core::files::{self, ClipFiles, Dir, FileEvent, Purpose, Transfers};
 use uulan_core::net::{now_us, Event, Params};
 use uulan_core::proto::{self, ScrollKind};
 use uulan_core::keymap;
+use uulan_core::overlay::StatsView;
 use uulan_core::session::{self, Privacy, SessionRequest};
-use uulan_core::session_ui::{self, Cmd, Viewer};
+use uulan_core::session_ui::{self, Cmd, Entry, MenuKind, Viewer};
 
 /// What the page does. None of these may call back into the session.
 pub trait Page: Send + Sync {
@@ -131,6 +132,8 @@ pub struct Web {
     /// The paste key follows a picture: when at the latest.
     paste_at: Option<u64>,
     stats_at: u64,
+    /// When the session came up (it lasts through reconnects).
+    since: u64,
 }
 
 struct FilesOut(Arc<dyn Page>);
@@ -166,6 +169,28 @@ fn params_key(p: &Params) -> impl PartialEq {
         (p.width, p.height, p.fps, p.bitrate_kbps, p.hevc, p.prefer_hevc, p.chroma_444),
         (p.audio, p.clipboard, p.display_id, p.cursor_in_video, p.regions),
     )
+}
+
+/// What a menu has, by what it is: `"Audio": {…}`, and all of a kind together, `"Fps": [{…}, …]`. For
+/// the phone's panel, which offers the same laid out its own way.
+fn by_name(menu: &[Entry], out: &mut serde_json::Map<String, Value>) {
+    for e in menu {
+        match e {
+            Entry::Sub { items, .. } => by_name(items, out),
+            Entry::Item { cmd: Some(cmd), .. } => {
+                let v = session_ui::entries_json(std::slice::from_ref(e))[0].take();
+                let name = format!("{cmd:?}");
+                match name.split_once('(') {
+                    Some((kind, _)) => match out.entry(kind).or_insert_with(|| json!([])) {
+                        Value::Array(all) => all.push(v),
+                        _ => {}
+                    },
+                    None => _ = out.insert(name, v),
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn round(v: f64) -> f64 {
@@ -218,6 +243,7 @@ impl Web {
             next_clip: 1,
             paste_at: None,
             stats_at: 0,
+            since: 0,
             req,
         };
         s.connect(Why::First);
@@ -444,6 +470,9 @@ impl Web {
             l.session().unwrap().input.privacy(mode, self.privacy.screen);
         }
 
+        if self.since == 0 {
+            self.since = now_us();
+        }
         self.host_copied = None;
         self.req.display_id = info.display_id;
         self.req.host_os = Some(info.host_os);
@@ -563,16 +592,21 @@ impl Web {
     }
 
     fn push_ui(&self) {
-        let mut ui = session_ui::ui_json(&self.ui_state());
+        let st = self.ui_state();
+        let mut ui = session_ui::ui_json(&st);
+        let mut items = serde_json::Map::new();
+        by_name(&session_ui::menu(MenuKind::Full, &st), &mut items);
+        ui["items"] = Value::Object(items);
         ui["game"] = json!(self.game);
-        self.page.event(json!({ "event": "ui", "ui": ui }));
-    }
-
-    /// 按键映射, for this host: a browser may have either system's keys.
-    fn map_keys(&self) {
-        if let Some(s) = self.session() {
-            s.input.set_keys(self.ui_state().keys());
+        ui["privacy"] = json!(if self.privacy.cover() { "cover" } else if self.privacy.dark() { "dark" } else { "off" });
+        if let Some(s) = &self.stream {
+            // What each quality takes at the size the picture has here: far less than the host's
+            // screen has on a phone.
+            let size = (s.width as u32, s.height as u32);
+            let mbps = |q: &Quality| Settings { quality: *q, ..self.req.settings.clone() }.bitrate_kbps(size) as f64 / 1000.0;
+            ui["mbps"] = json!(Quality::ALL.iter().map(|q| mbps(q).round()).collect::<Vec<_>>());
         }
+        self.page.event(json!({ "event": "ui", "ui": ui }));
     }
 
     /// The page keeps changed settings.
@@ -618,6 +652,13 @@ impl Web {
             self.game_toast();
         } else {
             self.apply(true);
+        }
+    }
+
+    /// 按键映射, for this host: a browser may have either system's keys.
+    fn map_keys(&self) {
+        if let Some(s) = self.session() {
+            s.input.set_keys(self.ui_state().keys());
         }
     }
 
@@ -730,8 +771,21 @@ impl Web {
         let fps = if n.target_fps > 0 { n.target_fps } else { st.fps };
         let shown = if fps == st.fps { format!("{} fps", n.rendered) } else { format!("{}/{fps} fps", n.rendered) };
         let (codec, mbps) = (session_ui::codec_name(st.hevc, st.chroma_444, st.regions), n.bytes as f64 * 8.0 / 1e6);
+        let rows = StatsView {
+            elapsed_s: now_us().saturating_sub(self.since) / 1_000_000,
+            width: st.width,
+            height: st.height,
+            codec: codec.clone(),
+            fps: n.rendered,
+            target_fps: (fps != st.fps).then_some(fps),
+            mbps,
+            latency_ms: (n.latency_avg_ms > 0.0).then_some(n.latency_avg_ms),
+            rtt_ms: n.rtt_ms,
+            loss: n.loss,
+        }
+        .rows();
         self.page.event(json!({
-            "event": "stats",
+            "event": "stats", "rows": rows,
             "text": format!("{}×{} {codec}  ·  {shown}  ·  延迟 {:.0} ms  ·  {mbps:.0} Mbit/s", st.width, st.height, n.latency_avg_ms),
             "short": format!("{shown} · {:.0} ms", n.latency_avg_ms),
             "rendered": n.rendered, "received": n.frames, "mbps": round(mbps),
@@ -808,8 +862,25 @@ impl Web {
                 }
             }
             "edge_pos" => {
+                if let Some(side) = EdgeSide::from_id(text("side")) {
+                    self.req.settings.edge_side = side;
+                }
                 self.req.settings.edge_pos = v["pos"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32;
                 self.keep_settings();
+            }
+            // 自定义码率.
+            "mbps" => {
+                let v = v["mbps"].as_u64().unwrap_or(80).clamp(2, 400) as u32;
+                (self.req.settings.custom_mbps, self.req.settings.quality) = (v, Quality::Custom);
+                self.keep_settings();
+                self.push_ui();
+                self.apply(false);
+            }
+            // Keys on the screen are called what the host calls them.
+            "hold" => {
+                if let (Some(s), Some(sc)) = (self.up(), v["key"].as_u64()) {
+                    s.input.host_key(sc as u16, v["on"] == true);
+                }
             }
             "combo" => {
                 let keys: Vec<u16> = v["keys"].as_array().into_iter().flatten().filter_map(|k| Some(k.as_u64()? as u16)).collect();
@@ -1266,6 +1337,64 @@ mod tests {
         w.ask(&json!({ "do": "cmd", "id": Cmd::Disconnect.id() }));
         assert_eq!(names(&page.events()), ["disconnect", "closed"]);
         assert!(w.is_closed());
+    }
+
+    /// The phone's panel finds what it shows under these names.
+    #[test]
+    fn the_panel_has_what_the_menu_has() {
+        let (page, mut w) = start();
+        w.control(&ack(120));
+        let e = page.events();
+        let ui = &e.iter().find(|e| e["event"] == "ui").unwrap()["ui"];
+        let items = &ui["items"];
+        for one in [
+            "Audio", "Clipboard", "CursorInVideo", "Chroma444", "Regions", "Game", "Refresh", "Stats", "Toolbar",
+            "SendFiles", "SendFolder", "BrowseFiles", "CancelFiles", "Fullscreen", "Disconnect",
+        ] {
+            assert!(items[one]["id"].is_u64(), "{one}: {items}");
+        }
+        for many in ["Fps", "Quality", "Codec", "Resolution", "Combo"] {
+            assert!(items[many].as_array().is_some_and(|a| a.len() > 2 && a[0]["id"].is_u64()), "{many}: {items}");
+        }
+        // One display, a Mac's keys, and a host without a privacy screen.
+        assert!(["Display", "MapKey", "Privacy"].iter().all(|k| items[*k].is_null()), "{items}");
+        assert_eq!((&ui["privacy"], ui["mbps"].as_array().unwrap().len()), (&json!("off"), 5));
+
+        w.ask(&json!({ "do": "mbps", "mbps": 24 }));
+        assert_eq!((w.req.settings.quality, w.req.settings.custom_mbps), (Quality::Custom, 24));
+        assert!(matches!(w.phase, Phase::Connecting { .. }));
+    }
+
+    #[test]
+    fn keys_on_the_screen_are_the_hosts() {
+        let page = Arc::new(Fake::default());
+        let can = Can { mac: false, hevc: true, ..Default::default() };
+        let mut w = Web::new(page.clone(), can, &json!({ "host": "10.0.0.5", "port": 47800, "password": "1234", "settings": {} }));
+        w.control(&ack(120));
+        // The scancodes sent, down.
+        let keys = |w: &mut Web| {
+            w.pump();
+            let b = std::mem::take(&mut page.0.lock().unwrap().control);
+            let (mut at, mut keys) = (0, Vec::new());
+            while at < b.len() {
+                let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+                if b[at + 4] == T_KEY && b[at + 7] == 1 {
+                    keys.push(u16::from_le_bytes(b[at + 5..at + 7].try_into().unwrap()));
+                }
+                at += 4 + len;
+            }
+            keys
+        };
+        keys(&mut w);
+        w.key(keymap::CTRL, true);
+        w.key(keymap::CTRL, false);
+        assert_eq!(keys(&mut w), [keymap::WIN], "a PC's Ctrl is the Mac's ⌘");
+        w.ask(&json!({ "do": "hold", "key": keymap::CTRL, "on": true }));
+        w.ask(&json!({ "do": "hold", "key": keymap::CTRL, "on": false }));
+        assert_eq!(keys(&mut w), [keymap::CTRL]);
+        w.ask(&json!({ "do": "cmd", "id": Cmd::MapKey(keymap::ModKey::Ctrl, keymap::ModKey::Ctrl).id() }));
+        w.key(keymap::CTRL, true);
+        assert_eq!(keys(&mut w), [keymap::CTRL]);
     }
 
     /// ⌘ is Ctrl on the other system only, whichever of the two this browser runs on.

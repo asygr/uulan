@@ -133,7 +133,8 @@ export class Mouse {
     stage.addEventListener('pointerdown', (e) => {
       if (!s.active()) return;
       e.preventDefault();
-      stage.focus({ preventScroll: true });
+      // (A finger leaves the phone's keyboard open.)
+      if (!touch(e)) stage.focus({ preventScroll: true });
       if (touch(e)) {
         s.moved('touch');
         stage.setPointerCapture(e.pointerId);
@@ -173,6 +174,8 @@ export class Mouse {
     stage.addEventListener('pointerup', up);
     stage.addEventListener('pointercancel', up);
     stage.addEventListener('contextmenu', (e) => e.preventDefault());
+    // No click after a tap, which would take the focus from the phone's keyboard.
+    stage.addEventListener('touchend', (e) => e.cancelable && e.preventDefault(), { passive: false });
     // Back and forward buttons are the host's.
     for (const t of ['mousedown', 'mouseup', 'auxclick']) stage.addEventListener(t, (e) => e.preventDefault());
     stage.addEventListener('wheel', (e) => {

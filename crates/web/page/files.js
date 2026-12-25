@@ -1,9 +1,7 @@
 // Files between this device and the host: picked, dropped or pasted ones out, the host's folders
 // to choose from, and what came in handed to the browser.
 
-import { el, toast } from './menu.js';
-
-const $ = (id) => document.getElementById(id);
+import { $, el, icon, toast } from './dom.js';
 
 /** {items: [{rel, size, dir}], files: [File]} from an <input>. */
 export function picked(list) {
@@ -62,8 +60,7 @@ export function save(file, name) {
   setTimeout(() => URL.revokeObjectURL(url), 3600_000);
 }
 
-const ICONS = { drive: '💽', place: '📁', folder: '📁' };
-const icon = (e) => ICONS[e.kind] ?? (e.folder ? '📁' : '📄');
+const drawn = (e) => icon(e.kind === 'drive' ? 'drive' : e.folder ? 'folder' : 'file');
 
 /** The host's folders. */
 export class Browser {
@@ -71,6 +68,8 @@ export class Browser {
     this.ask = ask;
     this.dir = '';
     this.chosen = new Set();
+    $('files-up').append(icon('up'));
+    $('files-close').append(icon('close'));
     $('files-close').onclick = () => $('files').close();
     $('files-up').onclick = () => this.go(this.parent ?? '');
     $('files-hidden').onchange = () => this.go(this.dir);
@@ -117,7 +116,7 @@ export class Browser {
         if (e.folder) return this.go(e.path);
         check.checked = !check.checked;
         check.onchange();
-      } }, check, el('span', {}, icon(e)), el('span', { class: 'name' }, e.name),
+      } }, check, drawn(e), el('span', { class: 'name' }, e.name),
       el('span', { class: 'dim small' }, [e.folder ? '' : e.size, e.modified ? new Date(e.modified).toLocaleDateString() : ''].filter(Boolean).join(' · ')));
     }));
   }

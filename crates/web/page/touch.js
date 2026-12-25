@@ -2,8 +2,7 @@
 // Trackpad: a finger moves the pointer; tap: click; hold, or tap and hold: drag.
 // Direct: tap: click there; finger: drag (moves the picture if it is zoomed in); hold: right click.
 // Both: two fingers tap: right click, scroll, or pinch to zoom; three fingers tap: middle click.
-
-import { MAX_ZOOM } from './layout.js';
+// Only watching: a finger moves a picture larger than the window, two zoom it; the host gets nothing.
 
 const LONG_PRESS = 500, DOUBLE_TAP = 300, MANY_TAP = 260, SLOP = 8, COUNTS = 1.8;
 const LEFT = 0, RIGHT = 1, MIDDLE = 2;
@@ -18,6 +17,8 @@ export class Touch {
   natural = true;
   /** Game mode: the pointer is locked, moves are sent as such. */
   relative = false;
+  /** 仅观看. */
+  watching = false;
   /** The remote pointer, 0..1. */
   x = 0.5;
   y = 0.5;
@@ -32,6 +33,11 @@ export class Touch {
     this.rest = { x: 0, y: 0, wx: 0, wy: 0 };
   }
 
+  /** A finger is on the picture itself, not on a pointer. */
+  get direct() {
+    return this.watching || (this.mode === 'direct' && !this.relative);
+  }
+
   down(id, x, y, t) {
     this.fingers.set(id, { x, y });
     this.most = Math.max(this.most, this.fingers.size);
@@ -42,12 +48,13 @@ export class Touch {
 
   first(x, y, t) {
     Object.assign(this, { downAt: t, from: { x, y }, last: { x, y, t }, most: 1, moved: false, held: false, long: false, two: null });
-    this.panning = this.mode === 'direct' && !this.relative && this.layout.movable();
+    this.panning = this.direct && this.layout.movable();
     clearTimeout(this.timer);
+    if (this.watching) return;
     this.timer = setTimeout(() => this.longPress(), LONG_PRESS);
     if (this.mode === 'trackpad' && t - this.lastTap < DOUBLE_TAP) {
       this.left(true);
-    } else if (this.mode === 'direct' && !this.relative && !this.panning) {
+    } else if (this.direct && !this.panning) {
       this.moveTo(x, y);
     }
   }
@@ -68,7 +75,7 @@ export class Touch {
     this.sink.buzz();
     if (this.panning) {
       this.held = true;
-    } else if (this.mode === 'direct' && !this.relative) {
+    } else if (this.direct) {
       this.moveTo(this.from.x, this.from.y);
       this.click(RIGHT);
       this.moved = true;
@@ -95,7 +102,7 @@ export class Touch {
       } else if (this.panning) {
         this.moveTo(this.from.x, this.from.y);
         this.left(true);
-      } else if (this.mode === 'direct' && !this.leftDown && !this.relative) {
+      } else if (this.direct && !this.leftDown) {
         this.left(true);
       }
     }
@@ -103,7 +110,7 @@ export class Touch {
       const dx = x - this.last.x, dy = y - this.last.y;
       if (this.panning && !this.held) {
         this.pan(dx, dy);
-      } else if (this.relative || this.mode === 'trackpad') {
+      } else if (!this.direct) {
         this.nudge(dx, dy, t - this.last.t);
       } else {
         this.moveTo(x, y);
@@ -127,7 +134,7 @@ export class Touch {
     }
     if (two.kind) this.moved = true;
     if (two.kind === 'pinch') {
-      layout.zoom = clamp((two.zoom * spread) / Math.max(1, two.spread), 1, MAX_ZOOM);
+      layout.zoom = clamp((two.zoom * spread) / Math.max(1, two.spread), 1, layout.maxZoom);
       // What was between the fingers stays there.
       const f = layout.fitted(), k = layout.zoom / two.zoom;
       const mx = two.x - (f.x + f.w / 2), my = two.y - (f.y + f.h / 2);
@@ -135,7 +142,7 @@ export class Touch {
       layout.y = (two.py - my) * k + my + (cy - two.y);
       layout.clamp();
       this.sink.layout();
-    } else if (two.kind === 'scroll') {
+    } else if (two.kind === 'scroll' && !this.watching) {
       let dx = cx - this.last.x, dy = cy - this.last.y;
       if (Math.abs(dy) > Math.abs(dx) * 2.5) dx = 0;
       if (Math.abs(dx) > Math.abs(dy) * 2.5) dy = 0;
@@ -160,7 +167,7 @@ export class Touch {
       this.two = null;
       this.from = { ...f };
       this.last = { ...f, t };
-      this.panning = this.mode === 'direct' && !this.relative && this.layout.movable();
+      this.panning = this.direct && this.layout.movable();
       return;
     }
     if (this.fingers.size) return;
@@ -172,7 +179,7 @@ export class Touch {
       // (The second tap of a double click may have been it.)
       if (!this.moved) this.lastTap = -1e9;
     } else if (!this.moved && !cancelled) {
-      if (this.mode === 'direct' && !this.relative) this.moveTo(x, y);
+      if (this.direct) this.moveTo(x, y);
       if (this.held) {
         this.click(RIGHT);
       } else if (!this.long) {
@@ -210,9 +217,8 @@ export class Touch {
     const { layout } = this;
     if (!layout.movable()) return;
     const s = layout.shown(), px = s.x + this.x * s.w, py = s.y + this.y * s.h;
-    const mx = layout.view.w * 0.15, my = (layout.view.h - layout.covered) * 0.15;
-    const ox = px < mx ? mx - px : px > layout.view.w - mx ? layout.view.w - mx - px : 0;
-    const bottom = layout.view.h - layout.covered - my;
+    const { w, h } = layout.open, mx = w * 0.15, my = h * 0.15, bottom = h - my;
+    const ox = px < mx ? mx - px : px > w - mx ? w - mx - px : 0;
     const oy = py < my ? my - py : py > bottom ? bottom - py : 0;
     if (ox || oy) this.pan(ox, oy);
   }
@@ -225,16 +231,19 @@ export class Touch {
   }
 
   moveTo(x, y) {
+    if (this.watching) return;
     [this.x, this.y] = this.layout.toRemote(x, y);
     this.sink.move(this.x, this.y);
   }
 
   left(down) {
+    if (this.watching) return;
     this.leftDown = down;
     this.sink.button(LEFT, down, this.x, this.y);
   }
 
   click(b) {
+    if (this.watching) return;
     this.sink.button(b, true, this.x, this.y);
     this.sink.button(b, false, this.x, this.y);
   }
