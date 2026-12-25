@@ -558,7 +558,7 @@ fn quality_items(st: &State) -> Vec<Entry> {
         .iter()
         .map(|q| {
             let label = if *q == Quality::Custom {
-                let place = if matches!(st.viewer, Viewer::Web { .. }) { "连接页" } else { "主窗口「设备」页" };
+                let place = if matches!(st.viewer, Viewer::Web { .. }) { "设置页" } else { "主窗口「设备」页" };
                 format!("自定义（{} Mbit/s，在{place}修改）", s.custom_mbps)
             } else {
                 s.quality_label(*q, native)

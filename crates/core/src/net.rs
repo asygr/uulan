@@ -700,7 +700,11 @@ impl InputSender {
 
     /// `scancode`: PC Set-1, extended keys as 0xE0xx.
     pub fn key(&self, scancode: u16, down: bool) {
-        let sc = self.remap(scancode);
+        self.host_key(self.remap(scancode), down);
+    }
+
+    /// The same of a key called what the host calls it: past the key mapping, as `combo`.
+    pub fn host_key(&self, sc: u16, down: bool) {
         let repeat = {
             let mut p = self.pressed.lock().unwrap();
             let now = now_us();
