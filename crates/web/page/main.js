@@ -31,6 +31,8 @@ const layout = new Layout();
 /** The session: null, or {device, password, keep, up, os, …}. */
 let session = null;
 let options = null, can = null, decoder = '';
+/** Why this browser can't show a picture at all, if so. */
+let blind = null;
 let ui = null;
 let settings = store.get('settings');
 let cursors = new Map(), cursorId = null;
@@ -612,6 +614,7 @@ async function awake() {
 
 function connect(device, password, keep) {
   if (!can) return;
+  if (blind) return home.trouble(blind);
   home.trouble();
   startSound().catch((e) => console.log('no sound:', e));
   session = { device, password, keep, up: false };
@@ -712,7 +715,10 @@ const events = {
     const by = (codec) => ({ gpu: '显卡解码', cpu: '处理器解码' })[e.decode[codec]] ?? '不支持';
     about = [['H.264', by('h264')], ['HEVC', by('hevc')], ['局部更新', can.regions ? '可用' : '不可用', can.regions ? null : e.why]];
     console.log(`pictures: ${e.way}, ${e.why}`);
-    if (!e.decode.h264) home.trouble('这个浏览器不能解码视频（没有 WebCodecs）。请用新版的 Chrome、Edge、Safari 16.4 以上或 Firefox 130 以上打开。');
+    if (!e.decode.h264) {
+      blind = '这个浏览器不能解码视频（没有 WebCodecs）。请用新版的 Chrome、Edge、Safari 16.4 以上或 Firefox 130 以上打开。';
+      home.trouble(blind);
+    }
     const p = store.get('privacy');
     if (p) send({ op: 'privacy_image', data: Uint8Array.from(atob(p), (c) => c.charCodeAt(0)) });
   },
