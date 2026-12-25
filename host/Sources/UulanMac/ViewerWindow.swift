@@ -219,6 +219,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private(set) var isFullscreen = false
     private(set) var gameMode = false
     private var pendingMinimize = false
+    /// What the next session opens in: leaving fullscreen only to minimize doesn't change it.
+    private(set) var prefersFullscreen: Bool
     private var mouseLocked = false
     private var cursorHidden = false
     private var ignoreNextWarpDelta = false
@@ -240,7 +242,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     var onClosed: ((String?) -> Void)?
     var onCommand: ((UInt32) -> Void)?
     var onEdgePos: ((CGFloat) -> Void)?
-    var onWindowState: ((Bool, Bool) -> Void)?
+    /// Fullscreen now, fullscreen for the next session, game mode.
+    var onWindowState: ((Bool, Bool, Bool) -> Void)?
     var onReconnected: ((ViewerInfo) -> Void)?
     var onReconnectFailed: ((String, Bool, ViewerInfo?) -> Void)?
     var onChromaChanged: ((Bool) -> Void)?
@@ -294,6 +297,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         // Cmd+C should mean Ctrl+C on Windows; a Mac host takes Command as it is.
         self.swapCmdCtrl = swapPref && info.hostOS == P.osWindows
         self.startFullscreen = fullscreen
+        self.prefersFullscreen = fullscreen
         self.showToolbar = showToolbar
         self.edgePos = max(0.0, min(1.0, edgePos))
         self.targetDisplayID = placement?.displayID
@@ -598,7 +602,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         updateChromeVisibility()
         updateStatsDisplay()
         if changed {
-            onWindowState?(isFullscreen, gameMode)
+            onWindowState?(isFullscreen, prefersFullscreen, gameMode)
         }
     }
 
@@ -1327,15 +1331,17 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         isFullscreen = true
+        prefersFullscreen = true
         updateChromeVisibility()
         updateStatsDisplay()
         scheduleViewport(delay: 0.05)
         if gameMode && window.isKeyWindow && !menuOpen { lockMouse() }
-        onWindowState?(true, gameMode)
+        onWindowState?(true, prefersFullscreen, gameMode)
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
         isFullscreen = false
+        if !pendingMinimize { prefersFullscreen = false }
         window.toolbar?.isVisible = true
         let sw = max(view.streamSize.width, 16), sh = max(view.streamSize.height, 9)
         window.contentAspectRatio = NSSize(width: sw, height: sh)
@@ -1344,7 +1350,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         updateStatsDisplay()
         scheduleViewport(delay: 0.05)
         if gameMode && window.isKeyWindow && !menuOpen { lockMouse() }
-        onWindowState?(false, gameMode)
+        onWindowState?(false, prefersFullscreen, gameMode)
         if pendingMinimize {
             pendingMinimize = false
             window.miniaturize(nil)

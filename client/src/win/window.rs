@@ -748,6 +748,9 @@ impl Ui {
         self.watch.borrow_mut().reset();
         self.local_shelf.clear();
         self.video.set((info.width, info.height));
+        if gen > 1 {
+            self.ctl.notify_display_picked(info.display_id);
+        }
         {
             let mut r = self.req.borrow_mut();
             r.display_id = info.display_id;
@@ -1013,8 +1016,7 @@ impl Ui {
                     if let Some(c) = self.conn.borrow_mut().as_mut() {
                         c.info.chroma_444 = chroma_444;
                     }
-                    self.req.borrow_mut().settings.chroma_444 = chroma_444;
-                    self.good.borrow_mut().settings.chroma_444 = chroma_444;
+                    // (The setting stays as the user has it: this is what this host can do.)
                     self.tick_stats();
                     if !chroma_444 {
                         self.set_notice("对端已回退到 4:2:0（不支持 4:4:4）");
@@ -1631,6 +1633,12 @@ impl Ui {
     }
 
     fn toggle_fullscreen(&self) {
+        self.switch_fullscreen();
+        self.req.borrow_mut().settings.fullscreen = self.fullscreen();
+        self.report_settings();
+    }
+
+    fn switch_fullscreen(&self) {
         unsafe {
             let hwnd = self.hwnd;
             match self.saved.take() {
@@ -1672,8 +1680,6 @@ impl Ui {
                 }
             }
         }
-        self.req.borrow_mut().settings.fullscreen = self.fullscreen();
-        self.report_settings();
         unsafe {
             // Shown again by update_bar, on top.
             let _ = ShowWindow(self.edge, SW_HIDE);
@@ -1686,7 +1692,8 @@ impl Ui {
 
     fn minimize(&self) {
         if self.fullscreen() {
-            self.toggle_fullscreen();
+            // Only to get out of the way: the next session still opens in fullscreen.
+            self.switch_fullscreen();
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_MINIMIZE);

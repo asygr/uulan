@@ -275,13 +275,10 @@ private final class ViewerSlot {
     }
 
     /// The last event for this handle; ctx may be freed once it returns.
-    func finish(_ error: String?, swap: Bool?, stats: Bool?, edgePos: CGFloat? = nil, fullscreen: Bool? = nil, windowPlace: [String: Any]? = nil) {
+    func finish(_ error: String?, fullscreen: Bool? = nil, windowPlace: [String: Any]? = nil) {
         guard !finished else { return }
         finished = true
         var o: [String: Any] = ["event": "closed", "error": error ?? NSNull()]
-        if let swap { o["swap_ctrl_cmd"] = swap }
-        if let stats { o["show_stats"] = stats }
-        if let edgePos { o["edge_pos"] = Double(edgePos) }
         if let fullscreen { o["fullscreen"] = fullscreen }
         if let windowPlace { o["window_place"] = windowPlace }
         emit(cb, ctx, o)
@@ -368,7 +365,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
     guard let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
           let p = parseViewerParams(obj)
     else {
-        slot.finish("参数错误", swap: nil, stats: nil)
+        slot.finish("参数错误")
         return id
     }
     func bool(_ k: String, _ d: Bool) -> Bool { (obj[k] as? NSNumber)?.boolValue ?? d }
@@ -388,7 +385,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             log("viewer: connect \(p.host):\(p.port) failed: \(error)")
             onMain {
                 viewerSlots[id] = nil
-                slot.finish("\(error)", swap: nil, stats: nil)
+                slot.finish("\(error)")
             }
             return
         }
@@ -396,7 +393,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             if slot.cancelled {
                 session.close()
                 viewerSlots[id] = nil
-                slot.finish(nil, swap: nil, stats: nil)
+                slot.finish(nil)
                 return
             }
             let i = session.info
@@ -412,8 +409,8 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             c.onEdgePos = { pos in
                 slot.emitEvent(["event": "edge_pos", "pos": Double(pos)])
             }
-            c.onWindowState = { fs, game in
-                slot.emitEvent(["event": "window_state", "fullscreen": fs, "game": game])
+            c.onWindowState = { fs, next, game in
+                slot.emitEvent(["event": "window_state", "fullscreen": fs, "next_fullscreen": next, "game": game])
             }
             c.onReconnected = { newInfo in
                 slot.emitEvent(infoEventPayload("reconnected", newInfo))
@@ -454,10 +451,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             c.onClosed = { [weak c] reason in
                 viewerSlots[id] = nil
-                // The swap only applies to Windows hosts: don't let a Mac session overwrite it.
-                let windowsHost = (c?.session.info.hostOS ?? i.hostOS) == P.osWindows
-                slot.finish(reason, swap: windowsHost ? c?.swapCmdCtrl : nil, stats: c?.showStats,
-                            edgePos: c?.edgePos, fullscreen: c?.isFullscreen, windowPlace: c?.closedWindowPlace)
+                slot.finish(reason, fullscreen: c?.prefersFullscreen, windowPlace: c?.closedWindowPlace)
                 slot.controller = nil
             }
             slot.emitEvent(infoEventPayload("connected", i))

@@ -326,6 +326,9 @@ pub struct SessionCtl {
     /// Called when a session writes settings mid-session (`before`, `after`) so the launcher keeps
     /// its in-memory config and that session's diff baseline in sync.
     pub settings_saved: Option<Arc<dyn Fn(&Settings, &Settings) + Send + Sync>>,
+    /// Called when another of the host's displays was picked and is shown (its id): the next
+    /// session with this host starts on it.
+    pub display_picked: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
 impl SessionCtl {
@@ -338,6 +341,12 @@ impl SessionCtl {
     pub fn notify_settings_saved(&self, before: &Settings, after: &Settings) {
         if let Some(f) = &self.settings_saved {
             f(before, after);
+        }
+    }
+
+    pub fn notify_display_picked(&self, id: u32) {
+        if let Some(f) = &self.display_picked {
+            f(id);
         }
     }
 }

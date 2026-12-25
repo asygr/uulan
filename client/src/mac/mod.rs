@@ -655,6 +655,7 @@ impl MacSession {
             ctl.connected.store(true, Relaxed);
             ctl.notify();
         } else {
+            ctl.notify_display_picked(display_id);
             ctl.notify();
             if was_reconnecting {
                 if std::mem::replace(&mut self.again, false) {
@@ -1141,10 +1142,13 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 if let Some(fs) = v["fullscreen"].as_bool() {
                     if sess.fullscreen != fs {
                         sess.fullscreen = fs;
-                        sess.req.settings.fullscreen = fs;
-                        save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
                         changed = true;
                     }
+                }
+                // (Not the same when it left fullscreen only to be minimized.)
+                if let Some(fs) = v["next_fullscreen"].as_bool() {
+                    sess.req.settings.fullscreen = fs;
+                    save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
                 }
                 if let Some(g) = v["game"].as_bool() {
                     if sess.game != g {
@@ -1158,19 +1162,8 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
             }
             Ok(v) if v["event"] == "closed" => {
                 end.error = v["error"].as_str().map(str::to_string);
-                if let Some(pos) = v["edge_pos"].as_f64() {
-                    sess.req.settings.edge_pos = (pos as f32).clamp(0.0, 1.0);
-                }
                 if let Some(b) = v["fullscreen"].as_bool() {
                     sess.req.settings.fullscreen = b;
-                }
-                if let Some(b) = v["show_stats"].as_bool() {
-                    sess.req.settings.show_stats = b;
-                }
-                if let Some(b) = v["swap_ctrl_cmd"].as_bool() {
-                    if sess.stream.as_ref().is_some_and(|s| s.host_os != proto::OS_MAC) {
-                        sess.req.settings.swap_ctrl_cmd = b;
-                    }
                 }
                 if let Some(wp) = v.get("window_place").filter(|x| x.is_object()) {
                     if let (Some(monitor), Some(monitor_rect), Some(work), Some(rect)) = (
