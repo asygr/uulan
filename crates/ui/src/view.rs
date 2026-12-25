@@ -18,6 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, SavedHost, FPS_CHOICES};
 use uulan_core::discovery::Found;
+use uulan_core::keymap::{KeyMap, ModKey};
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
 type Choices = Vec<SharedString>;
@@ -875,9 +876,9 @@ impl MainView {
                 Some(st)
             } else if r.connected() {
                 Some(if cfg!(target_os = "macos") {
-                    "远程窗口已打开。⌃⌥⇧Q 断开，⌃⌥⇧O 打开菜单。".to_string()
+                    "远程窗口已打开。⌃⌥⇧Q 断开，⌃⌥⇧O 打开控制中心。".to_string()
                 } else {
-                    "远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开菜单。".to_string()
+                    "远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开控制中心。".to_string()
                 })
             } else {
                 None
@@ -1048,7 +1049,7 @@ impl MainView {
                     (Some(e), _) => e.clone(),
                     (None, Some(n)) => n.clone(),
                     (None, None) => {
-                        "开启隐私屏时在对方电脑屏幕上显示的画面；不设置就是黑屏。会话中也可以在菜单「隐私屏图片」里随时更换。".into()
+                        "开启隐私屏时在对方电脑屏幕上显示的画面；不设置就是黑屏。会话中也可以在「安全 › 隐私屏图片」里随时更换。".into()
                     }
                 }
                 .into(),
@@ -1526,20 +1527,16 @@ impl MainView {
         } else {
             "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
         };
-        let (swap_title, swap_tip) = if cfg!(target_os = "macos") {
-            ("⌘ 与 Control 互换", "控制 Windows 时，⌘C/V/Z 等快捷键自动变成对方的 Ctrl+C/V/Z")
-        } else {
-            ("Ctrl 与 Command 互换", "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control")
-        };
+        let key_map = self.key_map_rows(st.keys(), &theme, cx);
         let fullscreen_tip = if cfg!(target_os = "macos") {
             "连接后直接无边框全屏（⌃⌥⇧F 切换）"
         } else {
             "连接后直接无边框全屏（Ctrl+Alt+Shift+F 切换）"
         };
         let toolbar_tip = if cfg!(target_os = "macos") {
-            "全屏时屏幕顶部的小按钮，点一下打开菜单（⌃⌥⇧T）"
+            "屏幕边上的小按钮，点一下打开控制中心；不用时只露出一小片边，可以拖到任意一边（⌃⌥⇧T）"
         } else {
-            "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）"
+            "屏幕边上的小按钮，点一下打开控制中心；不用时只露出一小片边，可以拖到任意一边（Ctrl+Alt+Shift+T）"
         };
         let privacy_img = self.privacy_image_row(false, &theme, cx);
         let save_dir = self.save_dir_row(&theme, cx);
@@ -1566,7 +1563,7 @@ impl MainView {
             .gap_5()
             .child(page_header(
                 "设置",
-                if in_session { "保存在本机，从下次连接起生效：正在进行的会话在它的菜单里改" } else { "保存在本机，下次启动沿用" },
+                if in_session { "保存在本机，从下次连接起生效：正在进行的会话在它的控制中心里改" } else { "保存在本机，下次启动沿用" },
                 None,
                 &theme,
             ))
@@ -1580,7 +1577,7 @@ impl MainView {
                 ))),
             )
             .child(
-                v_flex().gap_2().child(section_with_hint("远程会话", "下次连接生效，会话中可在工具条里改", &theme)).child(
+                v_flex().gap_2().child(section_with_hint("远程会话", "下次连接生效；会话中在标题栏或控制中心里改，改完一样会保存", &theme)).child(
                     group(&theme)
                         .child(toggle("audio", "声音", "播放对方电脑的声音（48 kHz 立体声）", st.audio, |c, v| c.settings.audio = v, true, cx))
                         .child(toggle("clipboard", "剪贴板同步", "两边复制的文本与文件自动同步", st.clipboard, |c, v| c.settings.clipboard = v, false, cx))
@@ -1602,7 +1599,6 @@ impl MainView {
                             false,
                             &theme,
                         ))
-                        .child(toggle("swap", swap_title, swap_tip, st.swap_ctrl_cmd, |c, v| c.settings.swap_ctrl_cmd = v, false, cx))
                         .child(toggle("fullscreen", "全屏启动", fullscreen_tip, st.fullscreen, |c, v| c.settings.fullscreen = v, false, cx))
                         .when(cfg!(windows), |g| {
                             g.child(toggle(
@@ -1634,7 +1630,7 @@ impl MainView {
                         .child(toggle(
                             "stats",
                             "显示统计",
-                            "在标题栏和工具条显示帧率、延迟、码率",
+                            "帧率、码率、网络延迟等：窗口模式在标题栏，全屏时在右下角的半透明浮层",
                             st.show_stats,
                             |c, v| c.settings.show_stats = v,
                             false,
@@ -1644,6 +1640,7 @@ impl MainView {
                         .child(privacy_img),
                 ),
             )
+            .child(key_map)
             .child(
                 v_flex()
                     .gap_2()
@@ -1677,13 +1674,66 @@ impl MainView {
             .into_any_element()
     }
 
+    /// 按键映射: what each modifier key here is on a computer of the other kind, one to one.
+    fn key_map_rows(&self, keys: KeyMap, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (here, there, hint) = if cfg!(target_os = "macos") {
+            (OS_MAC, OS_WINDOWS, "控制 Windows 时，这台 Mac 的修饰键对应对方的哪个键")
+        } else {
+            (OS_WINDOWS, OS_MAC, "控制 Mac 时，这台电脑的修饰键对应对方的哪个键")
+        };
+        let mut rows = group(theme);
+        for (i, key) in ModKey::ALL.into_iter().enumerate() {
+            let choice = segmented(
+                ["key-ctrl", "key-alt", "key-win"][i],
+                ModKey::ALL.iter().map(|k| k.name(there).to_string()).collect(),
+                ModKey::ALL.iter().position(|k| *k == keys.get(key)),
+                false,
+                theme,
+                cx.listener(move |this, ix: &usize, _, cx| {
+                    let Some(to) = ModKey::ALL.get(*ix).copied() else { return };
+                    this.set_key_map(cx, |keys| keys.set(key, to));
+                }),
+            );
+            let tip = match (key, keys == KeyMap::default()) {
+                (ModKey::Ctrl, true) if cfg!(windows) => Some("Ctrl+C/V/Z 就是对方的 ⌘C/V/Z".into()),
+                (ModKey::Win, true) if cfg!(target_os = "macos") => Some("⌘C/V/Z 就是对方的 Ctrl+C/V/Z".into()),
+                _ => None,
+            };
+            rows = rows.child(setting_row(format!("{} 键", key.name(here)), tip, choice, i == 0, theme));
+        }
+        let reset = Button::new("reset-keys")
+            .label("还原默认按键")
+            .small()
+            .disabled(keys == KeyMap::default())
+            .on_click(cx.listener(|this, _, _, cx| this.set_key_map(cx, |keys| *keys = KeyMap::default())));
+        rows = rows.child(setting_row(
+            "一一对应",
+            Some("改了一个键，原来占用它的键会自动换过来，不会有两个键变成同一个".into()),
+            reset,
+            false,
+            theme,
+        ));
+        v_flex().gap_2().child(section_with_hint("按键映射", hint, theme)).child(rows)
+    }
+
+    fn set_key_map(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut KeyMap)) {
+        self.state.update(cx, |s, cx| {
+            let mut keys = s.cfg.settings.keys();
+            change(&mut keys);
+            s.cfg.settings.set_keys(keys);
+            s.save();
+            cx.notify();
+        });
+    }
+
     fn about_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let dir = uulan_core::config::data_dir().map(|d| d.display().to_string()).unwrap_or_default();
         let keys = [
             ('F', "全屏 / 退出全屏"),
             ('G', "游戏模式（锁定鼠标，发送相对位移）"),
-            ('O', "打开菜单"),
+            ('O', "打开控制中心"),
+            ('D', "切换下一个屏幕"),
             ('T', "显示 / 隐藏全屏悬浮按钮"),
             ('S', "显示统计"),
             ('M', "最小化"),

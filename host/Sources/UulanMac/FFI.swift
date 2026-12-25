@@ -275,13 +275,10 @@ private final class ViewerSlot {
     }
 
     /// The last event for this handle; ctx may be freed once it returns.
-    func finish(_ error: String?, swap: Bool?, stats: Bool?, edgePos: CGFloat? = nil, fullscreen: Bool? = nil, windowPlace: [String: Any]? = nil) {
+    func finish(_ error: String?, fullscreen: Bool? = nil, windowPlace: [String: Any]? = nil) {
         guard !finished else { return }
         finished = true
         var o: [String: Any] = ["event": "closed", "error": error ?? NSNull()]
-        if let swap { o["swap_ctrl_cmd"] = swap }
-        if let stats { o["show_stats"] = stats }
-        if let edgePos { o["edge_pos"] = Double(edgePos) }
         if let fullscreen { o["fullscreen"] = fullscreen }
         if let windowPlace { o["window_place"] = windowPlace }
         emit(cb, ctx, o)
@@ -352,8 +349,8 @@ private func resolveViewer(_ id: UInt64) -> ViewerController? {
 }
 
 /// Connects (in the background) and opens a viewer window. Params JSON: host, port, password,
-/// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, swap_ctrl_cmd,
-/// show_stats, fullscreen, show_toolbar, edge_pos. Events: connected, reconnected,
+/// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, keys,
+/// show_stats, fullscreen, show_toolbar, edge_side, edge_pos. Events: connected, reconnected,
 /// reconnect_failed, cmd, edge_pos, window_state, privacy, files, file_cancel, paste_files,
 /// host_copied, then exactly one closed. Any thread.
 @_cdecl("ls_viewer_open")
@@ -368,14 +365,15 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
     guard let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
           let p = parseViewerParams(obj)
     else {
-        slot.finish("参数错误", swap: nil, stats: nil)
+        slot.finish("参数错误")
         return id
     }
     func bool(_ k: String, _ d: Bool) -> Bool { (obj[k] as? NSNumber)?.boolValue ?? d }
-    let swap = bool("swap_ctrl_cmd", true)
+    let keys = (obj["keys"] as? [NSNumber]).flatMap { UulanKeyMap($0.map(\.intValue)) } ?? .direct
     let stats = bool("show_stats", false)
     let fullscreen = bool("fullscreen", false)
     let showToolbar = bool("show_toolbar", true)
+    let edge = (obj["edge_side"] as? String).flatMap(ViewerEdge.init(rawValue:)) ?? .top
     let edgePos = CGFloat((obj["edge_pos"] as? NSNumber)?.doubleValue ?? 0.5)
     let placeObj = obj["window_place"] as? [String: Any]
 
@@ -388,7 +386,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             log("viewer: connect \(p.host):\(p.port) failed: \(error)")
             onMain {
                 viewerSlots[id] = nil
-                slot.finish("\(error)", swap: nil, stats: nil)
+                slot.finish("\(error)")
             }
             return
         }
@@ -396,12 +394,12 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             if slot.cancelled {
                 session.close()
                 viewerSlots[id] = nil
-                slot.finish(nil, swap: nil, stats: nil)
+                slot.finish(nil)
                 return
             }
             let i = session.info
-            let c = ViewerController(session: session, swapPref: swap, showStats: stats, fullscreen: fullscreen,
-                                     showToolbar: showToolbar, edgePos: edgePos,
+            let c = ViewerController(session: session, keys: keys, showStats: stats, fullscreen: fullscreen,
+                                     showToolbar: showToolbar, edge: edge, edgePos: edgePos,
                                      placement: MacDisplayPlacement.parsePlacement(placeObj))
             // Register controller BEFORE emitting "connected" so immediate ls_viewer_set_ui finds it.
             slot.controller = c
@@ -409,11 +407,11 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             c.onCommand = { cmdId in
                 slot.emitEvent(["event": "cmd", "id": Int(cmdId)])
             }
-            c.onEdgePos = { pos in
-                slot.emitEvent(["event": "edge_pos", "pos": Double(pos)])
+            c.onEdgePos = { edge, pos in
+                slot.emitEvent(["event": "edge_pos", "side": edge.rawValue, "pos": Double(pos)])
             }
-            c.onWindowState = { fs, game in
-                slot.emitEvent(["event": "window_state", "fullscreen": fs, "game": game])
+            c.onWindowState = { fs, next, game in
+                slot.emitEvent(["event": "window_state", "fullscreen": fs, "next_fullscreen": next, "game": game])
             }
             c.onReconnected = { newInfo in
                 slot.emitEvent(infoEventPayload("reconnected", newInfo))
@@ -454,10 +452,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             c.onClosed = { [weak c] reason in
                 viewerSlots[id] = nil
-                // The swap only applies to Windows hosts: don't let a Mac session overwrite it.
-                let windowsHost = (c?.session.info.hostOS ?? i.hostOS) == P.osWindows
-                slot.finish(reason, swap: windowsHost ? c?.swapCmdCtrl : nil, stats: c?.showStats,
-                            edgePos: c?.edgePos, fullscreen: c?.isFullscreen, windowPlace: c?.closedWindowPlace)
+                slot.finish(reason, fullscreen: c?.prefersFullscreen, windowPlace: c?.closedWindowPlace)
                 slot.controller = nil
             }
             slot.emitEvent(infoEventPayload("connected", i))
@@ -527,7 +522,7 @@ public func ls_viewer_withdraw_files(_ id: UInt64) {
     }
 }
 
-/// Sends a JSON array of Set-1 scancodes (press in order, release in reverse), bypassing swapCmdCtrl.
+/// Sends a JSON array of Set-1 scancodes (press in order, release in reverse), bypassing the key map.
 @_cdecl("ls_viewer_send_combo")
 public func ls_viewer_send_combo(_ id: UInt64, _ scancodes_json: UnsafePointer<CChar>) {
     let text = String(cString: scancodes_json)
@@ -576,9 +571,6 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "stats_on": v.showStats = true
         case "stats_off": v.showStats = false
         case "stats": v.showStats.toggle()
-        case "swap_on": v.swapCmdCtrl = true
-        case "swap_off": v.swapCmdCtrl = false
-        case "swap": v.swapCmdCtrl.toggle()
         case "toolbar_on": v.showToolbar = true
         case "toolbar_off": v.showToolbar = false
         case "toolbar": v.showToolbar.toggle()
@@ -596,14 +588,4 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         default: log("viewer: unknown command \(c)")
         }
     }
-}
-
-/// {"swap_ctrl_cmd":bool,"show_stats":bool} of the frontmost viewer, or "null" when none.
-@_cdecl("ls_viewer_state")
-public func ls_viewer_state() -> UnsafeMutablePointer<CChar>? {
-    let read = { () -> String in
-        guard let v = resolveViewer(0) else { return "null" }
-        return "{\"swap_ctrl_cmd\":\(v.swapCmdCtrl),\"show_stats\":\(v.showStats)}"
-    }
-    return cString(Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read))
 }

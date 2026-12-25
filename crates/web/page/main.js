@@ -421,7 +421,7 @@ function quick() {
 function drawBar() {
   const tools = ui.toolbar.map((t) => {
     const b = el('button', { class: t.active ? 'on' : '', 'aria-pressed': t.active }, t.label);
-    const list = { quality: 'quality', keys: 'keys', files: 'files', more: 'full' }[t.tool];
+    const list = { quality: 'quality', security: 'security', devices: 'devices', tools: 'tools', center: 'full' }[t.tool];
     b.onclick = () => (list ? menu.open({ list: ui.menus[list], anchor: b, pick: entry, onclose: () => stage.focus({ preventScroll: true }) }) : pick(t.id));
     return b;
   });

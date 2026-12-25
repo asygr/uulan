@@ -19,6 +19,7 @@ actions!(
         SessionGame,
         SessionSwap,
         SessionStats,
+        SessionNextDisplay,
         SessionToolbar,
         SessionMenu,
         SessionRefresh,
@@ -35,13 +36,14 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-0", OpenMain, None),
-        // Same 7 keys as inside the session window (handled there by the viewer itself;
+        // The same keys as inside the session window (handled there by the viewer itself;
         // GPUI only fires these when a GPUI window is focused or clicked from the app menu).
         KeyBinding::new("ctrl-alt-shift-f", SessionFullscreen, None),
         KeyBinding::new("ctrl-alt-shift-g", SessionGame, None),
         KeyBinding::new("ctrl-alt-shift-o", SessionMenu, None),
         KeyBinding::new("ctrl-alt-shift-t", SessionToolbar, None),
         KeyBinding::new("ctrl-alt-shift-s", SessionStats, None),
+        KeyBinding::new("ctrl-alt-shift-d", SessionNextDisplay, None),
         KeyBinding::new("ctrl-alt-shift-m", SessionMinimize, None),
         KeyBinding::new("ctrl-alt-shift-q", SessionDisconnect, None),
     ]);
@@ -72,6 +74,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     cx.on_action(|_: &SessionGame, cx| session(cx, "game"));
     cx.on_action(|_: &SessionSwap, cx| session(cx, "swap"));
     cx.on_action(|_: &SessionStats, cx| session(cx, "stats"));
+    cx.on_action(|_: &SessionNextDisplay, cx| session(cx, "next_display"));
     cx.on_action(|_: &SessionToolbar, cx| session(cx, "toolbar"));
     cx.on_action(|_: &SessionMenu, cx| session(cx, "menu_full"));
     cx.on_action(|_: &SessionRefresh, cx| session(cx, "refresh"));
@@ -90,7 +93,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     cx.observe(state, move |state, cx| {
         let s = state.read(cx);
         let in_session = !s.running.is_empty();
-        // ⌘ / ⌃ swap is for a session to a Windows host (which one is in front is the viewer's call).
+        // The ⌘ / ⌃ swap is for a session to a Windows host (which one is in front is the viewer's call).
         let swap_enabled = s.running.iter().any(|r| *r.ctl.host_os.lock().unwrap() != Some(uulan_core::proto::OS_MAC));
         let regular = in_session || main_window_open(cx);
         if last != Some((regular, in_session, swap_enabled)) {
@@ -140,7 +143,8 @@ fn set_menus(in_session: bool, swap_enabled: bool, cx: &mut App) {
             MenuItem::action("显示统计", SessionStats).disabled(off),
             MenuItem::action("全屏时显示悬浮按钮", SessionToolbar).disabled(off),
             MenuItem::separator(),
-            MenuItem::action("打开会话菜单", SessionMenu).disabled(off),
+            MenuItem::action("打开控制中心", SessionMenu).disabled(off),
+            MenuItem::action("切换下一个屏幕", SessionNextDisplay).disabled(off),
             MenuItem::action("刷新画面", SessionRefresh).disabled(off),
             MenuItem::separator(),
             MenuItem::action("最小化", SessionMinimize).disabled(off),

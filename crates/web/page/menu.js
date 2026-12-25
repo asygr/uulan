@@ -29,6 +29,7 @@ export function close() {
 function entries(list, pick, open) {
   return list.flatMap((e, i) => {
     if (e.separator) return [el('hr')];
+    if (e.header) return [el('div', { class: 'heading' }, e.label)];
     if (e.items) {
       const key = e.label;
       const sub = el('div', { class: 'sub', hidden: !open.has(key) }, ...entries(e.items, pick, open));

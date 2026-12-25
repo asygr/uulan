@@ -273,7 +273,7 @@ fn params(password: &str) -> Params {
         clipboard: true,
         display_id: 0,
         password: password.into(),
-        swap_ctrl_cmd: false,
+        keys: uulan_core::keymap::KeyMap::DIRECT,
         viewport: None,
         screen: None,
         regions: false,

@@ -63,6 +63,8 @@ pub(crate) enum CombinedEvent {
 struct Totals {
     frames: u64,
     bytes: u64,
+    /// Percent of the packets lost, over the last interval asked for.
+    loss: f64,
     win: Window,
 }
 
@@ -339,7 +341,7 @@ pub(crate) fn mobile_build_params_impl(
         "clipboard": p.clipboard,
         "display_id": p.display_id,
         "password": p.password,
-        "swap_ctrl_cmd": p.swap_ctrl_cmd,
+        "swap_ctrl_cmd": settings.swap_ctrl_cmd,
     })
     .to_string()
 }
@@ -387,7 +389,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         chroma_444: (hevc || regions) && flag("chroma_444"),
         display_id: int("display_id", 0) as u32,
         password: v["password"].as_str().unwrap_or_default().to_string(),
-        swap_ctrl_cmd: flag("swap_ctrl_cmd"),
+        keys: uulan_core::keymap::KeyMap::from_swap(flag("swap_ctrl_cmd")),
         viewport: (vw > 0 && vh > 0).then_some((vw, vh)),
         screen: {
             let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);
@@ -910,6 +912,7 @@ pub(crate) fn net_stats_impl(s: &NetSession) -> (u64, u64, u64) {
     let mut t = s.totals.lock().unwrap();
     t.frames += snap.frames;
     t.bytes += snap.bytes;
+    t.loss = snap.loss;
     let frames = t.frames;
     let bytes = t.bytes;
     let rtt_us = s.stats.rtt_us.load(Relaxed);
@@ -1111,6 +1114,16 @@ pub unsafe extern "C" fn uulan_net_stats(h: *const NetSession, frames: *mut u64,
     if !rtt_us.is_null() {
         *rtt_us = r;
     }
+}
+
+/// Percent of the packets that did not come the first time, between the last two
+/// `uulan_net_stats` calls.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_loss(h: *const NetSession) -> f64 {
+    if h.is_null() {
+        return 0.0;
+    }
+    (*h).totals.lock().unwrap().loss
 }
 
 #[no_mangle]

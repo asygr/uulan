@@ -31,6 +31,8 @@ pub enum Msg {
     Wake,
     /// A running session saved settings mid-session (`id`, `before`, `after`).
     SettingsSaved(u64, uulan_core::config::Settings, uulan_core::config::Settings),
+    /// A running session shows another display of its host (`id`, the display's id).
+    DisplayPicked(u64, u32),
     /// A session ended (its `Running::id`).
     SessionDone(u64, SessionEnd),
     HostStatus(Option<String>),
@@ -420,6 +422,17 @@ impl AppState {
                 if let Some(r) = self.running.iter_mut().find(|r| r.id == id) {
                     r.started.apply_changes(&before, &after);
                 }
+                // Right away, not when the session ends: an update, a crash or a shutdown in the
+                // middle of it took everything with it that was changed in its menu.
+                self.cfg.save();
+            }
+            Msg::DisplayPicked(id, display_id) => {
+                if let Some(r) = self.running.iter().find(|r| r.id == id) {
+                    if let Some(h) = self.cfg.hosts.iter_mut().find(|h| h.addr == r.addr && h.port == r.port) {
+                        h.display_id = display_id;
+                        self.cfg.save();
+                    }
+                }
             }
             Msg::SessionDone(id, end) => self.finish(id, end),
             Msg::HostStatus(p) => self.host_peer = p,
@@ -710,6 +723,7 @@ impl AppState {
         let tx = self.tx.clone();
         let wake = self.tx.clone();
         let saved_tx = self.tx.clone();
+        let display_tx = self.tx.clone();
         let id = self.next_session;
         self.next_session += 1;
         let ctl = SessionCtl {
@@ -718,6 +732,9 @@ impl AppState {
             })),
             settings_saved: Some(Arc::new(move |before, after| {
                 let _ = saved_tx.unbounded_send(Msg::SettingsSaved(id, before.clone(), after.clone()));
+            })),
+            display_picked: Some(Arc::new(move |display| {
+                let _ = display_tx.unbounded_send(Msg::DisplayPicked(id, display));
             })),
             ..Default::default()
         };

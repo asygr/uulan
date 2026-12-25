@@ -8,8 +8,9 @@ mod host;
 mod pool;
 
 use pool::swift;
-use uulan_core::config::{Config, Settings};
+use uulan_core::config::{Config, EdgeSide, Settings};
 use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
+use uulan_core::keymap::KeyMap;
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
 use uulan_core::proto;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
@@ -247,10 +248,15 @@ impl HostBackend for MacHost {
 static SESSION_TXS: Mutex<Vec<(u64, mpsc::Sender<Value>)>> = Mutex::new(Vec::new());
 
 fn dispatch_app_command(cmd: &str) {
+    let event = match cmd {
+        // ⌘ and ⌃ swapped or as they are; 外设 has the whole key map.
+        "swap" => Some(json!({ "event": "swap_keys" })),
+        _ => None,
+    };
     let mapped = match cmd {
         "fullscreen" => Some(Cmd::Fullscreen),
         "game" => Some(Cmd::Game),
-        "swap" => Some(Cmd::SwapCtrlCmd),
+        "next_display" => Some(Cmd::NextDisplay),
         "stats" => Some(Cmd::Stats),
         "toolbar" => Some(Cmd::Toolbar),
         "minimize" => Some(Cmd::Minimize),
@@ -261,7 +267,7 @@ fn dispatch_app_command(cmd: &str) {
     // The viewer window in front (the key one, else the main one, else frontmost); while none is
     // open yet, the newest session (still connecting).
     let id = unsafe { ls_viewer_active() };
-    if let Some(c) = mapped {
+    if let Some(event) = event.or(mapped.map(|c| json!({ "event": "cmd", "id": c.id() }))) {
         let txs = SESSION_TXS.lock().unwrap();
         let target = if id != 0 {
             txs.iter().find(|(v, _)| *v == id)
@@ -269,7 +275,7 @@ fn dispatch_app_command(cmd: &str) {
             txs.last()
         };
         if let Some((_, tx)) = target {
-            if tx.send(json!({ "event": "cmd", "id": c.id() })).is_ok() {
+            if tx.send(event).is_ok() {
                 return;
             }
         }
@@ -367,9 +373,11 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "clipboard": p.clipboard,
         "display_id": p.display_id,
         "cursor_in_video": p.cursor_in_video,
-        "swap_ctrl_cmd": req.settings.swap_ctrl_cmd,
+        // (Only taken for a host with the other keyboard.)
+        "keys": session_ui::key_indexes(&req.settings.keys()),
         "show_stats": req.settings.show_stats,
         "show_toolbar": req.settings.show_toolbar,
+        "edge_side": req.settings.edge_side.id(),
         "edge_pos": req.settings.edge_pos,
         "fullscreen": req.settings.fullscreen,
     });
@@ -407,7 +415,7 @@ enum FileJob {
 }
 
 /// Finder waits while files copied on the host are fetched for a paste (and gives up after a
-/// very long wait): bigger copies are not offered on the pasteboard; 文件 › 接收对方复制的文件 takes them.
+/// very long wait): bigger copies are not offered on the pasteboard; 工具 › 接收对方复制的文件 takes them.
 const MAC_PASTE_LIMIT: u64 = 1 << 30;
 
 /// The viewer window's command for privacy mode `mode` (PRIVACY_MODE_*), with the size of 超级屏.
@@ -655,6 +663,7 @@ impl MacSession {
             ctl.connected.store(true, Relaxed);
             ctl.notify();
         } else {
+            ctl.notify_display_picked(display_id);
             ctl.notify();
             if was_reconnecting {
                 if std::mem::replace(&mut self.again, false) {
@@ -710,11 +719,6 @@ impl MacSession {
                 Cmd::Resolution(_) => self.req.size_override = None,
                 Cmd::Quality(_) => self.req.bitrate_override = None,
                 Cmd::Stats => self.viewer_cmd(if self.req.settings.show_stats { "stats_on" } else { "stats_off" }),
-                Cmd::SwapCtrlCmd => {
-                    let effective = self.req.settings.swap_ctrl_cmd
-                        && self.stream.as_ref().is_some_and(|s| s.host_os != proto::OS_MAC);
-                    self.viewer_cmd(if effective { "swap_on" } else { "swap_off" });
-                }
                 Cmd::Clipboard => {
                     self.viewer_cmd(if self.req.settings.clipboard { "clipboard_on" } else { "clipboard_off" });
                 }
@@ -737,6 +741,13 @@ impl MacSession {
                         self.push_ui();
                         self.start_reconnect(false);
                     }
+                }
+            }
+            Cmd::NextDisplay => {
+                let next = self.stream.as_ref().and_then(|s| session_ui::next_display(&s.displays, self.req.display_id));
+                match next {
+                    Some(k) => self.on_cmd(Cmd::Display(k), ctl),
+                    None => self.toast("对方只有一个显示屏"),
                 }
             }
             Cmd::Fullscreen => self.viewer_cmd("fullscreen"),
@@ -930,7 +941,7 @@ impl MacSession {
                 unsafe { ls_viewer_withdraw_files(self.id) };
                 let size = files::size(t);
                 self.toast(&format!(
-                    "对方复制的{}（{size}）超过直接粘贴上限（1 GB），请用「文件 › 接收对方复制的文件」或「从对方下载…」",
+                    "对方复制的{}（{size}）超过直接粘贴上限（1 GB），请用「工具 › 接收对方复制的文件」或「从对方下载…」",
                     clip.label()
                 ));
             }
@@ -1081,6 +1092,13 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                     sess.on_cmd(cmd, &ctl);
                 }
             }
+            Ok(v) if v["event"] == "swap_keys" => {
+                let direct = sess.req.settings.keys() == KeyMap::DIRECT;
+                sess.req.settings.set_keys(if direct { KeyMap::default() } else { KeyMap::DIRECT });
+                save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
+                sess.push_ui();
+                sess.toast(if direct { "⌘ 与 Control 已互换" } else { "修饰键已按原样发送" });
+            }
             Ok(v) if v["event"] == "privacy" => {
                 sess.on_privacy(v["state"].as_u64().unwrap_or(0) as u8, v["note"].as_str().unwrap_or(""));
             }
@@ -1131,7 +1149,8 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 sess.cancel_files(Some(if v["dir"] == "recv" { Dir::Recv } else { Dir::Send }));
             }
             Ok(v) if v["event"] == "edge_pos" => {
-                if let Some(pos) = v["pos"].as_f64() {
+                if let (Some(pos), Some(side)) = (v["pos"].as_f64(), v["side"].as_str().and_then(EdgeSide::from_id)) {
+                    sess.req.settings.edge_side = side;
                     sess.req.settings.edge_pos = (pos as f32).clamp(0.0, 1.0);
                     save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
                 }
@@ -1141,10 +1160,13 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 if let Some(fs) = v["fullscreen"].as_bool() {
                     if sess.fullscreen != fs {
                         sess.fullscreen = fs;
-                        sess.req.settings.fullscreen = fs;
-                        save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
                         changed = true;
                     }
+                }
+                // (Not the same when it left fullscreen only to be minimized.)
+                if let Some(fs) = v["next_fullscreen"].as_bool() {
+                    sess.req.settings.fullscreen = fs;
+                    save_settings(&mut sess.saved_settings, &sess.req.settings, &ctl);
                 }
                 if let Some(g) = v["game"].as_bool() {
                     if sess.game != g {
@@ -1158,19 +1180,8 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
             }
             Ok(v) if v["event"] == "closed" => {
                 end.error = v["error"].as_str().map(str::to_string);
-                if let Some(pos) = v["edge_pos"].as_f64() {
-                    sess.req.settings.edge_pos = (pos as f32).clamp(0.0, 1.0);
-                }
                 if let Some(b) = v["fullscreen"].as_bool() {
                     sess.req.settings.fullscreen = b;
-                }
-                if let Some(b) = v["show_stats"].as_bool() {
-                    sess.req.settings.show_stats = b;
-                }
-                if let Some(b) = v["swap_ctrl_cmd"].as_bool() {
-                    if sess.stream.as_ref().is_some_and(|s| s.host_os != proto::OS_MAC) {
-                        sess.req.settings.swap_ctrl_cmd = b;
-                    }
                 }
                 if let Some(wp) = v.get("window_place").filter(|x| x.is_object()) {
                     if let (Some(monitor), Some(monitor_rect), Some(work), Some(rect)) = (

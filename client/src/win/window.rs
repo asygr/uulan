@@ -1,9 +1,12 @@
-//! Viewer window: input capture, local (Mac-shaped) cursor, self-drawn title bar / edge toolbar + menus,
+//! Viewer window: input capture, local (Mac-shaped) cursor, self-drawn title bar, what lies on the
+//! picture in fullscreen, menus,
 //! game mode (locked relative mouse), clipboard sync, and the connection itself,
 //! which is replaced in place when a stream setting changes.
 
 #[path = "chrome.rs"]
 mod chrome;
+#[path = "overlay.rs"]
+mod overlay;
 #[path = "place.rs"]
 mod place;
 #[path = "xfer.rs"]
@@ -24,7 +27,9 @@ use std::path::PathBuf;
 use crate::config::Settings;
 use crate::net::{Client, Closer, Event, InputSender, SessionInfo, Stats};
 use crate::session::{bye_message, SessionCtl, SessionRequest};
+use uulan_core::keymap::KeyMap;
 use uulan_core::proto::ScrollKind;
+use uulan_core::overlay::StatsView;
 use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
@@ -79,12 +84,14 @@ const SC_M: u16 = 0x32;
 const SC_G: u16 = 0x22;
 const SC_T: u16 = 0x14;
 const SC_O: u16 = 0x18;
+const SC_D: u16 = 0x20;
 
 fn scancode_hotkey(sc: u16) -> Option<Action> {
     let letter = match sc {
         SC_F => 'F',
         SC_G => 'G',
         SC_O => 'O',
+        SC_D => 'D',
         SC_T => 'T',
         SC_S => 'S',
         SC_M => 'M',
@@ -141,13 +148,8 @@ struct Ui {
     active: Cell<bool>,
     title_hover: Cell<Option<Btn>>,
     title_press: Cell<Option<Btn>>,
-    edge_hover: Cell<bool>,
-    edge_press: Cell<bool>,
-    /// The menu is open from the floating button (drawn lit).
-    edge_menu: Cell<bool>,
-    /// (cursor x, window x at press, dragging)
-    edge_drag: Cell<Option<(i32, i32, bool)>>,
-    edge_shape: Cell<(i32, i32)>,
+    /// The floating button's state and the statistics panel (overlay.rs).
+    overlay: overlay::Overlay,
     /// DWM frame set to dark (None: not set yet).
     frame_dark: Cell<Option<bool>>,
     ctl: SessionCtl,
@@ -216,6 +218,8 @@ struct Ui {
     bar_size: Cell<(i32, i32)>,
     stats_short: RefCell<String>,
     notice: RefCell<Option<(String, Instant)>>,
+    /// The session began (for the statistics panel).
+    started: Instant,
     /// Where the window was when it closed (remembered per host in the settings).
     place: place::Memory,
 }
@@ -393,7 +397,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             None,
         )?;
         let _ = SetLayeredWindowAttributes(bar, COLORREF(0), 230, LWA_ALPHA);
-        // Fullscreen edge tab / toolbar panel.
+        // Fullscreen floating button.
         let edge = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             EDGE_CLASS,
@@ -408,7 +412,6 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             hinst,
             None,
         )?;
-        let _ = SetLayeredWindowAttributes(edge, COLORREF(0), 238, LWA_ALPHA);
         // Files dropped on the session window go to the other computer.
         shell::accept_drops(hwnd);
         shell::accept_drops(video_wnd);
@@ -437,11 +440,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             active: Cell::new(true),
             title_hover: Cell::new(None),
             title_press: Cell::new(None),
-            edge_hover: Cell::new(false),
-            edge_press: Cell::new(false),
-            edge_menu: Cell::new(false),
-            edge_drag: Cell::new(None),
-            edge_shape: Cell::new((0, 0)),
+            overlay: Default::default(),
             frame_dark: Cell::new(None),
             last_privacy_rev: Cell::new(cfg.ctl.privacy_image_rev.load(Relaxed)),
             ctl: cfg.ctl,
@@ -492,6 +491,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             bar_size: Cell::new((0, 0)),
             stats_short: RefCell::new(String::new()),
             notice: RefCell::new(None),
+            started: Instant::now(),
             place,
         });
         UI.with(|u| *u.borrow_mut() = Some(ui.clone()));
@@ -615,6 +615,15 @@ impl Drop for Handle {
     }
 }
 
+/// The modifier keys as a host with `os` gets them: only a Mac's keyboard is another.
+fn host_keys(s: &Settings, os: u8) -> KeyMap {
+    if os == crate::proto::OS_MAC {
+        s.keys()
+    } else {
+        KeyMap::DIRECT
+    }
+}
+
 /// A precision touchpad, or a wheel some tool smooths, sends anything but whole notches.
 fn scroll_kind(delta: i16) -> ScrollKind {
     if delta % 120 != 0 {
@@ -651,6 +660,7 @@ unsafe fn populate_menu(menu: HMENU, entries: &[Entry], icons: (i32, COLORREF)) 
     for e in entries {
         match e {
             Entry::Separator => add_item(menu, MF_SEPARATOR, 0, ""),
+            Entry::Header(label) => add_item(menu, MF_STRING | MF_GRAYED, 0, label),
             Entry::Sub { label, icon, items } => {
                 if let Ok(sub) = CreatePopupMenu() {
                     populate_menu(sub, items, icons);
@@ -721,11 +731,7 @@ impl Ui {
                 }
             });
         }
-        // Ctrl<->Command only applies to a Mac host.
-        input.swap_ctrl_cmd.store(
-            self.req.borrow().settings.swap_ctrl_cmd && info.host_os == crate::proto::OS_MAC,
-            Relaxed,
-        );
+        input.set_keys(host_keys(&self.req.borrow().settings, info.host_os));
         let _ = self.streams.send(Stream {
             frames,
             video: (info.width, info.height),
@@ -748,6 +754,9 @@ impl Ui {
         self.watch.borrow_mut().reset();
         self.local_shelf.clear();
         self.video.set((info.width, info.height));
+        if gen > 1 {
+            self.ctl.notify_display_picked(info.display_id);
+        }
         {
             let mut r = self.req.borrow_mut();
             r.display_id = info.display_id;
@@ -1013,8 +1022,7 @@ impl Ui {
                     if let Some(c) = self.conn.borrow_mut().as_mut() {
                         c.info.chroma_444 = chroma_444;
                     }
-                    self.req.borrow_mut().settings.chroma_444 = chroma_444;
-                    self.good.borrow_mut().settings.chroma_444 = chroma_444;
+                    // (The setting stays as the user has it: this is what this host can do.)
                     self.tick_stats();
                     if !chroma_444 {
                         self.set_notice("对端已回退到 4:2:0（不支持 4:4:4）");
@@ -1631,6 +1639,12 @@ impl Ui {
     }
 
     fn toggle_fullscreen(&self) {
+        self.switch_fullscreen();
+        self.req.borrow_mut().settings.fullscreen = self.fullscreen();
+        self.report_settings();
+    }
+
+    fn switch_fullscreen(&self) {
         unsafe {
             let hwnd = self.hwnd;
             match self.saved.take() {
@@ -1672,13 +1686,11 @@ impl Ui {
                 }
             }
         }
-        self.req.borrow_mut().settings.fullscreen = self.fullscreen();
-        self.report_settings();
         unsafe {
             // Shown again by update_bar, on top.
             let _ = ShowWindow(self.edge, SW_HIDE);
         }
-        self.edge_shape.set((0, 0));
+        self.reset_overlay();
         self.layout();
         self.clip();
         self.update_bar();
@@ -1686,7 +1698,8 @@ impl Ui {
 
     fn minimize(&self) {
         if self.fullscreen() {
-            self.toggle_fullscreen();
+            // Only to get out of the way: the next session still opens in fullscreen.
+            self.switch_fullscreen();
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
@@ -1706,6 +1719,18 @@ impl Ui {
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
         let mbps = s.bytes as f64 * 8.0 / 1e6;
         let tgt_fps = if s.target_fps > 0 { s.target_fps } else { i.fps };
+        *self.overlay.view.borrow_mut() = StatsView {
+            elapsed_s: self.started.elapsed().as_secs(),
+            width: sw,
+            height: sh,
+            codec: codec.clone(),
+            fps: s.rendered,
+            target_fps: (tgt_fps != i.fps).then_some(tgt_fps),
+            mbps,
+            latency_ms: Some(s.latency_avg_ms),
+            rtt_ms: s.rtt_ms,
+            loss: s.loss,
+        };
         let fps_tag = if tgt_fps != i.fps {
             format!("{}/{} fps", s.rendered, tgt_fps)
         } else {
@@ -1752,10 +1777,11 @@ impl Ui {
         self.update_bar();
     }
 
-    /// Title bar, fullscreen edge tab and notice toast.
+    /// Title bar, what lies on the picture in fullscreen, notice toast, transfer bar.
     fn update_bar(&self) {
         self.invalidate_title();
         self.update_edge();
+        self.update_stats_panel();
         self.update_toast();
         self.update_xfer();
     }
@@ -1786,7 +1812,7 @@ impl Ui {
         f(&st)
     }
 
-    /// Hotkey / legacy entry: the full menu under the "more" button (or the floating button).
+    /// Hotkey: 控制中心 under its button in the title bar, or at the floating button.
     fn open_menu(&self) {
         let anchor = if self.fullscreen() {
             let mut r = RECT::default();
@@ -1800,7 +1826,7 @@ impl Ui {
             }
             r
         } else {
-            self.title_button_rect(Btn::Tool(Tool::More))
+            self.title_button_rect(Btn::Tool(Tool::Center))
         };
         self.popup_menu(MenuKind::Full, POINT { x: anchor.left, y: anchor.bottom + 2 });
     }
@@ -1816,11 +1842,11 @@ impl Ui {
     }
 
     fn popup_menu(&self, kind: MenuKind, pt: POINT) {
-        self.popup_menu_aligned(kind, pt, false);
+        self.popup_menu_aligned(kind, pt, TPM_LEFTALIGN | TPM_TOPALIGN);
     }
 
-    /// `right`: the menu's right edge at `pt` (it opens to the left).
-    pub(super) fn popup_menu_aligned(&self, kind: MenuKind, pt: POINT, right: bool) {
+    /// `align`: which corner of the menu is at `pt`.
+    pub(super) fn popup_menu_aligned(&self, kind: MenuKind, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) {
         let Some(menu) = self.build_menu(kind) else { return };
         unsafe {
             // Keys typed while the menu is open belong to the menu, not the remote host.
@@ -1829,7 +1855,7 @@ impl Ui {
             let _ = SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(
                 menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_TOPALIGN | if right { TPM_RIGHTALIGN } else { TPM_LEFTALIGN },
+                TPM_RETURNCMD | TPM_NONOTIFY | align,
                 pt.x,
                 pt.y,
                 0,
@@ -1857,6 +1883,13 @@ impl Ui {
 
     fn run_cmd(&self, cmd: Cmd) {
         let conn_info = self.conn.borrow().as_ref().map(|c| (c.info.host_os, c.info.displays.clone()));
+        let cmd = match (cmd, &conn_info) {
+            (Cmd::NextDisplay, Some((_, displays))) => match session_ui::next_display(displays, self.req.borrow().display_id) {
+                Some(k) => Cmd::Display(k),
+                None => return self.set_notice("对方只有一个显示屏"),
+            },
+            _ => cmd,
+        };
         let mut reconnect = false;
         {
             let mut r = self.req.borrow_mut();
@@ -1865,12 +1898,9 @@ impl Ui {
                 match cmd {
                     Cmd::Resolution(_) => r.size_override = None,
                     Cmd::Quality(_) => r.bitrate_override = None,
-                    Cmd::SwapCtrlCmd => {
+                    Cmd::MapKey(..) | Cmd::ResetKeys => {
                         if let Some(c) = self.conn.borrow().as_ref() {
-                            c.input.release_all();
-                            c.input
-                                .swap_ctrl_cmd
-                                .store(r.settings.swap_ctrl_cmd && c.info.host_os == crate::proto::OS_MAC, Relaxed);
+                            c.input.set_keys(host_keys(&r.settings, c.info.host_os));
                         }
                     }
                     Cmd::Vsync => self.shared.vsync.store(r.settings.vsync, Relaxed),
@@ -1897,6 +1927,11 @@ impl Ui {
                 let _ = DestroyWindow(self.hwnd);
                 return;
             },
+            // (Hotkey S: say why nothing shows.)
+            Cmd::Stats if self.game.get() && self.fullscreen() => {
+                let on = self.req.borrow().settings.show_stats;
+                self.set_notice(if on { "统计已打开，退出游戏模式后显示" } else { "统计已关闭" });
+            }
             Cmd::Refresh => {
                 if let Some(i) = self.input() {
                     i.request_keyframe();
@@ -2211,28 +2246,23 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 unsafe extern "system" fn edge_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _cb = CbGuard::enter(5, hwnd, msg, wparam.0, lparam.0 as usize);
+    // (Nothing to paint: show_edge hands Windows the picture.)
     let Some(ui) = ui().filter(|u| u.edge == hwnd) else {
-        if msg == WM_PAINT {
-            let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
-            let _ = EndPaint(hwnd, &ps);
-            return LRESULT(0);
-        }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            ui.paint_edge();
-            LRESULT(0)
-        }
         WM_SETCURSOR => {
             SetCursor(ui.arrow);
             LRESULT(1)
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE => {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE | WM_CAPTURECHANGED => {
             ui.edge_mouse(msg, lo(lparam), hi(lparam));
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            ui.edge_timer(wparam.0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2591,7 +2621,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let old = ui.cap_font.replace(chrome::make_glyph_font(10.0 * sc));
             let _ = DeleteObject(old);
             ui.bar_size.set((0, 0));
-            ui.edge_shape.set((0, 0));
+            ui.reset_overlay();
             ui.layout();
             ui.update_bar();
             LRESULT(0)
