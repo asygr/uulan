@@ -1942,7 +1942,12 @@ mod tests {
         .unwrap();
         assert!(status.is_array());
 
-        assert!(!unsafe { uulan_files_cancel_send(viewer_id) });
+        // The host has all of it a moment before the sender here notes that it is done.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while unsafe { uulan_files_cancel_send(viewer_id) } {
+            assert!(std::time::Instant::now() < deadline, "still sending");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!unsafe { uulan_files_cancel_recv(viewer_id) });
         assert!(!unsafe { uulan_files_cancel_all(viewer_id) });
 
