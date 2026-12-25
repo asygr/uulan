@@ -400,7 +400,8 @@ const ops = {
     saver = new Saver({
       saved: (file, name) => post({ event: 'saved', file, name }),
       clip: (blob) => post({ event: 'clip', blob }),
-      failed: (id, why) => call(() => core.save_failed(id, put(utf8.encode(why)))),
+      // Mostly from within a call into the core (`saved`), which can't take another one then.
+      failed: (id, why) => doing.push(() => core.save_failed(id, put(utf8.encode(why)))),
     });
     tidy().catch(() => {});
     let how = {};
