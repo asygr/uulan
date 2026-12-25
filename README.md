@@ -44,16 +44,14 @@ uulan 是局域网内使用的低延迟远程桌面，支持 Windows 和 macOS �
 |---|---|
 | 画面 | 原生分辨率，最高 144 fps；H.264 / HEVC，可选 4:4:4；码率 2–400 Mbit/s，根据网络状况自动调整 |
 | 多显示器 | 会话中切换显示器；超级屏：把对方所有窗口集中到一块自选分辨率的虚拟显示器 |
-| 副屏\* | 把手机、平板或另一台电脑用作扩展显示器 |
+| 副屏 | 把手机、平板或另一台电脑用作扩展显示器 |
 | 隐私 | 隐私屏：被控端显示器显示黑屏或指定图片，本地按 Ctrl+Alt+P（Mac 为 ⌃⌥P）关闭；熄屏：被控端显示器不输出画面 |
 | 键盘和鼠标 | 光标在控制端本地绘制；游戏模式发送鼠标相对位移；Windows 和 Mac 互控时 Ctrl 与 ⌘ 默认互换 |
 | 剪贴板和文件 | 双向同步文本、图片和文件；拖放发送文件和文件夹，浏览并下载对方的文件 |
 | 声音 | 传输被控端系统声音，48 kHz 立体声 |
 | 锁屏和 UAC | Windows 安装系统服务后，可以操作锁屏、登录界面和 UAC 弹窗 |
 | 无显示器 | 被控端没有可用显示器时，自动创建虚拟显示器 |
-| 浏览器控制\* | 在浏览器中打开被控端提供的网页进行控制，使用 WebCodecs 解码 |
-
-\* 正式版 v1.0.0 尚未包含，在[测试版](https://github.com/jizizr/uulan/releases/tag/nightly)中提供。H.264 局部更新、Mac 控制端的局部更新和 macOS 被控端的超级屏同样只在测试版中。
+| 浏览器控制 | 在浏览器中打开被控端提供的网页进行控制，使用 WebCodecs 解码 |
 
 各项功能的条件和限制见[使用说明](docs/guide.md#功能一览)。
 
@@ -63,9 +61,9 @@ uulan 是局域网内使用的低延迟远程桌面，支持 Windows 和 macOS �
 |---|---|---|
 | Windows x64 | Windows 10 / 11 | [uulan-windows-x64-setup.exe](https://github.com/jizizr/uulan/releases/latest/download/uulan-windows-x64-setup.exe) |
 | macOS（Apple 芯片） | macOS 14 | [uulan-macos-arm64.pkg](https://github.com/jizizr/uulan/releases/latest/download/uulan-macos-arm64.pkg) |
-| macOS（Intel） | macOS 14 | [测试版](https://github.com/jizizr/uulan/releases/tag/nightly) |
-| Android（仅控制端） | Android 8.0 | [APK](https://github.com/jizizr/uulan/releases/tag/android-v0.1.0) |
-| iOS / iPadOS（仅控制端） | iOS 16 | [未签名 IPA](https://github.com/jizizr/uulan/releases/tag/ios-v0.1.0)，[安装方法](docs/guide.md#下载和更新) |
+| macOS（Intel） | macOS 14 | [uulan-macos-x64.pkg](https://github.com/jizizr/uulan/releases/latest/download/uulan-macos-x64.pkg) |
+| Android（仅控制端） | Android 8.0 | [APK](https://github.com/jizizr/uulan/releases/tag/android-v0.2.0) |
+| iOS / iPadOS（仅控制端） | iOS 16 | [未签名 IPA](https://github.com/jizizr/uulan/releases/tag/ios-v0.2.0)，[安装方法](docs/guide.md#下载和更新) |
 
 安装包没有商业代码签名，首次运行会被系统拦截。Windows 在 SmartScreen 提示中选择「更多信息 → 仍要运行」；macOS 在「系统设置 → 隐私与安全性」中点「仍要打开」。
 
