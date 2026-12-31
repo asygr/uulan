@@ -52,12 +52,27 @@ pub fn here() -> (Option<IpAddr>, Option<IpAddr>) {
     (four, six.filter(|a| matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xE000 == 0x2000)))
 }
 
+/// All its IPv6 addresses there, the one that the system would take first: a laptop can have both an
+/// old and a new one after waking.
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+pub fn ipv6_sources() -> Vec<IpAddr> {
+    let first = here().1;
+    let others = card().into_iter().flat_map(|c| c.ipv6).map(|a| IpAddr::V6(a.addr())).filter(|ip| Some(*ip) != first);
+    first.into_iter().chain(others).collect()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn card() -> Option<netdev::Interface> {
+    let n = index()?;
+    netdev::get_interfaces().into_iter().find(|i| i.index == n)
+}
+
 /// For the log: the card, its addresses, and what has the routes if that isn't it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn shown() -> String {
     let name = |i: &netdev::Interface| i.friendly_name.clone().unwrap_or_else(|| i.name.clone());
     let routes = netdev::get_default_interface().ok();
-    let Some(card) = index().and_then(|n| netdev::get_interfaces().into_iter().find(|i| i.index == n)) else {
+    let Some(card) = card() else {
         return format!("no card of its own, by {}", routes.as_ref().map_or("nothing".into(), name));
     };
     let four: Vec<_> = card.ipv4.iter().map(|a| a.addr().to_string()).collect();

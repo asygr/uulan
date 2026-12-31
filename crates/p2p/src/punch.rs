@@ -10,6 +10,7 @@
 //!  - both count: each sends from many sockets to the one port that the other's count will come to.
 //!  - both keep theirs: one opens its router first, with a packet that ends before the other's.
 //!  - nothing of that will do, or didn't at once: over TCP too (see `tcp`), at the same time.
+//!  - two computers also try IPv6 (see `six`), from the start.
 //!
 //! A web page and a host do the same, as far as a browser can (`web::plan`).
 //!
@@ -36,6 +37,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{interval, sleep, timeout, Interval};
+
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+mod six;
 
 /// Rounds over UDP, and tries over TCP: beside them from the second one on, or at once where there is
 /// nothing to try over UDP.
@@ -628,7 +632,11 @@ impl Search<'_> {
     pub async fn through(&self, net: JoinHandle<Net>) -> Result<()> {
         let main = self.ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).and_then(netwatch::socket_on).context("no IPv4")?;
         let (start, starts) = watch::channel(None);
-        tokio::try_join!(self.over_udp(&main, net, start), self.over_tcp(&main, starts)).map(drop)
+        let ipv4 = async { tokio::try_join!(self.over_udp(&main, net, start), self.over_tcp(&main, starts)).map(drop) };
+        // (Neither stops the other when it fails.)
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+        let ipv4 = async { tokio::join!(ipv4, self.over_six(&main, card::ipv6_sources)).0 };
+        ipv4.await
     }
 
     fn put(&self, main: &Arc<netwatch::UdpSocket>, way: Arc<dyn Detour>, name: SocketAddr, real: SocketAddr, here: Here, by: String) {
@@ -877,8 +885,17 @@ pub struct Keep(Option<Arc<Hole>>);
 
 /// `there`: where iroh has the other end. With where it really is.
 pub fn keep(there: SocketAddr) -> (SocketAddr, Keep) {
-    let hole = HOLES.lock().unwrap().iter().filter_map(Weak::upgrade).find(|h| h.name == there);
+    let hole = hole(there);
     (hole.as_ref().map_or(there, |h| h.real), Keep(hole))
+}
+
+/// Where the other end really is.
+pub fn real(there: SocketAddr) -> SocketAddr {
+    hole(there).map_or(there, |h| h.real)
+}
+
+fn hole(name: SocketAddr) -> Option<Arc<Hole>> {
+    HOLES.lock().unwrap().iter().filter_map(Weak::upgrade).find(|h| h.name == name)
 }
 
 impl Keep {
@@ -922,6 +939,10 @@ impl Detour for Pair {
         let n = ready!(self.s.poll_recv_noq(cx, bufs, meta))?;
         for m in meta[..n].iter_mut().filter(|m| m.addr == self.real) {
             m.addr = self.name;
+            if self.real.is_ipv6() {
+                // (To iroh this is an IPv4 way: the name is.)
+                m.dst_ip = None;
+            }
         }
         Poll::Ready(Ok(n))
     }

@@ -366,7 +366,8 @@ fn watch(c: Connection, there: SocketAddr) -> Going {
     tokio::spawn(async move {
         let mut last = Instant::now();
         while c.close_reason().is_none() {
-            let there = straight(&c);
+            // (By its name, somebody in this network would look far away.)
+            let there = straight(&c).map(punch::real);
             ok.store(there.is_some(), Relaxed);
             if let Some(there) = there {
                 last = Instant::now();

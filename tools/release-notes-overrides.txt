@@ -103,3 +103,5 @@ f1c22ec chore(release): 并入上面几条
 920e6f1 chore(release): 同上
 32f9296 chore(release): iOS 也并入上面几条
 4ebca88 chore(release): 并入后面更新 README 的那条
+786d56e feat(p2p): 外网直连更容易连上：两台电脑都有公网 IPv6 时，另外用新端口走 IPv6 直连（@HJ-Y-u，#37）
+d078859 chore(release): PR #37 的整理提交
